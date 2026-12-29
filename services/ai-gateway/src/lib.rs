@@ -306,8 +306,7 @@ impl GeminiAgentClient {
         let mut declarations = vec![
             serde_json::json!({
                 "name": "list_files",
-                "description": "List all non-hidden workspace relative file paths.",
-                "parameters": { "type": "OBJECT", "properties": {} }
+                "description": "List all non-hidden workspace relative file paths."
             }),
             serde_json::json!({
                 "name": "read_file",
@@ -329,8 +328,7 @@ impl GeminiAgentClient {
             }),
             serde_json::json!({
                 "name": "run_public_tests",
-                "description": "Run the candidate-visible public test suite and return exit code and output.",
-                "parameters": { "type": "OBJECT", "properties": {} }
+                "description": "Run the candidate-visible public test suite and return exit code and output."
             }),
         ];
         if policy.mode == AiPolicyMode::WriteCode {
@@ -360,7 +358,7 @@ impl GeminiAgentClient {
         let mut total_completion_tokens = 0u32;
 
         for turn in 0..6u32 {
-            let gen_cfg = if model.contains("pro") {
+            let gen_cfg = if model.contains("pro") || model.contains("lite") {
                 serde_json::json!({ "temperature": 0.25 })
             } else {
                 serde_json::json!({
@@ -543,11 +541,15 @@ impl GeminiAgentClient {
                         summary,
                         ok,
                     });
+                    let mut fr = serde_json::json!({
+                        "name": name,
+                        "response": payload
+                    });
+                    if let Some(call_id) = fc.get("id").and_then(|v| v.as_str()) {
+                        fr["id"] = serde_json::json!(call_id);
+                    }
                     fn_responses.push(serde_json::json!({
-                        "functionResponse": {
-                            "name": name,
-                            "response": payload
-                        }
+                        "functionResponse": fr
                     }));
                 }
             }
