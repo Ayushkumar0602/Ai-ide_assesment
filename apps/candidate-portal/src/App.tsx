@@ -8,6 +8,7 @@ import htmlWorker from "monaco-editor/esm/vs/language/html/html.worker?worker";
 import tsWorker from "monaco-editor/esm/vs/language/typescript/ts.worker?worker";
 import {
   PlatformApiClient,
+  type AiAgentStepDto,
   type AiQuestionResponse,
   type CandidateInvite,
   type DemoBootstrapResponse,
@@ -63,6 +64,7 @@ interface ChatMessage {
   text: string;
   contextFiles?: string[];
   appliedEdits?: Array<{ relative_path: string; summary: string; applied: boolean }>;
+  agentSteps?: AiAgentStepDto[];
 }
 
 interface SubmissionResult {
@@ -1186,6 +1188,7 @@ export function CandidateShell(_props: CandidateShellProps) {
           role: "assistant",
           text: res.answer,
           appliedEdits: res.proposed_edits,
+          agentSteps: res.agent_steps,
         },
       ]);
       setRightTab("ai");
@@ -2703,6 +2706,41 @@ export function CandidateShell(_props: CandidateShellProps) {
 
                     {msg.role === "assistant" ? (
                       <div>
+                        {msg.agentSteps && msg.agentSteps.length > 0 && (
+                          <div
+                            style={{
+                              marginBottom: "8px",
+                              border: "1px solid #222938",
+                              borderRadius: "6px",
+                              background: "#0f131c",
+                              padding: "6px 8px",
+                              fontSize: "11px",
+                            }}
+                          >
+                            <div style={{ color: "#8b949e", fontWeight: 700, marginBottom: "4px" }}>
+                              Agent Activity ({msg.agentSteps.length} steps)
+                            </div>
+                            <div style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+                              {msg.agentSteps.map((st) => (
+                                <div
+                                  key={`${st.step}-${st.tool}-${st.target}`}
+                                  style={{
+                                    display: "flex",
+                                    justifyContent: "space-between",
+                                    gap: "8px",
+                                    color: st.ok ? "#c9d1d9" : "#f97583",
+                                  }}
+                                >
+                                  <span>
+                                    <code style={{ color: "#79c0ff" }}>{st.tool}</code>{" "}
+                                    <span>{st.summary}</span>
+                                  </span>
+                                  <span>{st.ok ? "✓" : "✕"}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                         <AssistantMessageBody
                           text={msg.text}
                           onOpenFile={(p) => void openOrFocusFile(p)}

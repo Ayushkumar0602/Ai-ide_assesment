@@ -148,6 +148,14 @@ export interface AiProposedEditDto {
   applied: boolean;
 }
 
+export interface AiAgentStepDto {
+  step: number;
+  tool: string;
+  target: string;
+  summary: string;
+  ok: boolean;
+}
+
 export interface AiQuestionResponse {
   answer: string;
   model: string;
@@ -155,6 +163,7 @@ export interface AiQuestionResponse {
   excluded_hidden_paths: string[];
   mode?: "disabled" | "read_only" | "write_code" | string;
   proposed_edits?: AiProposedEditDto[];
+  agent_steps?: AiAgentStepDto[];
 }
 
 export interface DemoBootstrapResponse {
@@ -176,6 +185,9 @@ export interface MonitoringPolicy {
   max_tab_switches: number;
   ai_assistant_enabled: boolean;
   ai_mode?: "disabled" | "read_only" | "write_code" | string;
+  ai_behavior_profile?: "helpful" | "subtle_misdirection" | "socratic" | string;
+  ai_model?: string;
+  ai_custom_instructions?: string;
   terminal_enabled: boolean;
   preview_enabled: boolean;
   require_honor_code: boolean;

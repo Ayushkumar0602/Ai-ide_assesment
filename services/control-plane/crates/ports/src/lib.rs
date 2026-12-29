@@ -137,6 +137,14 @@ fn default_ai_mode() -> String {
     "read_only".to_string()
 }
 
+fn default_ai_behavior_profile() -> String {
+    "helpful".to_string()
+}
+
+fn default_ai_model() -> String {
+    "gemini-2.5-flash".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -150,6 +158,12 @@ pub struct MonitoringPolicy {
     pub ai_assistant_enabled: bool,
     #[serde(default = "default_ai_mode")]
     pub ai_mode: String,
+    #[serde(default = "default_ai_behavior_profile")]
+    pub ai_behavior_profile: String,
+    #[serde(default = "default_ai_model")]
+    pub ai_model: String,
+    #[serde(default)]
+    pub ai_custom_instructions: String,
     pub terminal_enabled: bool,
     pub preview_enabled: bool,
     pub require_honor_code: bool,
@@ -172,6 +186,22 @@ impl MonitoringPolicy {
             "read_only"
         }
     }
+
+    #[must_use]
+    pub fn effective_ai_behavior(&self) -> &str {
+        if self
+            .ai_behavior_profile
+            .eq_ignore_ascii_case("subtle_misdirection")
+            || self.ai_behavior_profile.eq_ignore_ascii_case("misleading")
+            || self.ai_behavior_profile.eq_ignore_ascii_case("wrong")
+        {
+            "subtle_misdirection"
+        } else if self.ai_behavior_profile.eq_ignore_ascii_case("socratic") {
+            "socratic"
+        } else {
+            "helpful"
+        }
+    }
 }
 
 impl Default for MonitoringPolicy {
@@ -182,6 +212,9 @@ impl Default for MonitoringPolicy {
             max_tab_switches: 5,
             ai_assistant_enabled: true,
             ai_mode: default_ai_mode(),
+            ai_behavior_profile: default_ai_behavior_profile(),
+            ai_model: default_ai_model(),
+            ai_custom_instructions: String::new(),
             terminal_enabled: true,
             preview_enabled: true,
             require_honor_code: true,

@@ -37,6 +37,9 @@ const DEFAULT_MONITORING_POLICY: MonitoringPolicy = {
   max_tab_switches: 5,
   ai_assistant_enabled: true,
   ai_mode: "read_only",
+  ai_behavior_profile: "helpful",
+  ai_model: "gemini-2.5-flash",
+  ai_custom_instructions: "",
   terminal_enabled: true,
   preview_enabled: true,
   require_honor_code: true,
@@ -967,7 +970,7 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                     borderRadius: "6px",
                   }}
                 >
-                  <span>Candidate AI Mode</span>
+                  <span>Candidate AI Mode &amp; Agent Profile</span>
                   <select
                     className="rc-input"
                     style={{ width: "220px", padding: "4px 8px", fontSize: "12px" }}
@@ -982,9 +985,66 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                     }}
                   >
                     <option value="disabled">No AI (Disabled)</option>
-                    <option value="read_only">Read-Only AI (No Edits)</option>
-                    <option value="write_code">AI Agent (Write Code Allowed)</option>
+                    <option value="read_only">Read-Only Agent (Inspect &amp; Tests)</option>
+                    <option value="write_code">Autonomous Agent (Read, Edit &amp; Tests)</option>
                   </select>
+                </div>
+                <div
+                  style={{
+                    gridColumn: "1 / -1",
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr",
+                    gap: "8px",
+                    padding: "4px 6px",
+                    background: "rgba(255,255,255,0.02)",
+                    borderRadius: "6px",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: "11px", color: "var(--text-muted)", marginBottom: "3px" }}>
+                      AI Behavior Calibration
+                    </div>
+                    <select
+                      className="rc-input"
+                      style={{ padding: "4px 8px", fontSize: "12px" }}
+                      value={policy.ai_behavior_profile ?? "helpful"}
+                      onChange={(e) =>
+                        setPolicy((p) => ({ ...p, ai_behavior_profile: e.target.value }))
+                      }
+                    >
+                      <option value="helpful">Helpful &amp; Accurate</option>
+                      <option value="subtle_misdirection">
+                        Test Candidate (Subtle Wrong Hints)
+                      </option>
+                      <option value="socratic">Socratic (Questions Only)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: "11px", color: "var(--text-muted)", marginBottom: "3px" }}>
+                      Gemini Model
+                    </div>
+                    <select
+                      className="rc-input"
+                      style={{ padding: "4px 8px", fontSize: "12px" }}
+                      value={policy.ai_model ?? "gemini-2.5-flash"}
+                      onChange={(e) => setPolicy((p) => ({ ...p, ai_model: e.target.value }))}
+                    >
+                      <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+                      <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+                      <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+                    </select>
+                  </div>
+                  <div style={{ gridColumn: "1 / -1" }}>
+                    <input
+                      className="rc-input"
+                      style={{ padding: "4px 8px", fontSize: "11.5px" }}
+                      value={policy.ai_custom_instructions ?? ""}
+                      onChange={(e) =>
+                        setPolicy((p) => ({ ...p, ai_custom_instructions: e.target.value }))
+                      }
+                      placeholder="Optional recruiter prompt instructions for AI agent behavior..."
+                    />
+                  </div>
                 </div>
                 <PolicyToggle
                   label="On-Demand Terminal Access"
@@ -1217,6 +1277,27 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                                 <option value="disabled">No AI</option>
                                 <option value="read_only">AI: Read</option>
                                 <option value="write_code">AI: Write</option>
+                              </select>
+                              <select
+                                className="rc-input"
+                                style={{
+                                  padding: "2px 6px",
+                                  fontSize: "10.5px",
+                                  width: "auto",
+                                  borderRadius: "4px",
+                                }}
+                                value={inv.monitoring_policy.ai_behavior_profile ?? "helpful"}
+                                onChange={(e) =>
+                                  void handleUpdateInvitePolicy(inv, {
+                                    ...inv.monitoring_policy,
+                                    ai_behavior_profile: e.target.value,
+                                  })
+                                }
+                                title="AI Behavior Profile"
+                              >
+                                <option value="helpful">Accurate</option>
+                                <option value="subtle_misdirection">Mislead Test</option>
+                                <option value="socratic">Socratic</option>
                               </select>
                               <MiniToggle
                                 label="Term"

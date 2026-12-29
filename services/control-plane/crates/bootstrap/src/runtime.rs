@@ -10,17 +10,17 @@ use std::{
 };
 
 use ai_gateway::{
-    AiAssistRequest, AiGatewayService, AiPolicyMode, AssessmentAiPolicy, ContextSnippet,
-    LlmProvider, OpenAiCompatibleLlm, SanitizedPrompt,
+    AiAssistRequest, AiBehaviorProfile, AiGatewayService, AiPolicyMode, AssessmentAiPolicy,
+    ContextSnippet, LlmProvider, OpenAiCompatibleLlm, SanitizedPrompt, WorkspaceToolExecutor,
 };
 use async_trait::async_trait;
 use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
 use control_plane_api_http::{
-    AiProposedEditDto, AiQuestionRequest, AiQuestionResponse, AnalyzeRepoRequest,
-    InteractiveRuntimePort, TestRunOutput, WorkspaceFileContent, WorkspaceFileEntry,
-    WorkspacePtySession, WorkspaceRuntimeInfo, WorkspaceSearchMatch, WorkspaceTestCaseView,
-    WorkspaceTestCasesResponse, WriteWorkspaceFileRequest,
+    AiAgentStepDto, AiProposedEditDto, AiQuestionRequest, AiQuestionResponse, AiRuntimeConfig,
+    AnalyzeRepoRequest, InteractiveRuntimePort, TestRunOutput, WorkspaceFileContent,
+    WorkspaceFileEntry, WorkspacePtySession, WorkspaceRuntimeInfo, WorkspaceSearchMatch,
+    WorkspaceTestCaseView, WorkspaceTestCasesResponse, WriteWorkspaceFileRequest,
 };
 use control_plane_application::ApplicationError;
 use control_plane_domain::{AssessmentVersion, DomainError, WorkspaceMetadata};
@@ -285,6 +285,125 @@ impl LlmProvider for AssessmentLlmEngine {
             prompt_tokens,
             completion_tokens,
         ))
+    }
+}
+
+struct RuntimeWorkspaceTools {
+    entry: Arc<WorkspaceEntry>,
+}
+
+#[async_trait]
+impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
+    async fn list_files(&self) -> Vec<String> {
+        list_relative_files(&self.entry.ws_dir)
+    }
+
+    async fn read_file(&self, relative_path: &str) -> Result<String, String> {
+        if relative_path == ".ws_meta.json" || relative_path == ".preview.log" {
+            return Err("restricted file".to_string());
+        }
+        let read = self
+            .entry
+            .agent
+            .files
+            .read(relative_path)
+            .map_err(|e| e.to_string())?;
+        Ok(String::from_utf8_lossy(&read.bytes).into_owned())
+    }
+
+    async fn search_code(&self, query: &str) -> Result<Vec<String>, String> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut hits = Vec::new();
+        for rel in list_relative_files(&self.entry.ws_dir) {
+            if let Ok(text) = fs::read_to_string(self.entry.ws_dir.join(&rel)) {
+                for (idx, line) in text.lines().enumerate() {
+                    if line.to_ascii_lowercase().contains(&q) {
+                        hits.push(format!("{}:{}: {}", rel, idx + 1, line.trim()));
+                        if hits.len() >= 40 {
+                            return Ok(hits);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    async fn run_public_tests(&self) -> Result<(i32, String), String> {
+        let test_files = discover_public_test_files(&self.entry.ws_dir);
+        let mut cmd = if !test_files.is_empty() {
+            let mut c = Command::new("node");
+            c.arg("--no-warnings").arg("--test");
+            for tf in &test_files {
+                c.arg(tf);
+            }
+            c
+        } else {
+            let mut c = Command::new("npm");
+            c.args(["test"]);
+            c
+        };
+        cmd.current_dir(&self.entry.ws_dir)
+            .env_clear()
+            .env("PATH", safe_node_path())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+            .await
+            .map_err(|_| "public test execution timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+        let code = out.status.code().unwrap_or(-1);
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok((code, combined))
+    }
+
+    async fn edit_file(
+        &self,
+        relative_path: &str,
+        updated_content: &str,
+    ) -> Result<String, String> {
+        if relative_path == ".ws_meta.json"
+            || relative_path == ".preview.log"
+            || is_locked_workspace_file(relative_path)
+        {
+            return Err(format!("'{relative_path}' is locked read-only"));
+        }
+        self.entry
+            .agent
+            .files
+            .sync_from_disk()
+            .map_err(|e| e.to_string())?;
+        let bytes = updated_content.as_bytes().to_vec();
+        let digest = sha256_digest(&bytes);
+        let op_seq = self.entry.op_seq.fetch_add(1, Ordering::SeqCst);
+        let op = match self.entry.agent.files.read(relative_path) {
+            Ok(curr) => FileSyncOperation::Update {
+                relative_path: relative_path.to_string(),
+                op_seq,
+                expected_revision: curr.revision,
+                bytes,
+                sha256: digest,
+            },
+            Err(FileSyncError::NotFound(_)) => FileSyncOperation::Create {
+                relative_path: relative_path.to_string(),
+                op_seq,
+                bytes,
+                sha256: digest,
+            },
+            Err(e) => return Err(e.to_string()),
+        };
+        self.entry
+            .agent
+            .files
+            .apply(op)
+            .map_err(|e| e.to_string())?;
+        Ok(format!("Updated {relative_path}"))
     }
 }
 
@@ -1294,20 +1413,35 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         &self,
         auth: &AuthContext,
         workspace_id: WorkspaceId,
-        ai_mode: &str,
+        ai_cfg: AiRuntimeConfig,
         req: AiQuestionRequest,
     ) -> Result<AiQuestionResponse, ApplicationError> {
-        let mode = if ai_mode.eq_ignore_ascii_case("disabled") {
+        let mode = if ai_cfg.mode.eq_ignore_ascii_case("disabled") {
             AiPolicyMode::Disabled
-        } else if ai_mode.eq_ignore_ascii_case("write_code")
-            || ai_mode.eq_ignore_ascii_case("write-code")
+        } else if ai_cfg.mode.eq_ignore_ascii_case("write_code")
+            || ai_cfg.mode.eq_ignore_ascii_case("write-code")
         {
             AiPolicyMode::WriteCode
         } else {
             AiPolicyMode::ReadOnly
         };
+        let behavior_profile = if ai_cfg
+            .behavior_profile
+            .eq_ignore_ascii_case("subtle_misdirection")
+            || ai_cfg.behavior_profile.eq_ignore_ascii_case("misleading")
+        {
+            AiBehaviorProfile::SubtleMisdirection
+        } else if ai_cfg.behavior_profile.eq_ignore_ascii_case("socratic") {
+            AiBehaviorProfile::Socratic
+        } else {
+            AiBehaviorProfile::Helpful
+        };
         let policy = AssessmentAiPolicy {
             mode,
+            behavior_profile,
+            preferred_model: ai_cfg.model,
+            custom_instructions: ai_cfg.custom_instructions,
+            provider_timeout: Duration::from_secs(60),
             ..AssessmentAiPolicy::default()
         };
         let entry = self.ensure_workspace_entry(
@@ -1358,9 +1492,13 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             })
             .unwrap_or_default();
 
+        let tools = RuntimeWorkspaceTools {
+            entry: entry.clone(),
+        };
+
         let res = self
             .ai_gateway
-            .assist(
+            .run_agent(
                 auth,
                 &policy,
                 AiAssistRequest {
@@ -1372,35 +1510,53 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
                     context_files: snippets,
                     allowed_test_logs,
                 },
+                &tools,
                 Utc::now(),
             )
             .await
             .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
 
         let mut applied_edits = Vec::new();
-        if mode == AiPolicyMode::WriteCode {
-            for edit in res.proposed_edits {
-                if is_locked_workspace_file(&edit.relative_path) {
-                    continue;
-                }
-                let ok = self
-                    .write_file(
-                        workspace_id,
-                        WriteWorkspaceFileRequest {
-                            relative_path: edit.relative_path.clone(),
-                            content: edit.updated_content,
-                            expected_revision: None,
-                        },
-                    )
-                    .await
-                    .is_ok();
-                applied_edits.push(AiProposedEditDto {
-                    relative_path: edit.relative_path,
-                    summary: edit.summary,
-                    applied: ok,
-                });
+        for edit in res.proposed_edits {
+            if is_locked_workspace_file(&edit.relative_path) {
+                continue;
             }
+            // Note: edit_file inside tools already applies in Gemini function-calling path;
+            // ensure non-function-calling fallback edits are persisted cleanly too.
+            let applied = if edit.applied {
+                true
+            } else if mode == AiPolicyMode::WriteCode {
+                self.write_file(
+                    workspace_id,
+                    WriteWorkspaceFileRequest {
+                        relative_path: edit.relative_path.clone(),
+                        content: edit.updated_content,
+                        expected_revision: None,
+                    },
+                )
+                .await
+                .is_ok()
+            } else {
+                false
+            };
+            applied_edits.push(AiProposedEditDto {
+                relative_path: edit.relative_path,
+                summary: edit.summary,
+                applied,
+            });
         }
+
+        let agent_steps = res
+            .agent_steps
+            .into_iter()
+            .map(|s| AiAgentStepDto {
+                step: s.step,
+                tool: s.tool,
+                target: s.target,
+                summary: s.summary,
+                ok: s.ok,
+            })
+            .collect();
 
         let mode_label = match res.policy_mode {
             AiPolicyMode::Disabled => "disabled",
@@ -1415,6 +1571,7 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             excluded_hidden_paths: res.excluded_hidden_paths,
             mode: mode_label.to_string(),
             proposed_edits: applied_edits,
+            agent_steps,
         })
     }
 

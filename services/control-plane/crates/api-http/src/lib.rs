@@ -190,6 +190,34 @@ pub struct AiProposedEditDto {
     pub applied: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AiAgentStepDto {
+    pub step: u32,
+    pub tool: String,
+    pub target: String,
+    pub summary: String,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiRuntimeConfig {
+    pub mode: String,
+    pub behavior_profile: String,
+    pub model: String,
+    pub custom_instructions: String,
+}
+
+impl Default for AiRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            mode: "read_only".to_string(),
+            behavior_profile: "helpful".to_string(),
+            model: "gemini-2.5-flash".to_string(),
+            custom_instructions: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiQuestionResponse {
     pub answer: String,
@@ -200,6 +228,8 @@ pub struct AiQuestionResponse {
     pub mode: String,
     #[serde(default)]
     pub proposed_edits: Vec<AiProposedEditDto>,
+    #[serde(default)]
+    pub agent_steps: Vec<AiAgentStepDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,7 +332,7 @@ pub trait InteractiveRuntimePort: Send + Sync {
         &self,
         auth: &AuthContext,
         workspace_id: WorkspaceId,
-        ai_mode: &str,
+        ai_config: AiRuntimeConfig,
         req: AiQuestionRequest,
     ) -> Result<AiQuestionResponse, ApplicationError>;
 
@@ -1355,13 +1385,13 @@ async fn enforce_workspace_policy(
     workspace_id: WorkspaceId,
     action: WorkspaceAction,
     req_id: &str,
-) -> Result<String, Response> {
+) -> Result<AiRuntimeConfig, Response> {
     let Some(inv_repo) = &state.invites else {
-        return Ok("read_only".to_string());
+        return Ok(AiRuntimeConfig::default());
     };
     let invite = match inv_repo.find_invite_by_workspace(workspace_id).await {
         Ok(Some(inv)) => inv,
-        Ok(None) => return Ok("read_only".to_string()),
+        Ok(None) => return Ok(AiRuntimeConfig::default()),
         Err(e) => return Err(map_app_error(e.into(), req_id)),
     };
 
@@ -1433,7 +1463,17 @@ async fn enforce_workspace_policy(
         _ => {}
     }
 
-    Ok(ai_mode)
+    let ai_cfg = AiRuntimeConfig {
+        mode: ai_mode.clone(),
+        behavior_profile: invite.monitoring_policy.effective_ai_behavior().to_string(),
+        model: if invite.monitoring_policy.ai_model.trim().is_empty() {
+            "gemini-2.5-flash".to_string()
+        } else {
+            invite.monitoring_policy.ai_model.clone()
+        },
+        custom_instructions: invite.monitoring_policy.ai_custom_instructions.clone(),
+    };
+    Ok(ai_cfg)
 }
 
 async fn write_workspace_file(
@@ -1789,15 +1829,16 @@ async fn ask_workspace_ai(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
-    let ai_mode =
+    let ai_cfg =
         match enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::AskAi, &req_id)
             .await
         {
-            Ok(m) => m,
+            Ok(cfg) => cfg,
             Err(resp) => return resp,
         };
+    let audit_mode_label = format!("{}:{}", ai_cfg.mode, ai_cfg.behavior_profile);
     match rt
-        .ask_ai(&auth, ws.workspace_id, &ai_mode, body.clone())
+        .ask_ai(&auth, ws.workspace_id, ai_cfg, body.clone())
         .await
     {
         Ok(ans) => {
@@ -1808,8 +1849,10 @@ async fn ask_workspace_ai(
                     .ok()
                     .flatten()
                     .map(|i| i.invite_id);
-                let edits_json = serde_json::to_value(&ans.proposed_edits)
-                    .unwrap_or_else(|_| serde_json::json!([]));
+                let edits_json = serde_json::json!({
+                    "edits": ans.proposed_edits,
+                    "agent_steps": ans.agent_steps,
+                });
                 let _ = inv_repo
                     .record_ai_audit_log(&AiAuditLogRecord {
                         audit_id: Uuid::new_v4(),
@@ -1817,7 +1860,7 @@ async fn ask_workspace_ai(
                         organization_id: ws.organization_id,
                         workspace_id: ws.workspace_id,
                         candidate_id: ws.candidate_id,
-                        policy_mode: ai_mode,
+                        policy_mode: audit_mode_label,
                         model: ans.model.clone(),
                         question: body.question,
                         answer: ans.answer.clone(),
@@ -3803,7 +3846,8 @@ mod tests {
         assert_eq!(
             enforce_workspace_policy(&state, ws_id, WorkspaceAction::WriteFile, "r4")
                 .await
-                .unwrap(),
+                .unwrap()
+                .mode,
             "disabled"
         );
 
