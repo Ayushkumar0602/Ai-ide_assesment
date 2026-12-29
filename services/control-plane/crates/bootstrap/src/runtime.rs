@@ -301,17 +301,47 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
         list_relative_files(&self.entry.ws_dir)
     }
 
+    async fn list_files_with_meta(&self) -> Vec<String> {
+        list_relative_files(&self.entry.ws_dir)
+            .into_iter()
+            .take(80)
+            .map(|rel| {
+                let path = self.entry.ws_dir.join(&rel);
+                let lines = fs::read_to_string(path)
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0);
+                let lock = if is_locked_workspace_file(&rel) {
+                    " [locked]"
+                } else {
+                    ""
+                };
+                format!("{rel} ({lines}L{lock})")
+            })
+            .collect()
+    }
+
     async fn read_file(&self, relative_path: &str) -> Result<String, String> {
         if relative_path == ".ws_meta.json" || relative_path == ".preview.log" {
             return Err("restricted file".to_string());
         }
-        let read = self
-            .entry
-            .agent
-            .files
-            .read(relative_path)
-            .map_err(|e| e.to_string())?;
-        Ok(String::from_utf8_lossy(&read.bytes).into_owned())
+        let _ = self.entry.agent.files.sync_from_disk();
+        match self.entry.agent.files.read(relative_path) {
+            Ok(read) => Ok(String::from_utf8_lossy(&read.bytes).into_owned()),
+            Err(e) => {
+                // Fallback direct read for unlocked workspace files newly written on disk
+                let clean = relative_path.trim_start_matches("./");
+                if clean.contains("..")
+                    || clean.starts_with('/')
+                    || clean.contains(".hidden")
+                    || clean.contains("grading")
+                    || clean.ends_with(".env")
+                {
+                    return Err(e.to_string());
+                }
+                let full = self.entry.ws_dir.join(clean);
+                fs::read_to_string(full).map_err(|_| e.to_string())
+            }
+        }
     }
 
     async fn search_code(&self, query: &str) -> Result<Vec<String>, String> {
@@ -324,8 +354,9 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
             if let Ok(text) = fs::read_to_string(self.entry.ws_dir.join(&rel)) {
                 for (idx, line) in text.lines().enumerate() {
                     if line.to_ascii_lowercase().contains(&q) {
-                        hits.push(format!("{}:{}: {}", rel, idx + 1, line.trim()));
-                        if hits.len() >= 40 {
+                        let snippet: String = line.trim().chars().take(110).collect();
+                        hits.push(format!("{}:{}: {}", rel, idx + 1, snippet));
+                        if hits.len() >= 30 {
                             return Ok(hits);
                         }
                     }
@@ -339,6 +370,74 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
         let (code, stdout, stderr) =
             run_workspace_test_command(&self.entry.ws_dir, &self.data_root, 120).await?;
         Ok((code, format!("{stdout}\n{stderr}")))
+    }
+
+    async fn run_command(&self, command: &str) -> Result<(i32, String), String> {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return Err("command must not be empty".to_string());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        for forbidden in [
+            ".hidden",
+            "hidden-suites",
+            "hidden_tests",
+            "/grading",
+            "secrets",
+            ".env",
+            "/etc/passwd",
+            "/etc/shadow",
+            "sudo ",
+            "rm -rf /",
+            "curl ",
+            "wget ",
+            "ssh ",
+        ] {
+            if lower.contains(forbidden) {
+                return Err(format!("command contains restricted pattern '{forbidden}'"));
+            }
+        }
+
+        let abs_root = abs_data_root(&self.data_root);
+        let venv_dir = abs_root.join("toolchains").join("django-venv");
+        let venv_bin = venv_dir.join("bin");
+        let path_env = if venv_bin.exists() {
+            format!("{}:{}", venv_bin.display(), safe_node_path())
+        } else {
+            safe_node_path()
+        };
+        let mongo_cache = abs_root.join("toolchains").join("mongodb-cache");
+        let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", trimmed])
+            .current_dir(&self.entry.ws_dir)
+            .env_clear()
+            .env("PATH", path_env)
+            .env("HOME", home_dir)
+            .env("MONGOMS_DOWNLOAD_DIR", mongo_cache)
+            .kill_on_drop(true);
+        if venv_dir.exists() {
+            cmd.env("VIRTUAL_ENV", &venv_dir);
+        }
+
+        let out = tokio::time::timeout(Duration::from_secs(25), cmd.output())
+            .await
+            .map_err(|_| "command timed out after 25s".to_string())?
+            .map_err(|e| format!("failed spawning command: {e}"))?;
+
+        let code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let combined = if stderr.trim().is_empty() {
+            stdout.into_owned()
+        } else if stdout.trim().is_empty() {
+            stderr.into_owned()
+        } else {
+            format!("{stdout}\n{stderr}")
+        };
+        let _ = self.entry.agent.files.sync_from_disk();
+        Ok((code, combined))
     }
 
     async fn edit_file(
@@ -993,40 +1092,65 @@ impl LightweightOnDemandRuntime {
                 requested_paths.push(p);
             }
         }
-        for rel in list_relative_files(&entry.ws_dir) {
-            if rel != ".ws_meta.json" && !requested_paths.contains(&rel) {
-                requested_paths.push(rel);
-            }
-        }
 
+        // Only attach user-selected/active files (capped at 4 files, <= 120 lines each) to avoid
+        // bloating prompt tokens; the agent uses search_code/read_file(start_line, end_line) on demand.
         let mut snippets = Vec::new();
-        for rel in requested_paths.into_iter().take(12) {
+        for rel in requested_paths.into_iter().take(4) {
             if let Ok(read) = entry.agent.files.read(&rel) {
+                let raw = String::from_utf8_lossy(&read.bytes);
+                let mut bounded: Vec<String> = raw
+                    .lines()
+                    .take(120)
+                    .enumerate()
+                    .map(|(i, ln)| format!("L{}: {ln}", i + 1))
+                    .collect();
+                let total_lines = raw.lines().count();
+                if total_lines > 120 {
+                    bounded.push(format!(
+                        "...[showing 1..120 of {total_lines} lines; call read_file(\"{}\", 121, 240) for more]",
+                        read.relative_path
+                    ));
+                }
                 snippets.push(ContextSnippet {
                     relative_path: read.relative_path,
-                    content: String::from_utf8_lossy(&read.bytes).into_owned(),
+                    content: bounded.join("\n"),
                 });
             }
         }
 
-        let instructions = fs::read_to_string(entry.ws_dir.join("README.md")).unwrap_or_default();
+        let tools = RuntimeWorkspaceTools {
+            entry: entry.clone(),
+            data_root: self.data_root.clone(),
+        };
+        let file_index = tools.list_files_with_meta().await.join(", ");
+
+        let readme_raw = fs::read_to_string(entry.ws_dir.join("README.md")).unwrap_or_default();
+        let readme_head: String = readme_raw.chars().take(1200).collect();
+        let instructions = if readme_raw.chars().count() > 1200 {
+            format!(
+                "Workspace Files: [{file_index}]\n\nREADME Summary (truncated — call read_file('README.md', start_line, end_line) for full spec):\n{readme_head}..."
+            )
+        } else {
+            format!("Workspace Files: [{file_index}]\n\n{readme_head}")
+        };
+
         let allowed_test_logs = entry
             .last_test_run
             .lock()
             .ok()
             .and_then(|g| g.clone())
             .map(|r| {
+                let combined = format!("{}\n{}", r.stdout, r.stderr);
+                let lines: Vec<&str> = combined.lines().collect();
+                let tail = &lines[lines.len().saturating_sub(45)..];
                 vec![format!(
-                    "exit={} stdout:\n{}\n{}",
-                    r.exit_code, r.stdout, r.stderr
+                    "last_test exit={}\n{}",
+                    r.exit_code,
+                    tail.join("\n")
                 )]
             })
             .unwrap_or_default();
-
-        let tools = RuntimeWorkspaceTools {
-            entry: entry.clone(),
-            data_root: self.data_root.clone(),
-        };
 
         let (gw_tx, forwarder) = if let Some(dto_tx) = stream_tx {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AiStreamEvent>();
@@ -1046,12 +1170,14 @@ impl LightweightOnDemandRuntime {
                             summary,
                             ok,
                             edit,
+                            detail,
                         } => AiStreamChunkDto::ToolResult {
                             step,
                             tool,
                             target,
                             summary,
                             ok,
+                            detail,
                             edit: edit.map(|ed| AiProposedEditDto {
                                 relative_path: ed.relative_path,
                                 summary: ed.summary,
@@ -1145,6 +1271,7 @@ impl LightweightOnDemandRuntime {
                 target: s.target,
                 summary: s.summary,
                 ok: s.ok,
+                detail: s.detail,
             })
             .collect();
 

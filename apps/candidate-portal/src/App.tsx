@@ -29,6 +29,8 @@ import {
   type WorkspaceTestCasesResponse,
 } from "@platform/api-client";
 import { TerminalDrawer } from "./TerminalDrawer";
+import { MarkdownProse } from "./MarkdownProse";
+import { AiAssistantPane } from "./AiAssistantPane";
 
 // Bundle Monaco workers locally (no external CDN requests).
 (
@@ -307,180 +309,6 @@ function renderInlineCode(text: string) {
     }
     return <span key={idx}>{part}</span>;
   });
-}
-
-function DescriptionContent({ markdown }: { markdown: string }) {
-  const blocks = markdown.split("\n");
-  return (
-    <div className="desc-markdown">
-      {blocks.map((line, i) => {
-        const trimmed = line.trim();
-        if (!trimmed) return <div key={i} style={{ height: "5px" }} />;
-        if (trimmed.startsWith("# ")) return <h1 key={i}>{renderInlineCode(trimmed.slice(2))}</h1>;
-        if (trimmed.startsWith("## ")) return <h2 key={i}>{renderInlineCode(trimmed.slice(3))}</h2>;
-        if (trimmed.startsWith("### ")) return <h3 key={i}>{renderInlineCode(trimmed.slice(4))}</h3>;
-        if (trimmed.startsWith("- ") || /^\d+\.\s/.test(trimmed)) {
-          const isNumbered = /^\d+\.\s/.test(trimmed);
-          const prefix = isNumbered ? trimmed.match(/^(\d+\.)/)?.[1] ?? "•" : "•";
-          const rest = trimmed.replace(/^(-\s|\d+\.\s)/, "");
-          return (
-            <div
-              key={i}
-              style={{
-                display: "flex",
-                gap: "7px",
-                marginBottom: "5px",
-                fontSize: "12.5px",
-                lineHeight: 1.55,
-                color: "#c2cbd6",
-              }}
-            >
-              <span style={{ color: isNumbered ? "#e6edf3" : "#8b949e", fontWeight: 600 }}>
-                {prefix}
-              </span>
-              <span>{renderInlineCode(rest)}</span>
-            </div>
-          );
-        }
-        return (
-          <p key={i} style={{ margin: "0 0 6px" }}>
-            {renderInlineCode(trimmed)}
-          </p>
-        );
-      })}
-
-      {/* Highlighted Expected Response Card */}
-      <div
-        style={{
-          marginTop: "10px",
-          padding: "8px 10px",
-          borderRadius: "6px",
-          background: "#151922",
-          border: "1px solid #242a38",
-          fontFamily: '"JetBrains Mono", Menlo, monospace',
-          fontSize: "11px",
-          overflowX: "auto",
-        }}
-      >
-        <span style={{ color: "#e2a832" }}>{"{ "}</span>
-        <span style={{ color: "#79c0ff" }}>message</span>
-        <span style={{ color: "#e6edf3" }}>: </span>
-        <span style={{ color: "#ff9b71" }}>
-          &quot;You are not allowed to rate this product without purchasing it&quot;
-        </span>
-        <span style={{ color: "#e2a832" }}>{" }"}</span>
-      </div>
-    </div>
-  );
-}
-
-function AssistantMessageBody({
-  text,
-  onOpenFile,
-}: {
-  text: string;
-  onOpenFile: (path: string) => void;
-}) {
-  const segments = text.split(/(```[\s\S]*?```)/g);
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "8px", fontSize: "12.5px", lineHeight: 1.55 }}>
-      {segments.map((seg, i) => {
-        if (seg.startsWith("```") && seg.endsWith("```")) {
-          const inner = seg.slice(3, -3);
-          const firstNl = inner.indexOf("\n");
-          const code = firstNl >= 0 ? inner.slice(firstNl + 1).trimEnd() : inner.trim();
-          return (
-            <div
-              key={i}
-              style={{
-                border: "1px solid #252b38",
-                borderRadius: "7px",
-                overflow: "hidden",
-                background: "#090b10",
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  padding: "5px 10px",
-                  background: "#131720",
-                  borderBottom: "1px solid #212633",
-                  fontSize: "11px",
-                  color: "#8b949e",
-                }}
-              >
-                <span style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                  <FileTypeBadge path="server.js" />
-                  <span style={{ color: "#d0d7de", fontWeight: 600 }}>Suggested Code</span>
-                </span>
-                <div style={{ display: "flex", gap: "6px" }}>
-                  <button
-                    type="button"
-                    onClick={() => onOpenFile("src/server.js")}
-                    style={{
-                      background: "transparent",
-                      border: "1px solid #2c3549",
-                      color: "#8b949e",
-                      borderRadius: "4px",
-                      padding: "1px 7px",
-                      fontSize: "10.5px",
-                      cursor: "pointer",
-                    }}
-                  >
-                    Open File
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void navigator.clipboard?.writeText(code)}
-                    style={{
-                      background: "transparent",
-                      border: "1px solid #2c3549",
-                      color: "#79c0ff",
-                      borderRadius: "4px",
-                      padding: "1px 7px",
-                      fontSize: "10.5px",
-                      cursor: "pointer",
-                    }}
-                  >
-                    Copy
-                  </button>
-                </div>
-              </div>
-              <pre
-                style={{
-                  margin: 0,
-                  padding: "10px",
-                  overflowX: "auto",
-                  fontFamily: '"JetBrains Mono", Menlo, Monaco, Consolas, monospace',
-                  fontSize: "11.5px",
-                  color: "#b4f1c4",
-                }}
-              >
-                {code}
-              </pre>
-            </div>
-          );
-        }
-        return (
-          <div key={i} className="desc-markdown">
-            {seg.split("\n").map((ln, idx) =>
-              ln.trim().startsWith("### ") ? (
-                <h3 key={idx} style={{ margin: "6px 0 4px", fontSize: "12.5px", color: "#f0f6fc" }}>
-                  {renderInlineCode(ln.trim().slice(4))}
-                </h3>
-              ) : ln.trim() ? (
-                <p key={idx} style={{ margin: "0 0 4px", color: "#c9d1d9" }}>
-                  {renderInlineCode(ln.trim())}
-                </p>
-              ) : null,
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
 }
 
 type DragTarget = "left" | "right" | "terminal" | null;
@@ -822,17 +650,11 @@ export function CandidateShell(_props: CandidateShellProps) {
         : [primary ?? "README.md"];
       setContextFiles(defaultCtx);
 
-      const starterMsg: ChatMessage = fileList.some((f) => f.relative_path === "src/db.js")
-        ? {
-            id: "starter-task",
-            role: "assistant",
-            text: "### Your Task\nFocus on fixing the **ShopSphere Full-Stack Storefront, API & Database** bugs:\n1. Inspect `src/server.js` (`GET /api/health` and verified-purchaser validation in `POST /api/products/:id/reviews`).\n2. Inspect `src/db.js` (`listProducts` filters & atomic `createOrder` stock + `SAVE20` coupon discount).\n3. Inspect `public/app.js` (5-star rating bar).\n\nWould you like help pinpointing any specific route handler or query?",
-          }
-        : {
-            id: "starter-task",
-            role: "assistant",
-            text: "### Your Task\nInspect the failing endpoints and public tests in your workspace. Attach any `@file` below to ask questions or request fix snippets.",
-          };
+      const starterMsg: ChatMessage = {
+        id: "starter-task",
+        role: "assistant",
+        text: `### Ready to Assist\nAsk about failing tests, trace specific modules, or click a quick prompt below. Attach specific files with \`@\` to focus context and keep token usage low.`,
+      };
 
       let restoredTurns: ChatMessage[] = [];
       try {
@@ -1391,6 +1213,15 @@ export function CandidateShell(_props: CandidateShellProps) {
         }));
       }),
     );
+    try {
+      const updatedFiles = await client.request<WorkspaceFileEntry[]>(
+        `/v1/workspaces/${workspaceId}/files`,
+        { token },
+      );
+      setFiles(updatedFiles);
+    } catch {
+      // ignore non-critical file list refresh error
+    }
   };
 
   const handleRevertAiEdit = async (msgId: string, edit: AiProposedEditDto) => {
@@ -1544,6 +1375,7 @@ export function CandidateShell(_props: CandidateShellProps) {
                         ...st,
                         summary: chunk.summary,
                         status: chunk.ok ? "done" : "error",
+                        detail: chunk.detail ?? null,
                         edit: chunk.edit ?? null,
                       }
                     : st,
@@ -2756,7 +2588,13 @@ export function CandidateShell(_props: CandidateShellProps) {
               )}
 
               <div style={{ flex: 1, overflowY: "auto", padding: leftTab === "files" ? "8px 6px" : "12px" }}>
-                {leftTab === "description" && <DescriptionContent markdown={runtime.instructions} />}
+                {leftTab === "description" && (
+                  <MarkdownProse
+                    markdown={runtime.instructions}
+                    availablePaths={files.map((f) => f.relative_path)}
+                    onOpenFile={(p) => void openOrFocusFile(p)}
+                  />
+                )}
 
                 {leftTab === "files" && (
                   <div style={{ display: "flex", flexDirection: "column", gap: "1px" }}>
@@ -3046,6 +2884,7 @@ export function CandidateShell(_props: CandidateShellProps) {
           <div style={{ flex: 1, minHeight: 0, position: "relative" }}>
             {activeFile && activeBuffer ? (
               <Editor
+                key={activeFile}
                 height="100%"
                 path={activeFile}
                 language={languageForPath(activeFile)}
@@ -3257,575 +3096,41 @@ export function CandidateShell(_props: CandidateShellProps) {
 
           {/* Tab 1: Antigravity-Style Autonomous Coding Agent */}
           {rightTab === "ai" && (
-            <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
-              <div
-                style={{
-                  padding: "7px 12px",
-                  borderBottom: "1px solid var(--border)",
-                  background: "#0b0e15",
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  fontSize: "11px",
-                }}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", color: "#c9d1d9" }}>
-                  <span
-                    className={aiRunning ? "ai-pulse-dot" : ""}
-                    style={
-                      aiRunning
-                        ? undefined
-                        : {
-                            width: "7px",
-                            height: "7px",
-                            borderRadius: "50%",
-                            background: resolveAiMode(policy) === "write_code" ? "#27d96b" : "#60a5fa",
-                            display: "inline-block",
-                          }
-                    }
-                  />
-                  <strong>Gemini Agent</strong>
-                  <span style={{ color: "#6e7681" }}>•</span>
-                  <span style={{ color: "#8b949e" }}>
-                    {resolveAiMode(policy) === "write_code" ? "Read + Edit + Test" : "Read-Only Inspector"}
-                  </span>
-                </span>
-                <span style={{ color: "#6e7681", fontFamily: "monospace", fontSize: "10.5px" }}>
-                  {policy.ai_model ?? "gemini-3.5-flash-lite"}
-                </span>
-              </div>
-
-              <div
-                style={{
-                  flex: 1,
-                  overflowY: "auto",
-                  padding: "14px 12px",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "12px",
-                }}
-              >
-                {chatMessages.map((msg) => {
-                  const appliedEdits = (msg.appliedEdits ?? []).filter((e) => e.applied);
-                  const revertibleCount = appliedEdits.filter(
-                    (ed) =>
-                      typeof ed.previous_content === "string" &&
-                      !revertedEditKeys[`${msg.id}:${ed.relative_path}`],
-                  ).length;
-
-                  return (
-                    <div
-                      key={msg.id}
-                      style={{
-                        background: msg.role === "user" ? "#161b26" : "transparent",
-                        border: msg.role === "user" ? "1px solid #262e3e" : "none",
-                        borderRadius: "9px",
-                        padding: msg.role === "user" ? "10px 12px" : "2px 0",
-                      }}
-                    >
-                      {msg.role === "user" && msg.contextFiles && msg.contextFiles.length > 0 && (
-                        <div style={{ display: "flex", gap: "5px", flexWrap: "wrap", marginBottom: "6px" }}>
-                          {msg.contextFiles.map((cf) => (
-                            <span
-                              key={cf}
-                              style={{
-                                fontSize: "10.5px",
-                                padding: "1px 6px",
-                                borderRadius: "4px",
-                                background: "#10131b",
-                                color: "#8b949e",
-                                border: "1px solid #252b38",
-                              }}
-                            >
-                              @{fileBasename(cf)}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-
-                      {msg.role === "assistant" ? (
-                        <div>
-                          {msg.agentSteps && msg.agentSteps.length > 0 && (
-                            <div className="ai-timeline-card">
-                              <div
-                                style={{
-                                  display: "flex",
-                                  justifyContent: "space-between",
-                                  alignItems: "center",
-                                  marginBottom: "6px",
-                                  fontSize: "11px",
-                                  color: "#8b949e",
-                                  fontWeight: 700,
-                                }}
-                              >
-                                <span>Agent Tasks Completed ({msg.agentSteps.length})</span>
-                                {msg.totalTokens ? (
-                                  <span style={{ fontWeight: 500, fontFamily: "monospace", fontSize: "10px" }}>
-                                    {msg.totalTokens.toLocaleString()} tok
-                                  </span>
-                                ) : null}
-                              </div>
-                              <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                                {msg.agentSteps.map((st) => (
-                                  <div key={`${st.step}-${st.tool}-${st.target}`} className="ai-step-row">
-                                    <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
-                                      <ToolTaskPill tool={st.tool} />
-                                      <span
-                                        style={{
-                                          color: "#c9d1d9",
-                                          overflow: "hidden",
-                                          textOverflow: "ellipsis",
-                                          whiteSpace: "nowrap",
-                                        }}
-                                        title={`${st.tool}(${st.target}): ${st.summary}`}
-                                      >
-                                        {st.summary}
-                                      </span>
-                                    </span>
-                                    <span
-                                      style={{
-                                        fontWeight: 800,
-                                        color: st.ok ? "#3fb950" : "#f97583",
-                                        flexShrink: 0,
-                                      }}
-                                    >
-                                      {st.ok ? "✓" : "✕"}
-                                    </span>
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-
-                          <AssistantMessageBody
-                            text={msg.text}
-                            onOpenFile={(p) => void openOrFocusFile(p)}
-                          />
-
-                          {msg.appliedEdits && msg.appliedEdits.length > 0 && (
-                            <div className="ai-edit-card">
-                              <div
-                                style={{
-                                  display: "flex",
-                                  justifyContent: "space-between",
-                                  alignItems: "center",
-                                  marginBottom: "6px",
-                                  gap: "8px",
-                                }}
-                              >
-                                <span style={{ color: "#3fb950", fontWeight: 700, fontSize: "11.5px" }}>
-                                  {appliedEdits.length} file(s) modified
-                                </span>
-                                {revertibleCount > 1 && (
-                                  <button
-                                    type="button"
-                                    className="ide-btn"
-                                    style={{ padding: "2px 8px", fontSize: "10.5px", color: "#fbbf24" }}
-                                    onClick={() => void handleRevertAllTurnEdits(msg.id, msg.appliedEdits ?? [])}
-                                  >
-                                    ↺ Revert All
-                                  </button>
-                                )}
-                              </div>
-
-                              <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-                                {msg.appliedEdits.map((ed) => {
-                                  const editKey = `${msg.id}:${ed.relative_path}`;
-                                  const isReverted = Boolean(revertedEditKeys[editKey]);
-                                  const isDiffOpen = expandedDiffKey === editKey;
-                                  const canRevert =
-                                    ed.applied && typeof ed.previous_content === "string" && !isReverted;
-
-                                  return (
-                                    <div
-                                      key={ed.relative_path}
-                                      style={{
-                                        background: "#151b27",
-                                        border: "1px solid #252f42",
-                                        borderRadius: "6px",
-                                        padding: "6px 8px",
-                                      }}
-                                    >
-                                      <div
-                                        style={{
-                                          display: "flex",
-                                          alignItems: "center",
-                                          justifyContent: "space-between",
-                                          gap: "6px",
-                                          fontSize: "11px",
-                                        }}
-                                      >
-                                        <button
-                                          type="button"
-                                          onClick={() => void openOrFocusFile(ed.relative_path)}
-                                          style={{
-                                            display: "flex",
-                                            alignItems: "center",
-                                            gap: "6px",
-                                            background: "none",
-                                            border: "none",
-                                            color: "#e6edf3",
-                                            cursor: "pointer",
-                                            padding: 0,
-                                            fontSize: "11.5px",
-                                            fontWeight: 600,
-                                          }}
-                                        >
-                                          <FileTypeBadge path={ed.relative_path} />
-                                          <span>{ed.relative_path}</span>
-                                        </button>
-
-                                        <div style={{ display: "flex", alignItems: "center", gap: "5px" }}>
-                                          {typeof ed.previous_content === "string" && (
-                                            <button
-                                              type="button"
-                                              className="ide-btn"
-                                              style={{ padding: "2px 6px", fontSize: "10px" }}
-                                              onClick={() =>
-                                                setExpandedDiffKey(isDiffOpen ? null : editKey)
-                                              }
-                                            >
-                                              {isDiffOpen ? "Hide Diff" : "Diff"}
-                                            </button>
-                                          )}
-                                          {canRevert ? (
-                                            <button
-                                              type="button"
-                                              className="ide-btn"
-                                              style={{
-                                                padding: "2px 7px",
-                                                fontSize: "10px",
-                                                borderColor: "rgba(251,191,36,0.45)",
-                                                color: "#fbbf24",
-                                              }}
-                                              onClick={() => void handleRevertAiEdit(msg.id, ed)}
-                                            >
-                                              ↺ Revert
-                                            </button>
-                                          ) : (
-                                            <span
-                                              style={{
-                                                color: isReverted
-                                                  ? "#fbbf24"
-                                                  : ed.applied
-                                                    ? "#3fb950"
-                                                    : "#8b949e",
-                                                fontSize: "10.5px",
-                                                fontWeight: 700,
-                                              }}
-                                            >
-                                              {isReverted ? "Reverted" : ed.applied ? "Applied" : "Skipped"}
-                                            </span>
-                                          )}
-                                        </div>
-                                      </div>
-
-                                      {isDiffOpen && typeof ed.previous_content === "string" && (
-                                        <div
-                                          style={{
-                                            marginTop: "6px",
-                                            display: "grid",
-                                            gridTemplateColumns: "1fr 1fr",
-                                            gap: "6px",
-                                            fontSize: "10px",
-                                          }}
-                                        >
-                                          <pre
-                                            style={{
-                                              margin: 0,
-                                              padding: "6px",
-                                              borderRadius: "4px",
-                                              background: "rgba(244,93,93,0.08)",
-                                              border: "1px solid rgba(244,93,93,0.28)",
-                                              maxHeight: "140px",
-                                              overflow: "auto",
-                                              color: "#fca5a5",
-                                            }}
-                                          >
-                                            {ed.previous_content}
-                                          </pre>
-                                          <pre
-                                            style={{
-                                              margin: 0,
-                                              padding: "6px",
-                                              borderRadius: "4px",
-                                              background: "rgba(30,169,82,0.08)",
-                                              border: "1px solid rgba(30,169,82,0.28)",
-                                              maxHeight: "140px",
-                                              overflow: "auto",
-                                              color: "#86efac",
-                                            }}
-                                          >
-                                            {ed.updated_content ?? ""}
-                                          </pre>
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <div>
-                          <div style={{ fontSize: "12.5px", lineHeight: 1.5, color: "#e6edf3" }}>
-                            {msg.text}
-                          </div>
-                          {activeFile && (
-                            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "6px" }}>
-                              <span
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: "5px",
-                                  fontSize: "10.5px",
-                                  padding: "2px 7px",
-                                  borderRadius: "4px",
-                                  background: "#10131b",
-                                  border: "1px solid #252b38",
-                                  color: "#c9d1d9",
-                                }}
-                              >
-                                <FileTypeBadge path={activeFile} />
-                                {fileBasename(activeFile)}
-                              </span>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-
-                {aiRunning && (
-                  <div className="ai-timeline-card" data-testid="ai-live-activity">
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        marginBottom: aiLiveSteps.length > 0 ? "7px" : 0,
-                      }}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: "8px", fontSize: "11.5px", fontWeight: 700, color: "#93c5fd" }}>
-                        <span className="ai-spinner" />
-                        <span>{aiLiveStatus ?? "Working on task..."}</span>
-                      </span>
-                      <button
-                        type="button"
-                        className="ide-btn ide-btn-danger"
-                        style={{ padding: "2px 7px", fontSize: "10.5px" }}
-                        onClick={handleStopAi}
-                      >
-                        Stop
-                      </button>
-                    </div>
-
-                    {aiLiveSteps.length > 0 && (
-                      <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                        {aiLiveSteps.map((st) => (
-                          <div key={`${st.step}-${st.tool}-${st.target}`} className="ai-step-row">
-                            <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
-                              <ToolTaskPill tool={st.tool} />
-                              <span
-                                style={{
-                                  color: st.status === "running" ? "#e6edf3" : "#b7c0cd",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                              >
-                                {st.status === "running"
-                                  ? `${friendlyToolVerb(st.tool)} ${st.target}...`
-                                  : st.summary ?? st.target}
-                              </span>
-                            </span>
-                            {st.status === "running" ? (
-                              <span className="ai-spinner" />
-                            ) : (
-                              <span style={{ color: st.status === "done" ? "#3fb950" : "#f97583", fontWeight: 800 }}>
-                                {st.status === "done" ? "✓" : "✕"}
-                              </span>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-                <div ref={aiChatEndRef} />
-              </div>
-
-              {/* Bottom Composer Card */}
-              <div
-                style={{
-                  margin: "0 10px 10px",
-                  border: "1px solid #252b38",
-                  borderRadius: "9px",
-                  background: "#141821",
-                  padding: "8px 10px",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "7px",
-                  position: "relative",
-                }}
-              >
-                {contextPickerOpen && (
-                  <div
-                    style={{
-                      position: "absolute",
-                      bottom: "100%",
-                      left: 0,
-                      marginBottom: "6px",
-                      width: "240px",
-                      maxHeight: "220px",
-                      overflowY: "auto",
-                      background: "#141821",
-                      border: "1px solid #2a3142",
-                      borderRadius: "7px",
-                      padding: "4px",
-                      boxShadow: "0 10px 24px rgba(0,0,0,0.45)",
-                      zIndex: 30,
-                    }}
-                  >
-                    {files.map((f) => {
-                      const included = contextFiles.includes(f.relative_path);
-                      return (
-                        <button
-                          key={f.relative_path}
-                          type="button"
-                          onClick={() => {
-                            setContextFiles((prev) =>
-                              included
-                                ? prev.filter((p) => p !== f.relative_path)
-                                : [...prev, f.relative_path],
-                            );
-                          }}
-                          style={{
-                            ...menuItemStyle,
-                            justifyContent: "space-between",
-                            color: included ? "#79c0ff" : "#c9d1d9",
-                          }}
-                        >
-                          <span style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                            <FileTypeBadge path={f.relative_path} />
-                            {f.relative_path}
-                          </span>
-                          <span>{included ? "✓" : ""}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <div style={{ display: "flex", alignItems: "center", gap: "5px", flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    onClick={() => setContextPickerOpen((v) => !v)}
-                    style={{
-                      fontSize: "11px",
-                      padding: "2px 8px",
-                      borderRadius: "5px",
-                      border: "1px solid #272d3d",
-                      background: "#1a1f2b",
-                      color: "#c9d1d9",
-                      cursor: "pointer",
-                    }}
-                  >
-                    Add Context...
-                  </button>
-                  {contextFiles.map((cf) => (
-                    <span
-                      key={cf}
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "5px",
-                        fontSize: "11px",
-                        padding: "2px 7px",
-                        borderRadius: "5px",
-                        background: "#1c2230",
-                        border: "1px solid #2c3549",
-                        color: "#e6edf3",
-                      }}
-                    >
-                      <FileTypeBadge path={cf} />
-                      {fileBasename(cf)}
-                      <button
-                        type="button"
-                        onClick={() => setContextFiles((prev) => prev.filter((p) => p !== cf))}
-                        style={{
-                          background: "none",
-                          border: "none",
-                          color: "#8b949e",
-                          cursor: "pointer",
-                          padding: 0,
-                          fontSize: "11px",
-                        }}
-                      >
-                        ×
-                      </button>
-                    </span>
-                  ))}
-                </div>
-
-                <textarea
-                  rows={2}
-                  value={aiQuestion}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setAiQuestion(val);
-                    if (val.endsWith("@")) setContextPickerOpen(true);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault();
-                      void handleAskAi();
-                    }
-                  }}
-                  placeholder="@ to add context"
-                  style={{
-                    width: "100%",
-                    resize: "none",
-                    background: "transparent",
-                    color: "#e6edf3",
-                    border: "none",
-                    padding: "2px 0",
-                    fontSize: "12.5px",
-                    outline: "none",
-                  }}
-                />
-
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <span style={{ fontSize: "11px", color: "#8b949e" }}>
-                    {resolveAiMode(policy) === "write_code"
-                      ? "∞ Agent (Write Code Allowed)"
-                      : "∞ Agent (Read-Only)"}
-                  </span>
-                  {aiRunning ? (
-                    <button
-                      type="button"
-                      className="ide-btn ide-btn-danger"
-                      style={{ padding: "3px 10px", fontSize: "11.5px" }}
-                      onClick={handleStopAi}
-                    >
-                      ■ Stop
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="ide-btn ide-btn-blue"
-                      style={{ padding: "3px 9px", fontSize: "11.5px" }}
-                      disabled={Boolean(busyAction) || !aiQuestion.trim()}
-                      onClick={() => void handleAskAi()}
-                    >
-                      ↑
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
+            <AiAssistantPane
+              mode={resolveAiMode(policy)}
+              modelName={policy.ai_model ?? "gemini-3.5-flash-lite"}
+              workspaceState={workspaceState}
+              busyAction={busyAction}
+              chatMessages={chatMessages}
+              aiRunning={aiRunning}
+              aiLiveStatus={aiLiveStatus}
+              aiLiveSteps={aiLiveSteps}
+              aiQuestion={aiQuestion}
+              onChangeQuestion={setAiQuestion}
+              contextFiles={contextFiles}
+              onToggleContextFile={(relPath) =>
+                setContextFiles((prev) =>
+                  prev.includes(relPath) ? prev.filter((p) => p !== relPath) : [...prev, relPath],
+                )
+              }
+              contextPickerOpen={contextPickerOpen}
+              onToggleContextPicker={(open) =>
+                setContextPickerOpen((v) => (typeof open === "boolean" ? open : !v))
+              }
+              availablePaths={files.map((f) => f.relative_path)}
+              activeFile={activeFile}
+              revertedEditKeys={revertedEditKeys}
+              expandedDiffKey={expandedDiffKey}
+              onToggleDiffKey={setExpandedDiffKey}
+              onOpenFile={(p) => void openOrFocusFile(p)}
+              onAskAi={(override) => void handleAskAi(override)}
+              onStopAi={handleStopAi}
+              onResetChat={() => setChatMessages((prev) => prev.slice(0, 1))}
+              onRevertEdit={(msgId, ed) => void handleRevertAiEdit(msgId, ed)}
+              onRevertAllTurnEdits={(msgId, eds) => void handleRevertAllTurnEdits(msgId, eds)}
+              chatEndRef={aiChatEndRef}
+              renderFileBadge={(p) => <FileTypeBadge path={p} />}
+            />
           )}
 
           {/* Tab 2: Preview */}

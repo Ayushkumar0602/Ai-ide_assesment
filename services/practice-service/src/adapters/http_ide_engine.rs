@@ -256,7 +256,10 @@ impl AssessmentIdeEnginePort for HttpControlPlaneAdapter {
         }
 
         let email = practice_candidate_email(learner_handle);
-        let custom_instructions = if ai_rules_markdown.trim().is_empty() {
+        let custom_instructions = if matches!(ai_mode, PracticeAiMode::WriteCode) {
+            "Autonomous Write-Code practice mode enabled: locate defects efficiently, apply surgical edit_file patches, and run run_public_tests to verify."
+                .to_string()
+        } else if ai_rules_markdown.trim().is_empty() {
             "This is a self-serve OA practice session. Follow workspace policy strictly."
                 .to_string()
         } else {

@@ -201,6 +201,8 @@ pub struct AiAgentStepDto {
     pub target: String,
     pub summary: String,
     pub ok: bool,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,6 +231,8 @@ pub enum AiStreamChunkDto {
         summary: String,
         ok: bool,
         edit: Option<AiProposedEditDto>,
+        #[serde(default)]
+        detail: Option<String>,
     },
 }
 

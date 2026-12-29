@@ -156,6 +156,7 @@ export interface AiAgentStepDto {
   target: string;
   summary: string;
   ok: boolean;
+  detail?: string | null;
 }
 
 export interface AiKeyStatusDto {
@@ -175,6 +176,7 @@ export type AiStreamChunk =
       summary: string;
       ok: boolean;
       edit?: AiProposedEditDto | null;
+      detail?: string | null;
     }
   | { type: "done"; response: AiQuestionResponse }
   | { type: "error"; message: string };
