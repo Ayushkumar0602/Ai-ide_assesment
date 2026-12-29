@@ -133,6 +133,14 @@ pub trait WorkspaceMetadataRepository: Send + Sync {
     ) -> Result<(), PortError>;
 }
 
+fn default_ai_mode() -> String {
+    "read_only".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitoringPolicy {
@@ -140,9 +148,30 @@ pub struct MonitoringPolicy {
     pub track_copy_paste: bool,
     pub max_tab_switches: u32,
     pub ai_assistant_enabled: bool,
+    #[serde(default = "default_ai_mode")]
+    pub ai_mode: String,
     pub terminal_enabled: bool,
     pub preview_enabled: bool,
     pub require_honor_code: bool,
+    #[serde(default = "default_true")]
+    pub auto_lock_on_tab_limit: bool,
+    #[serde(default = "default_true")]
+    pub enforce_timer_expiry: bool,
+}
+
+impl MonitoringPolicy {
+    #[must_use]
+    pub fn effective_ai_mode(&self) -> &str {
+        if !self.ai_assistant_enabled || self.ai_mode.eq_ignore_ascii_case("disabled") {
+            "disabled"
+        } else if self.ai_mode.eq_ignore_ascii_case("write_code")
+            || self.ai_mode.eq_ignore_ascii_case("write-code")
+        {
+            "write_code"
+        } else {
+            "read_only"
+        }
+    }
 }
 
 impl Default for MonitoringPolicy {
@@ -152,9 +181,12 @@ impl Default for MonitoringPolicy {
             track_copy_paste: true,
             max_tab_switches: 5,
             ai_assistant_enabled: true,
+            ai_mode: default_ai_mode(),
             terminal_enabled: true,
             preview_enabled: true,
             require_honor_code: true,
+            auto_lock_on_tab_limit: true,
+            enforce_timer_expiry: true,
         }
     }
 }

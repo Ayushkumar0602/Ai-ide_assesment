@@ -1173,8 +1173,18 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         &self,
         auth: &AuthContext,
         workspace_id: WorkspaceId,
+        ai_mode: &str,
         req: AiQuestionRequest,
     ) -> Result<AiQuestionResponse, ApplicationError> {
+        let mode = if ai_mode.eq_ignore_ascii_case("disabled") {
+            ai_gateway::AiPolicyMode::Disabled
+        } else {
+            ai_gateway::AiPolicyMode::ReadOnly
+        };
+        let policy = AssessmentAiPolicy {
+            mode,
+            ..AssessmentAiPolicy::default()
+        };
         let entry = self.ensure_workspace_entry(
             workspace_id,
             Some(auth.organization_id),
@@ -1227,7 +1237,7 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             .ai_gateway
             .assist(
                 auth,
-                &AssessmentAiPolicy::default(),
+                &policy,
                 AiAssistRequest {
                     organization_id: auth.organization_id,
                     candidate_id: auth.candidate_id.unwrap_or_else(|| auth.actor_id.into()),

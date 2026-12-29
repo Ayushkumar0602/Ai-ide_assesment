@@ -146,9 +146,12 @@ export interface MonitoringPolicy {
   track_copy_paste: boolean;
   max_tab_switches: number;
   ai_assistant_enabled: boolean;
+  ai_mode?: "disabled" | "read_only" | "write_code" | string;
   terminal_enabled: boolean;
   preview_enabled: boolean;
   require_honor_code: boolean;
+  auto_lock_on_tab_limit?: boolean;
+  enforce_timer_expiry?: boolean;
 }
 
 export interface CandidateInvite {

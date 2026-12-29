@@ -901,6 +901,16 @@ impl InviteMonitoringRepository for PostgresControlPlaneStore {
             "UPDATE candidate_invites
              SET tab_switch_count = tab_switch_count + $2,
                  paste_event_count = paste_event_count + $3,
+                 status = CASE
+                     WHEN $2 > 0
+                      AND COALESCE((monitoring_policy->>'track_tab_switches')::boolean, true)
+                      AND COALESCE((monitoring_policy->>'auto_lock_on_tab_limit')::boolean, true)
+                      AND COALESCE((monitoring_policy->>'max_tab_switches')::int, 0) > 0
+                      AND (tab_switch_count + $2) > (monitoring_policy->>'max_tab_switches')::int
+                      AND status NOT IN ('SUBMITTED', 'LOCKED')
+                     THEN 'LOCKED'
+                     ELSE status
+                 END,
                  last_heartbeat_at = $4
              WHERE invite_id = $1",
         )

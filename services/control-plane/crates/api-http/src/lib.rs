@@ -1,14 +1,18 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         DefaultBodyLimit, FromRequestParts, Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, HeaderValue, Request, StatusCode, request::Parts},
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -273,6 +277,7 @@ pub trait InteractiveRuntimePort: Send + Sync {
         &self,
         auth: &AuthContext,
         workspace_id: WorkspaceId,
+        ai_mode: &str,
         req: AiQuestionRequest,
     ) -> Result<AiQuestionResponse, ApplicationError>;
 
@@ -479,8 +484,86 @@ impl From<WorkspaceMetadata> for WorkspaceViewDto {
     }
 }
 
+#[derive(Default)]
+struct FixedWindowRateLimiter {
+    buckets: Mutex<HashMap<String, (Instant, u32)>>,
+}
+
+impl FixedWindowRateLimiter {
+    fn check(&self, key: &str, max_requests: u32, window: Duration) -> Result<(), u64> {
+        let now = Instant::now();
+        let Ok(mut guard) = self.buckets.lock() else {
+            return Ok(());
+        };
+        if guard.len() > 10_000 {
+            guard.retain(|_, (started, _)| now.duration_since(*started) < window);
+        }
+        let entry = guard.entry(key.to_string()).or_insert((now, 0));
+        if now.duration_since(entry.0) >= window {
+            *entry = (now, 1);
+            return Ok(());
+        }
+        if entry.1 >= max_requests {
+            let remaining = window
+                .saturating_sub(now.duration_since(entry.0))
+                .as_secs()
+                .max(1);
+            return Err(remaining);
+        }
+        entry.1 += 1;
+        Ok(())
+    }
+}
+
+fn client_rate_key(headers: &HeaderMap, scope: &str, extra: Option<&str>) -> String {
+    let ip = headers
+        .get("x-forwarded-for")
+        .or_else(|| headers.get("x-real-ip"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("direct");
+    match extra {
+        Some(tag) => format!("{scope}:{ip}:{tag}"),
+        None => format!("{scope}:{ip}"),
+    }
+}
+
+fn build_cors_layer() -> CorsLayer {
+    let raw = std::env::var("ALLOWED_ORIGINS").unwrap_or_else(|_| {
+        "http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:5174,http://localhost:5174,http://127.0.0.1:8090"
+            .to_string()
+    });
+    if raw.trim() == "*" {
+        return CorsLayer::permissive();
+    }
+    let origins: Vec<HeaderValue> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| HeaderValue::from_str(s).ok())
+        .collect();
+    CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            http::header::AUTHORIZATION,
+            http::header::CONTENT_TYPE,
+            http::header::HeaderName::from_static("idempotency-key"),
+            http::header::HeaderName::from_static("x-request-id"),
+        ])
+}
+
 pub fn build_router(state: ApiState, request_timeout: Duration, max_body_bytes: usize) -> Router {
     let x_request_id = http::HeaderName::from_static("x-request-id");
+    let rate_limiter = Arc::new(FixedWindowRateLimiter::default());
 
     Router::new()
         .route("/healthz", get(healthz))
@@ -571,7 +654,8 @@ pub fn build_router(state: ApiState, request_timeout: Duration, max_body_bytes: 
             post(record_candidate_monitoring_event),
         )
         .with_state(state)
-        .layer(CorsLayer::permissive())
+        .layer(Extension(rate_limiter))
+        .layer(build_cors_layer())
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -1201,6 +1285,103 @@ async fn read_workspace_file(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceAction {
+    WriteFile,
+    RunTests,
+    StartPreview,
+    OpenTerminal,
+    AskAi,
+    ResetCode,
+    Finalize,
+}
+
+async fn enforce_workspace_policy(
+    state: &ApiState,
+    workspace_id: WorkspaceId,
+    action: WorkspaceAction,
+    req_id: &str,
+) -> Result<String, Response> {
+    let Some(inv_repo) = &state.invites else {
+        return Ok("read_only".to_string());
+    };
+    let invite = match inv_repo.find_invite_by_workspace(workspace_id).await {
+        Ok(Some(inv)) => inv,
+        Ok(None) => return Ok("read_only".to_string()),
+        Err(e) => return Err(map_app_error(e.into(), req_id)),
+    };
+
+    if invite.status == "SUBMITTED" {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "ASSESSMENT_SUBMITTED",
+            "This assessment has already been submitted and frozen.",
+            false,
+            req_id,
+        ));
+    }
+
+    if invite.status == "LOCKED" && action != WorkspaceAction::Finalize {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "ASSESSMENT_LOCKED",
+            "Assessment locked because monitoring policy violations exceeded the allowed limit.",
+            false,
+            req_id,
+        ));
+    }
+
+    if action != WorkspaceAction::Finalize
+        && invite.monitoring_policy.enforce_timer_expiry
+        && let Some(started_at) = invite.started_at
+    {
+        let deadline = started_at + chrono::Duration::minutes(i64::from(invite.duration_minutes));
+        if chrono::Utc::now() > deadline {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "ASSESSMENT_EXPIRED",
+                "Assessment time has expired. Submit your final attempt or contact the recruiter.",
+                false,
+                req_id,
+            ));
+        }
+    }
+
+    let ai_mode = invite.monitoring_policy.effective_ai_mode().to_string();
+    match action {
+        WorkspaceAction::AskAi if ai_mode == "disabled" => {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "AI_DISABLED",
+                "AI assistance is disabled by the recruiter for this assessment.",
+                false,
+                req_id,
+            ));
+        }
+        WorkspaceAction::OpenTerminal if !invite.monitoring_policy.terminal_enabled => {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "TERMINAL_DISABLED",
+                "Terminal access is disabled by the recruiter for this assessment.",
+                false,
+                req_id,
+            ));
+        }
+        WorkspaceAction::StartPreview if !invite.monitoring_policy.preview_enabled => {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "PREVIEW_DISABLED",
+                "Application preview is disabled by the recruiter for this assessment.",
+                false,
+                req_id,
+            ));
+        }
+        _ => {}
+    }
+
+    Ok(ai_mode)
+}
+
 async fn write_workspace_file(
     State(state): State<ApiState>,
     AuthenticatedCaller(auth): AuthenticatedCaller,
@@ -1213,6 +1394,11 @@ async fn write_workspace_file(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
+    if let Err(resp) =
+        enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::WriteFile, &req_id).await
+    {
+        return resp;
+    }
     match rt.write_file(ws.workspace_id, body).await {
         Ok(file) => (StatusCode::OK, Json(file)).into_response(),
         Err(e) => map_app_error(e, &req_id),
@@ -1247,6 +1433,11 @@ async fn run_workspace_tests(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
+    if let Err(resp) =
+        enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::RunTests, &req_id).await
+    {
+        return resp;
+    }
     match rt.run_tests(ws.workspace_id).await {
         Ok(out) => {
             if let Some(inv_repo) = &state.invites {
@@ -1294,6 +1485,16 @@ async fn start_workspace_preview(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
+    if let Err(resp) = enforce_workspace_policy(
+        &state,
+        ws.workspace_id,
+        WorkspaceAction::StartPreview,
+        &req_id,
+    )
+    .await
+    {
+        return resp;
+    }
     match rt.start_preview(ws.workspace_id).await {
         Ok(info) => (StatusCode::OK, Json(info)).into_response(),
         Err(e) => map_app_error(e, &req_id),
@@ -1402,6 +1603,28 @@ async fn handle_terminal_socket(state: ApiState, workspace_id: Uuid, mut socket:
             .await;
         return;
     };
+
+    if enforce_workspace_policy(
+        &state,
+        ws_meta.workspace_id,
+        WorkspaceAction::OpenTerminal,
+        "ws-terminal",
+    )
+    .await
+    .is_err()
+    {
+        let _ = socket
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "error",
+                    "message": "terminal is disabled, expired, or locked for this assessment"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        return;
+    }
 
     let Some(rt) = state.runtime.as_ref().cloned() else {
         let _ = socket
@@ -1512,7 +1735,14 @@ async fn ask_workspace_ai(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
-    match rt.ask_ai(&auth, ws.workspace_id, body).await {
+    let ai_mode =
+        match enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::AskAi, &req_id)
+            .await
+        {
+            Ok(m) => m,
+            Err(resp) => return resp,
+        };
+    match rt.ask_ai(&auth, ws.workspace_id, &ai_mode, body).await {
         Ok(ans) => (StatusCode::OK, Json(ans)).into_response(),
         Err(e) => map_app_error(e, &req_id),
     }
@@ -1550,6 +1780,11 @@ async fn finalize_workspace(
             &req_id,
         );
     };
+    if let Err(resp) =
+        enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::Finalize, &req_id).await
+    {
+        return resp;
+    }
     let ver = match state
         .control_plane
         .get_assessment_version(&auth, auth.organization_id, ws.assessment_version_id)
@@ -1598,6 +1833,11 @@ async fn reset_workspace_code_handler(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
+    if let Err(resp) =
+        enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::ResetCode, &req_id).await
+    {
+        return resp;
+    }
     let ver = match state
         .control_plane
         .get_assessment_version(&auth, auth.organization_id, ws.assessment_version_id)
@@ -1712,7 +1952,8 @@ async fn create_invite(
     };
 
     let invite_id = Uuid::new_v4();
-    let invite_code = format!("HR-{}", invite_id.to_string()[..8].to_ascii_uppercase());
+    let suffix = Uuid::new_v4().simple().to_string();
+    let invite_code = format!("HR-{}", suffix[..16].to_ascii_uppercase());
     let invite = CandidateInvite {
         invite_id,
         invite_code,
@@ -1867,10 +2108,21 @@ async fn reset_invite_session(
 
 async fn get_candidate_invite_info(
     State(state): State<ApiState>,
+    Extension(limiter): Extension<Arc<FixedWindowRateLimiter>>,
     headers: HeaderMap,
     Query(query): Query<InviteInfoQuery>,
 ) -> Response {
     let req_id = request_id_from(&headers);
+    let rate_key = client_rate_key(&headers, "invite_info", None);
+    if let Err(retry_secs) = limiter.check(&rate_key, 25, Duration::from_secs(60)) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            &format!("Too many invite lookups; retry in {retry_secs}s"),
+            true,
+            &req_id,
+        );
+    }
     let Some(inv_repo) = &state.invites else {
         return error_response(
             StatusCode::NOT_IMPLEMENTED,
@@ -1905,10 +2157,22 @@ async fn get_candidate_invite_info(
 
 async fn candidate_login(
     State(state): State<ApiState>,
+    Extension(limiter): Extension<Arc<FixedWindowRateLimiter>>,
     headers: HeaderMap,
     Json(body): Json<CandidateLoginBody>,
 ) -> Response {
     let req_id = request_id_from(&headers);
+    let normalized_email = body.email.trim().to_ascii_lowercase();
+    let rate_key = client_rate_key(&headers, "cand_login", Some(&normalized_email));
+    if let Err(retry_secs) = limiter.check(&rate_key, 20, Duration::from_secs(60)) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            &format!("Too many login attempts; retry in {retry_secs}s"),
+            true,
+            &req_id,
+        );
+    }
     let Some(inv_repo) = &state.invites else {
         return error_response(
             StatusCode::NOT_IMPLEMENTED,
@@ -1942,12 +2206,21 @@ async fn candidate_login(
         Err(e) => return map_app_error(e.into(), &req_id),
     };
 
-    let normalized_email = body.email.trim().to_ascii_lowercase();
     if normalized_email.is_empty() || normalized_email != invite.candidate_email {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "EMAIL_NOT_AUTHORIZED",
             "Login email does not match the recruiter-invited email for this assessment",
+            false,
+            &req_id,
+        );
+    }
+
+    if invite.status == "LOCKED" {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "ASSESSMENT_LOCKED",
+            "This test has been locked due to proctoring policy limits. Contact your recruiter.",
             false,
             &req_id,
         );
@@ -2184,10 +2457,30 @@ async fn record_candidate_monitoring_event(
 
 async fn bootstrap_demo(
     State(state): State<ApiState>,
+    Extension(limiter): Extension<Arc<FixedWindowRateLimiter>>,
     headers: HeaderMap,
     raw_body: axum::body::Bytes,
 ) -> Response {
     let req_id = request_id_from(&headers);
+    if std::env::var("DISABLE_DEMO_BOOTSTRAP").as_deref() == Ok("true") {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "DEMO_DISABLED",
+            "Public demo bootstrap is disabled in this environment",
+            false,
+            &req_id,
+        );
+    }
+    let rate_key = client_rate_key(&headers, "demo_bootstrap", None);
+    if let Err(retry_secs) = limiter.check(&rate_key, 10, Duration::from_secs(60)) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            &format!("Demo bootstrap rate limit exceeded; retry in {retry_secs}s"),
+            true,
+            &req_id,
+        );
+    }
     let Some(rt) = &state.runtime else {
         return error_response(
             StatusCode::NOT_IMPLEMENTED,
@@ -2377,7 +2670,8 @@ async fn bootstrap_demo(
     let mut invite_email_out = None;
     if let Some(inv_repo) = &state.invites {
         let inv_id = Uuid::new_v4();
-        let inv_code = format!("HR-{}", inv_id.to_string()[..8].to_ascii_uppercase());
+        let inv_suffix = Uuid::new_v4().simple().to_string();
+        let inv_code = format!("HR-{}", inv_suffix[..16].to_ascii_uppercase());
         let inv_email = demo_req
             .candidate_email
             .unwrap_or_else(|| "candidate@demo.dev".to_string())
@@ -2952,5 +3246,265 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ws_res.status(), StatusCode::ACCEPTED);
+    }
+
+    #[derive(Default)]
+    struct MockInviteRepo {
+        invites: Mutex<HashMap<Uuid, CandidateInvite>>,
+    }
+
+    #[async_trait]
+    impl InviteMonitoringRepository for MockInviteRepo {
+        async fn create_invite(&self, invite: &CandidateInvite) -> Result<(), PortError> {
+            self.invites
+                .lock()
+                .unwrap()
+                .insert(invite.invite_id, invite.clone());
+            Ok(())
+        }
+        async fn list_invites(
+            &self,
+            organization_id: OrganizationId,
+        ) -> Result<Vec<CandidateInvite>, PortError> {
+            Ok(self
+                .invites
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|i| i.organization_id == organization_id)
+                .cloned()
+                .collect())
+        }
+        async fn get_invite(&self, invite_id: Uuid) -> Result<Option<CandidateInvite>, PortError> {
+            Ok(self.invites.lock().unwrap().get(&invite_id).cloned())
+        }
+        async fn find_invite_by_code(
+            &self,
+            invite_code: &str,
+        ) -> Result<Option<CandidateInvite>, PortError> {
+            Ok(self
+                .invites
+                .lock()
+                .unwrap()
+                .values()
+                .find(|i| i.invite_code == invite_code)
+                .cloned())
+        }
+        async fn find_invite_by_workspace(
+            &self,
+            workspace_id: WorkspaceId,
+        ) -> Result<Option<CandidateInvite>, PortError> {
+            Ok(self
+                .invites
+                .lock()
+                .unwrap()
+                .values()
+                .find(|i| i.workspace_id == Some(workspace_id))
+                .cloned())
+        }
+        async fn bind_session_workspace(
+            &self,
+            invite_id: Uuid,
+            session_id: SessionId,
+            workspace_id: WorkspaceId,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<CandidateInvite, PortError> {
+            let mut map = self.invites.lock().unwrap();
+            let inv = map.get_mut(&invite_id).unwrap();
+            inv.session_id = Some(session_id);
+            inv.workspace_id = Some(workspace_id);
+            inv.last_heartbeat_at = Some(now);
+            Ok(inv.clone())
+        }
+        async fn mark_session_started(
+            &self,
+            invite_id: Uuid,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<CandidateInvite, PortError> {
+            let mut map = self.invites.lock().unwrap();
+            let inv = map.get_mut(&invite_id).unwrap();
+            inv.status = "STARTED".to_string();
+            inv.started_at = Some(now);
+            Ok(inv.clone())
+        }
+        async fn update_monitoring_policy(
+            &self,
+            invite_id: Uuid,
+            _organization_id: OrganizationId,
+            policy: &MonitoringPolicy,
+        ) -> Result<CandidateInvite, PortError> {
+            let mut map = self.invites.lock().unwrap();
+            let inv = map.get_mut(&invite_id).unwrap();
+            inv.monitoring_policy = policy.clone();
+            Ok(inv.clone())
+        }
+        async fn record_monitoring_event(&self, _event: &MonitoringEvent) -> Result<(), PortError> {
+            Ok(())
+        }
+        async fn update_test_progress(
+            &self,
+            _workspace_id: WorkspaceId,
+            _passed: u32,
+            _total: u32,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), PortError> {
+            Ok(())
+        }
+        async fn mark_submitted(
+            &self,
+            _workspace_id: WorkspaceId,
+            _score: &str,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), PortError> {
+            Ok(())
+        }
+        async fn list_monitoring_events(
+            &self,
+            _invite_id: Uuid,
+            _organization_id: OrganizationId,
+        ) -> Result<Vec<MonitoringEvent>, PortError> {
+            Ok(Vec::new())
+        }
+        async fn reset_invite_session(
+            &self,
+            invite_id: Uuid,
+            _organization_id: OrganizationId,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(CandidateInvite, Option<WorkspaceId>), PortError> {
+            let map = self.invites.lock().unwrap();
+            let inv = map.get(&invite_id).unwrap().clone();
+            Ok((inv, None))
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_enforces_ai_preview_timer_locked_and_rate_limits() {
+        let (mut state, _repo) = make_state();
+        let inv_repo = Arc::new(MockInviteRepo::default());
+        state.invites = Some(inv_repo.clone());
+        let router = build_router(state.clone(), Duration::from_secs(5), 1024 * 1024);
+
+        let org_id = OrganizationId::new_v4();
+        let cand_id = CandidateId::new_v4();
+        let ws_id = WorkspaceId::new_v4();
+        let inv_id = Uuid::new_v4();
+
+        inv_repo
+            .create_invite(&CandidateInvite {
+                invite_id: inv_id,
+                invite_code: "HR-TEST1234567890AB".to_string(),
+                organization_id: org_id,
+                assessment_id: AssessmentId::new_v4(),
+                assessment_version_id: AssessmentVersionId::new_v4(),
+                assessment_title: "Policy Enforcement".to_string(),
+                duration_minutes: 30,
+                candidate_id: cand_id,
+                candidate_email: "cand@example.com".to_string(),
+                candidate_name: "Cand".to_string(),
+                status: "STARTED".to_string(),
+                session_id: Some(SessionId::new_v4()),
+                workspace_id: Some(ws_id),
+                monitoring_policy: MonitoringPolicy {
+                    ai_assistant_enabled: false,
+                    ai_mode: "disabled".to_string(),
+                    preview_enabled: false,
+                    terminal_enabled: false,
+                    ..MonitoringPolicy::default()
+                },
+                tab_switch_count: 0,
+                paste_event_count: 0,
+                reset_count: 0,
+                last_test_passed: 0,
+                last_test_total: 0,
+                submission_score: None,
+                last_heartbeat_at: None,
+                started_at: Some(chrono::Utc::now()),
+                submitted_at: None,
+                created_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            enforce_workspace_policy(&state, ws_id, WorkspaceAction::AskAi, "r1")
+                .await
+                .is_err()
+        );
+        assert!(
+            enforce_workspace_policy(&state, ws_id, WorkspaceAction::StartPreview, "r2")
+                .await
+                .is_err()
+        );
+        assert!(
+            enforce_workspace_policy(&state, ws_id, WorkspaceAction::OpenTerminal, "r3")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            enforce_workspace_policy(&state, ws_id, WorkspaceAction::WriteFile, "r4")
+                .await
+                .unwrap(),
+            "disabled"
+        );
+
+        // Expired timer rejects WriteFile but still allows Finalize
+        {
+            let mut map = inv_repo.invites.lock().unwrap();
+            map.get_mut(&inv_id).unwrap().started_at =
+                Some(chrono::Utc::now() - chrono::Duration::minutes(45));
+        }
+        assert!(
+            enforce_workspace_policy(&state, ws_id, WorkspaceAction::WriteFile, "r5")
+                .await
+                .is_err()
+        );
+        assert!(
+            enforce_workspace_policy(&state, ws_id, WorkspaceAction::Finalize, "r6")
+                .await
+                .is_ok()
+        );
+
+        // Login rate limiting triggers HTTP 429 on burst requests
+        for _ in 0..20 {
+            let res = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/candidate/login")
+                        .header("content-type", "application/json")
+                        .header("x-forwarded-for", "203.0.113.9")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "invite_code": "WRONG",
+                                "email": "brute@example.com"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+        let limited = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/candidate/login")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", "203.0.113.9")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "invite_code": "WRONG",
+                            "email": "brute@example.com"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }
