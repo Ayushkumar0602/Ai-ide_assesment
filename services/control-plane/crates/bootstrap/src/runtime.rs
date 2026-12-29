@@ -530,6 +530,8 @@ impl LightweightOnDemandRuntime {
                     .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
             }
         }
+        restrict_hidden_dir_permissions(&self.data_root.join("hidden-suites"));
+        restrict_hidden_dir_permissions(&hidden_dir);
         Ok(base_dir)
     }
 
@@ -719,12 +721,17 @@ impl LightweightOnDemandRuntime {
             "healthy": true,
             "expires_at": Utc::now() + ChronoDuration::hours(4)
         });
+        let gateway_secret = std::env::var("INTERNAL_GATEWAY_SECRET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "local-dev-gateway-secret".to_string());
         let res = self
             .http
             .post(format!(
                 "{}/internal/preview-routes",
                 self.gateway_url.trim_end_matches('/')
             ))
+            .header("x-internal-gateway-secret", &gateway_secret)
             .json(&preview_payload)
             .send()
             .await
@@ -741,6 +748,10 @@ impl LightweightOnDemandRuntime {
     }
 
     async fn deregister_preview_route(&self, workspace_id: WorkspaceId, app_port: u16) {
+        let gateway_secret = std::env::var("INTERNAL_GATEWAY_SECRET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "local-dev-gateway-secret".to_string());
         let _ = self
             .http
             .delete(format!(
@@ -749,6 +760,7 @@ impl LightweightOnDemandRuntime {
                 workspace_id,
                 app_port
             ))
+            .header("x-internal-gateway-secret", &gateway_secret)
             .send()
             .await;
     }
@@ -916,6 +928,7 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             Some(hidden_count),
             title_from_readme,
         )?;
+        enforce_locked_os_permissions(&ws_dir);
         info!(
             workspace_id = %ws.workspace_id,
             hidden_tests = hidden_count,
@@ -1453,6 +1466,7 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             .join("workspaces")
             .join(workspace_id.to_string());
         if ws_dir.exists() {
+            restore_writable_permissions(&ws_dir);
             fs::remove_dir_all(&ws_dir).map_err(|e| {
                 ApplicationError::Infrastructure(format!("failed removing workspace dir: {e}"))
             })?;
@@ -1516,6 +1530,7 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             Some(hidden_count),
             title_from_readme,
         )?;
+        enforce_locked_os_permissions(&ws_dir);
         Ok(self.build_runtime_info(&fresh_entry))
     }
 
@@ -1753,6 +1768,10 @@ fn parse_node_test_counts(
 }
 
 fn cow_link_or_copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    cow_link_or_copy_dir_inner(src, dst, src)
+}
+
+fn cow_link_or_copy_dir_inner(src: &Path, dst: &Path, root: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -1764,13 +1783,76 @@ fn cow_link_or_copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
         let target = dst.join(&name);
         if path.is_dir() {
-            cow_link_or_copy_dir(&path, &target)?;
-        } else if fs::hard_link(&path, &target).is_err() {
-            fs::copy(&path, &target)?;
+            cow_link_or_copy_dir_inner(&path, &target, root)?;
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            // Never hard-link locked files so OS chmod 0444 inside a workspace cannot alter base-repos.
+            if is_locked_workspace_file(&rel) || fs::hard_link(&path, &target).is_err() {
+                fs::copy(&path, &target)?;
+            }
         }
     }
     Ok(())
 }
+
+#[cfg(unix)]
+fn restrict_hidden_dir_permissions(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(dir) {
+        let mut perms = meta.permissions();
+        perms.set_mode(0o700);
+        let _ = fs::set_permissions(dir, perms);
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_hidden_dir_permissions(_dir: &Path) {}
+
+#[cfg(unix)]
+fn enforce_locked_os_permissions(ws_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for rel in list_relative_files(ws_dir) {
+        if is_locked_workspace_file(&rel) {
+            let full = ws_dir.join(&rel);
+            if let Ok(meta) = fs::metadata(&full) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o444);
+                let _ = fs::set_permissions(&full, perms);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn enforce_locked_os_permissions(_ws_dir: &Path) {}
+
+#[cfg(unix)]
+fn restore_writable_permissions(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = fs::metadata(&p) {
+                let mut perms = meta.permissions();
+                if p.is_dir() {
+                    perms.set_mode(0o755);
+                    let _ = fs::set_permissions(&p, perms);
+                    restore_writable_permissions(&p);
+                } else {
+                    perms.set_mode(0o644);
+                    let _ = fs::set_permissions(&p, perms);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_writable_permissions(_dir: &Path) {}
 
 fn safe_node_path() -> String {
     let mut dirs = Vec::new();
@@ -2086,6 +2168,20 @@ mod tests {
         assert_eq!(graded["evaluation"]["passed_tests"], 10);
         assert_eq!(graded["evaluation"]["total_tests"], 10);
 
+        // Verify locked files are OS-enforced read-only (0444) inside workspace
+        assert!(
+            fs::metadata(
+                temp_root
+                    .join("workspaces")
+                    .join(ws_id.to_string())
+                    .join("test/public.test.js")
+            )
+            .unwrap()
+            .permissions()
+            .readonly()
+        );
+
+        restore_writable_permissions(&temp_root);
         let _ = fs::remove_dir_all(&temp_root);
     }
 

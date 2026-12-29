@@ -17,7 +17,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use hyper_util::rt::TokioIo;
-use platform_security::AuthContext;
+use platform_security::{AuthContext, constant_time_eq};
 use platform_types::{CandidateId, OrganizationId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -173,6 +173,7 @@ pub struct GatewayState {
     pub http_client: reqwest::Client,
     pub portal_origin: String,
     pub allow_unauthenticated_local_preview: bool,
+    pub internal_secret: Option<String>,
 }
 
 impl GatewayState {
@@ -191,6 +192,7 @@ impl GatewayState {
             http_client,
             portal_origin: portal_origin.into(),
             allow_unauthenticated_local_preview: false,
+            internal_secret: None,
         })
     }
 
@@ -199,6 +201,25 @@ impl GatewayState {
         self.allow_unauthenticated_local_preview = enabled;
         self
     }
+
+    #[must_use]
+    pub fn with_internal_secret(mut self, secret: impl Into<String>) -> Self {
+        self.internal_secret = Some(secret.into());
+        self
+    }
+}
+
+fn check_internal_secret(state: &GatewayState, headers: &HeaderMap) -> bool {
+    let Some(expected) = &state.internal_secret else {
+        return true;
+    };
+    let Some(provided) = headers
+        .get("x-internal-gateway-secret")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    constant_time_eq(provided.as_bytes(), expected.as_bytes())
 }
 
 pub fn build_preview_router(state: GatewayState) -> Router {
@@ -233,8 +254,16 @@ pub fn build_preview_router(state: GatewayState) -> Router {
 
 async fn register_ide_route_handler(
     State(state): State<GatewayState>,
+    headers: HeaderMap,
     Json(route): Json<IdeRoute>,
 ) -> Response {
+    if !check_internal_secret(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "unauthorized internal gateway call",
+        )
+            .into_response();
+    }
     match state.registry.register_ide_route(route) {
         Ok(()) => StatusCode::CREATED.into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -243,8 +272,16 @@ async fn register_ide_route_handler(
 
 async fn register_preview_route_handler(
     State(state): State<GatewayState>,
+    headers: HeaderMap,
     Json(route): Json<PreviewRoute>,
 ) -> Response {
+    if !check_internal_secret(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "unauthorized internal gateway call",
+        )
+            .into_response();
+    }
     match state.registry.register_route(route) {
         Ok(origin) => (
             StatusCode::CREATED,
@@ -257,8 +294,16 @@ async fn register_preview_route_handler(
 
 async fn deregister_preview_route_handler(
     State(state): State<GatewayState>,
+    headers: HeaderMap,
     Path((workspace_id, port)): Path<(Uuid, u16)>,
 ) -> Response {
+    if !check_internal_secret(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "unauthorized internal gateway call",
+        )
+            .into_response();
+    }
     let removed = state
         .registry
         .deregister_port(WorkspaceId::from_uuid(workspace_id), port);
@@ -768,6 +813,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after.status(), StatusCode::NOT_FOUND);
+
+        // Internal route secret enforcement
+        let sec_state = GatewayState::new(registry.clone(), "https://portal.platform.example")
+            .unwrap()
+            .with_internal_secret("super-secret-gw");
+        let sec_gw = build_preview_router(sec_state);
+        let route_payload = serde_json::json!({
+            "preview_token": "tok-sec",
+            "organization_id": org,
+            "candidate_id": cand_a,
+            "workspace_id": ws_a,
+            "service_name": "app",
+            "upstream_host": "127.0.0.1",
+            "internal_port": port,
+            "healthy": true,
+            "expires_at": (Utc::now() + ChronoDuration::minutes(10)),
+        })
+        .to_string();
+
+        let unauth_reg = sec_gw
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri("/internal/preview-routes")
+                    .header("content-type", "application/json")
+                    .body(Body::from(route_payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_reg.status(), StatusCode::UNAUTHORIZED);
+
+        let auth_reg = sec_gw
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri("/internal/preview-routes")
+                    .header("content-type", "application/json")
+                    .header("x-internal-gateway-secret", "super-secret-gw")
+                    .body(Body::from(route_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_reg.status(), StatusCode::CREATED);
 
         server_task.abort();
     }

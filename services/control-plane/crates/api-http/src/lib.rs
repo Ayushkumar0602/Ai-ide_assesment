@@ -28,7 +28,7 @@ use control_plane_ports::{
     AiAuditLogRecord, CandidateInvite, IdempotentResult, InviteMonitoringRepository,
     MonitoringEvent, MonitoringPolicy, SubmissionDossierRecord,
 };
-use platform_security::{AuthContext, SecurityError};
+use platform_security::{AuthContext, SecurityError, SignedTokenCodec, constant_time_eq};
 use platform_types::{
     AssessmentId, AssessmentVersionId, CandidateId, IdempotencyKey, OrganizationId, SessionId,
     Sha256Digest, StateVersion, WorkspaceId,
@@ -663,6 +663,7 @@ pub fn build_router(state: ApiState, request_timeout: Duration, max_body_bytes: 
         .route("/v1/invites/{invite_id}/reset", post(reset_invite_session))
         .route("/v1/candidate/invite-info", get(get_candidate_invite_info))
         .route("/v1/candidate/login", post(candidate_login))
+        .route("/v1/recruiter/login", post(recruiter_login))
         .route(
             "/v1/candidate/invites/{invite_id}/start",
             post(start_candidate_invite),
@@ -2498,11 +2499,14 @@ async fn candidate_login(
         })
         .await;
 
-    let bearer_token = format!(
-        "{}:{}:candidate",
-        bound_invite.organization_id.as_uuid(),
-        bound_invite.candidate_id.as_uuid()
-    );
+    let cand_auth_for_token = AuthContext {
+        actor_id: bound_invite.candidate_id.as_uuid(),
+        organization_id: bound_invite.organization_id,
+        role: platform_security::ActorRole::Candidate,
+        candidate_id: Some(bound_invite.candidate_id),
+        bound_workspace_id: bound_invite.workspace_id,
+    };
+    let bearer_token = SignedTokenCodec::from_env().issue(&cand_auth_for_token);
 
     (
         StatusCode::OK,
@@ -2510,6 +2514,73 @@ async fn candidate_login(
             "bearer_token": bearer_token,
             "invite": bound_invite,
             "runtime": runtime_info,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct RecruiterLoginBody {
+    organization_id: Uuid,
+    #[serde(default)]
+    email: Option<String>,
+    access_key: String,
+}
+
+async fn recruiter_login(
+    Extension(limiter): Extension<Arc<FixedWindowRateLimiter>>,
+    headers: HeaderMap,
+    Json(body): Json<RecruiterLoginBody>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let email = body
+        .email
+        .as_deref()
+        .unwrap_or("recruiter@platform.local")
+        .trim()
+        .to_ascii_lowercase();
+    let rate_key = client_rate_key(&headers, "recruiter_login", Some(&email));
+    if let Err(retry_secs) = limiter.check(&rate_key, 15, Duration::from_secs(60)) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            &format!("Too many recruiter login attempts; retry in {retry_secs}s"),
+            true,
+            &req_id,
+        );
+    }
+
+    let expected_key = std::env::var("RECRUITER_ACCESS_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "recruiter-dev-key".to_string());
+    if !constant_time_eq(body.access_key.as_bytes(), expected_key.as_bytes()) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_CREDENTIALS",
+            "Invalid recruiter access key",
+            false,
+            &req_id,
+        );
+    }
+
+    let actor_id = Uuid::new_v4();
+    let org_id = OrganizationId::from_uuid(body.organization_id);
+    let auth_ctx = AuthContext {
+        actor_id,
+        organization_id: org_id,
+        role: platform_security::ActorRole::Recruiter,
+        candidate_id: None,
+        bound_workspace_id: None,
+    };
+    let bearer_token = SignedTokenCodec::from_env().issue(&auth_ctx);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "bearer_token": bearer_token,
+            "organization_id": org_id.as_uuid(),
+            "actor_id": actor_id,
+            "email": email,
         })),
     )
         .into_response()
@@ -2867,7 +2938,14 @@ async fn bootstrap_demo(
         }
     }
 
-    let bearer_token = format!("{}:{}:candidate", org_id.as_uuid(), cand_id.as_uuid());
+    let demo_cand_auth = AuthContext {
+        actor_id: cand_id.as_uuid(),
+        organization_id: org_id,
+        role: platform_security::ActorRole::Candidate,
+        candidate_id: Some(cand_id),
+        bound_workspace_id: Some(ws.workspace_id),
+    };
+    let bearer_token = SignedTokenCodec::from_env().issue(&demo_cand_auth);
     (
         StatusCode::CREATED,
         Json(DemoBootstrapResponse {
@@ -3666,6 +3744,7 @@ mod tests {
             assert_ne!(res.status(), StatusCode::TOO_MANY_REQUESTS);
         }
         let limited = router
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -3684,5 +3763,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Recruiter login rejects bad key and issues signed HMAC bearer token on valid key
+        let bad_rec = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/recruiter/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "organization_id": org_id.as_uuid(),
+                            "email": "lead@company.com",
+                            "access_key": "wrong-key"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_rec.status(), StatusCode::UNAUTHORIZED);
+
+        let ok_rec = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/recruiter/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "organization_id": org_id.as_uuid(),
+                            "email": "lead@company.com",
+                            "access_key": "recruiter-dev-key"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_rec.status(), StatusCode::OK);
+        let rec_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(ok_rec.into_body(), 65536).await.unwrap()).unwrap();
+        let rec_token = rec_body["bearer_token"].as_str().unwrap();
+        assert!(rec_token.starts_with("v1."));
+        let verified = SignedTokenCodec::from_env().verify(rec_token).unwrap();
+        assert_eq!(verified.role, platform_security::ActorRole::Recruiter);
+        assert_eq!(verified.organization_id, org_id);
     }
 }

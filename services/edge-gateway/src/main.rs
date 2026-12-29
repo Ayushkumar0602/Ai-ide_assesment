@@ -23,9 +23,17 @@ async fn main() -> ExitCode {
         }
     };
 
+    let internal_secret = std::env::var("INTERNAL_GATEWAY_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "local-dev-gateway-secret".to_string());
+    let local_browser_mode = std::env::var("GATEWAY_REQUIRE_AUTH").as_deref() != Ok("true");
+
     let registry = PreviewRouteRegistry::new("127.0.0.1:8090", true);
     let state = match GatewayState::new(registry, "http://localhost:5174") {
-        Ok(s) => s.with_local_browser_mode(true),
+        Ok(s) => s
+            .with_local_browser_mode(local_browser_mode)
+            .with_internal_secret(internal_secret),
         Err(e) => {
             eprintln!("failed to build gateway client: {e}");
             return ExitCode::FAILURE;

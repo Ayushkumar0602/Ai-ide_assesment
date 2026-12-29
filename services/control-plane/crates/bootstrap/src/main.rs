@@ -12,7 +12,7 @@ use control_plane_application::{ControlPlaneService, HealthService, SystemClock,
 use control_plane_ports::ReadinessProbe;
 use http::HeaderMap;
 use platform_config::ControlPlaneConfig;
-use platform_security::{ActorRole, AuthContext};
+use platform_security::{ActorRole, AuthContext, SignedTokenCodec};
 use platform_telemetry::init_tracing;
 use platform_types::OrganizationId;
 use runtime::LightweightOnDemandRuntime;
@@ -21,10 +21,24 @@ use tokio::{net::TcpListener, signal};
 use tracing::{error, info};
 use uuid::Uuid;
 
-struct BearerScaffoldAuthenticator;
+struct SignedBearerAuthenticator {
+    codec: SignedTokenCodec,
+    allow_legacy_unverified: bool,
+}
+
+impl SignedBearerAuthenticator {
+    fn from_env() -> Self {
+        let allow_legacy_unverified =
+            std::env::var("ALLOW_LEGACY_UNVERIFIED_TOKENS").as_deref() == Ok("true");
+        Self {
+            codec: SignedTokenCodec::from_env(),
+            allow_legacy_unverified,
+        }
+    }
+}
 
 #[async_trait]
-impl RequestAuthenticator for BearerScaffoldAuthenticator {
+impl RequestAuthenticator for SignedBearerAuthenticator {
     async fn authenticate(&self, headers: &HeaderMap) -> Result<AuthContext, AuthError> {
         let header = headers
             .get(http::header::AUTHORIZATION)
@@ -34,6 +48,17 @@ impl RequestAuthenticator for BearerScaffoldAuthenticator {
         let token = header
             .strip_prefix("Bearer ")
             .ok_or_else(|| AuthError("invalid Authorization scheme".to_string()))?;
+
+        if token.starts_with("v1.") {
+            return self.codec.verify(token).map_err(AuthError);
+        }
+
+        if !self.allow_legacy_unverified {
+            return Err(AuthError(
+                "unsigned legacy bearer tokens are disabled; obtain a signed session token"
+                    .to_string(),
+            ));
+        }
 
         let parts: Vec<&str> = token.split(':').collect();
         if parts.len() != 3 {
@@ -126,7 +151,7 @@ async fn main() -> ExitCode {
         ApiState {
             health,
             control_plane,
-            authenticator: Arc::new(BearerScaffoldAuthenticator),
+            authenticator: Arc::new(SignedBearerAuthenticator::from_env()),
             runtime: Some(runtime),
             invites: Some(pg_store),
         },

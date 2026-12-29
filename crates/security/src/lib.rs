@@ -1,9 +1,14 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    path::{Component, Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use platform_types::{CandidateId, OrganizationId, WorkspaceId};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -120,6 +125,131 @@ pub fn normalize_workspace_relative_path(raw: &str) -> Result<PathBuf, SecurityE
     Ok(clean)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SignedTokenClaims {
+    v: u8,
+    exp: u64,
+    ctx: AuthContext,
+}
+
+/// Cryptographic HMAC-SHA256 token codec (`v1.<payload_b64>.<sig_b64>`) preventing unsigned token forgery.
+#[derive(Clone)]
+pub struct SignedTokenCodec {
+    secret: Vec<u8>,
+    ttl_secs: u64,
+}
+
+impl SignedTokenCodec {
+    #[must_use]
+    pub fn new(secret: impl Into<Vec<u8>>, ttl_secs: u64) -> Self {
+        Self {
+            secret: secret.into(),
+            ttl_secs: ttl_secs.max(60),
+        }
+    }
+
+    #[must_use]
+    pub fn from_env() -> Self {
+        let secret = std::env::var("AUTH_SIGNING_SECRET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "dev-only-change-in-prod-signing-key-32bytes".to_string());
+        Self::new(secret.into_bytes(), 12 * 3600)
+    }
+
+    #[must_use]
+    pub fn issue(&self, ctx: &AuthContext) -> String {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let claims = SignedTokenClaims {
+            v: 1,
+            exp: now_secs.saturating_add(self.ttl_secs),
+            ctx: ctx.clone(),
+        };
+        let payload_bytes = serde_json::to_vec(&claims).unwrap_or_default();
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload_bytes);
+        let mac = hmac_sha256(&self.secret, payload_b64.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(mac);
+        format!("v1.{payload_b64}.{sig_b64}")
+    }
+
+    pub fn verify(&self, token: &str) -> Result<AuthContext, String> {
+        let mut parts = token.split('.');
+        let (Some(ver), Some(payload_b64), Some(sig_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err("invalid signed token envelope".to_string());
+        };
+        if ver != "v1" {
+            return Err("unsupported token version".to_string());
+        }
+        let provided_sig = URL_SAFE_NO_PAD
+            .decode(sig_b64)
+            .map_err(|_| "invalid token signature encoding".to_string())?;
+        let expected_sig = hmac_sha256(&self.secret, payload_b64.as_bytes());
+        if !constant_time_eq(&provided_sig, &expected_sig) {
+            return Err("invalid token signature".to_string());
+        }
+        let payload_bytes = URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .map_err(|_| "invalid token payload encoding".to_string())?;
+        let claims: SignedTokenClaims = serde_json::from_slice(&payload_bytes)
+            .map_err(|_| "malformed token claims".to_string())?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if claims.exp < now_secs {
+            return Err("token expired".to_string());
+        }
+        Ok(claims.ctx)
+    }
+}
+
+/// Constant-time slice comparison to mitigate HMAC timing side channels.
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut padded_key = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        padded_key[..32].copy_from_slice(&hashed);
+    } else {
+        padded_key[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= padded_key[i];
+        opad[i] ^= padded_key[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let outer_hash = outer.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_hash);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +296,30 @@ mod tests {
         assert!(normalize_workspace_relative_path("/etc/passwd").is_err());
         assert!(normalize_workspace_relative_path("").is_err());
         assert!(normalize_workspace_relative_path("foo\0bar").is_err());
+    }
+
+    #[test]
+    fn signed_token_codec_verifies_valid_and_rejects_tampered_tokens() {
+        let codec = SignedTokenCodec::new(b"test-secret-key".to_vec(), 300);
+        let org = OrganizationId::new_v4();
+        let cand = CandidateId::new_v4();
+        let ctx = AuthContext {
+            actor_id: cand.as_uuid(),
+            organization_id: org,
+            role: ActorRole::Candidate,
+            candidate_id: Some(cand),
+            bound_workspace_id: None,
+        };
+        let token = codec.issue(&ctx);
+        assert!(token.starts_with("v1."));
+        assert_eq!(codec.verify(&token).unwrap(), ctx);
+
+        // Tamper signature byte
+        let mut chars: Vec<char> = token.chars().collect();
+        let last = chars.last_mut().unwrap();
+        *last = if *last == 'A' { 'B' } else { 'A' };
+        let tampered: String = chars.into_iter().collect();
+        assert!(codec.verify(&tampered).is_err());
+        assert!(codec.verify("raw:unsigned:token").is_err());
     }
 }

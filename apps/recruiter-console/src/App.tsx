@@ -14,8 +14,6 @@ import {
 const API_BASE = "http://127.0.0.1:8080";
 const CANDIDATE_PORTAL_URL = "http://127.0.0.1:5174";
 const DEFAULT_ORG_ID = "11111111-1111-4111-8111-111111111111";
-const DEFAULT_RECRUITER_ID = "22222222-2222-4222-8222-222222222222";
-const RECRUITER_TOKEN = `${DEFAULT_ORG_ID}:${DEFAULT_RECRUITER_ID}:recruiter`;
 
 const client = new PlatformApiClient(API_BASE);
 
@@ -89,6 +87,11 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
 
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [recruiterToken, setRecruiterToken] = useState<string | null>(() =>
+    typeof window !== "undefined" ? sessionStorage.getItem("recruiter_signed_token") : null,
+  );
+  const [recruiterKeyInput, setRecruiterKeyInput] = useState("");
+  const [needsRecruiterLogin, setNeedsRecruiterLogin] = useState(false);
   const [log, setLog] = useState<string[]>([]);
 
   const pushLog = useCallback(
@@ -96,11 +99,40 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     [],
   );
 
+  const authenticateRecruiter = useCallback(
+    async (accessKey?: string): Promise<string> => {
+      const res = await client.request<{ bearer_token: string }>("/v1/recruiter/login", {
+        method: "POST",
+        body: JSON.stringify({
+          organization_id: DEFAULT_ORG_ID,
+          email: "recruiter@platform.local",
+          access_key: accessKey ?? (recruiterKeyInput.trim() || "recruiter-dev-key"),
+        }),
+      });
+      sessionStorage.setItem("recruiter_signed_token", res.bearer_token);
+      setRecruiterToken(res.bearer_token);
+      setNeedsRecruiterLogin(false);
+      return res.bearer_token;
+    },
+    [recruiterKeyInput],
+  );
+
+  const ensureRecruiterToken = useCallback(async (): Promise<string> => {
+    if (recruiterToken) return recruiterToken;
+    try {
+      return await authenticateRecruiter();
+    } catch (e) {
+      setNeedsRecruiterLogin(true);
+      throw e;
+    }
+  }, [authenticateRecruiter, recruiterToken]);
+
   const loadAssessments = useCallback(
     async (preferId?: string) => {
       try {
+        const tok = await ensureRecruiterToken();
         const list = await client.request<AssessmentDto[]>("/v1/assessments", {
-          token: RECRUITER_TOKEN,
+          token: tok,
         });
         setAssessments(list);
         if (preferId) {
@@ -115,19 +147,20 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
         return [];
       }
     },
-    [pushLog, selectedAssessment],
+    [ensureRecruiterToken, pushLog, selectedAssessment],
   );
 
   const loadInvites = useCallback(async () => {
     try {
+      const tok = await ensureRecruiterToken();
       const list = await client.request<CandidateInvite[]>("/v1/invites", {
-        token: RECRUITER_TOKEN,
+        token: tok,
       });
       setInvites(list);
     } catch (e) {
       pushLog(`Error loading invites: ${(e as Error).message}`);
     }
-  }, [pushLog]);
+  }, [ensureRecruiterToken, pushLog]);
 
   useEffect(() => {
     void loadAssessments();
@@ -149,7 +182,7 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     try {
       const created = await client.request<AssessmentDto>("/v1/assessments", {
         method: "POST",
-        token: RECRUITER_TOKEN,
+        token: await ensureRecruiterToken(),
         body: JSON.stringify({
           organization_id: DEFAULT_ORG_ID,
           title: title.trim(),
@@ -191,7 +224,7 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     try {
       const res = await client.request<AnalysisResult>("/v1/assessments/analyze", {
         method: "POST",
-        token: RECRUITER_TOKEN,
+        token: await ensureRecruiterToken(),
         body: JSON.stringify({
           name: tplId,
           archive_base64: null,
@@ -221,7 +254,7 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
         githubUrl.trim().replace(/\.git$/, "").split("/").pop() || "github-repo";
       const res = await client.request<AnalysisResult>("/v1/assessments/analyze", {
         method: "POST",
-        token: RECRUITER_TOKEN,
+        token: await ensureRecruiterToken(),
         body: JSON.stringify({
           name: repoName,
           archive_base64: null,
@@ -246,7 +279,7 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     try {
       const res = await client.request<AnalysisResult>("/v1/assessments/analyze", {
         method: "POST",
-        token: RECRUITER_TOKEN,
+        token: await ensureRecruiterToken(),
         body: JSON.stringify({
           name: archiveName.replace(/\.zip$/i, "") || "uploaded-repo",
           archive_base64: archiveBase64,
@@ -268,16 +301,17 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     setBusy(true);
     setErrorMsg(null);
     try {
+      const tok = await ensureRecruiterToken();
       const freshAssessment = await client.request<AssessmentDto>(
         `/v1/assessments/${selectedAssessment.assessment_id}`,
-        { token: RECRUITER_TOKEN },
+        { token: tok },
       );
 
       const ver = await client.request<AssessmentVersionDto>(
         `/v1/assessments/${freshAssessment.assessment_id}/versions`,
         {
           method: "POST",
-          token: RECRUITER_TOKEN,
+          token: tok,
           body: JSON.stringify({
             repository_digest: analysis.repository_digest,
             environment_definition: analysis.proposed_manifest,
@@ -290,7 +324,7 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
         `/v1/assessments/${freshAssessment.assessment_id}/validate`,
         {
           method: "POST",
-          token: RECRUITER_TOKEN,
+          token: tok,
           body: JSON.stringify({
             version_number: ver.version_number,
             expected_state_version: ver.state_version,
@@ -302,7 +336,7 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
         `/v1/assessments/${freshAssessment.assessment_id}/publish`,
         {
           method: "POST",
-          token: RECRUITER_TOKEN,
+          token: tok,
           body: JSON.stringify({
             version_number: validated.version_number,
             expected_state_version: validated.state_version,
@@ -333,7 +367,7 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     try {
       const invite = await client.request<CandidateInvite>("/v1/invites", {
         method: "POST",
-        token: RECRUITER_TOKEN,
+        token: await ensureRecruiterToken(),
         body: JSON.stringify({
           assessment_id: selectedAssessment.assessment_id,
           assessment_version_id: publishedVersion.assessment_version_id,
@@ -358,15 +392,16 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     setBusy(true);
     setErrorMsg(null);
     try {
+      const tok = await ensureRecruiterToken();
       await client.request<CandidateInvite>(`/v1/invites/${invite.invite_id}/reset`, {
         method: "POST",
-        token: RECRUITER_TOKEN,
+        token: tok,
       });
       await loadInvites();
       if (selectedInviteEvents?.invite.invite_id === invite.invite_id) {
         const events = await client.request<MonitoringEvent[]>(
           `/v1/invites/${invite.invite_id}/events`,
-          { token: RECRUITER_TOKEN },
+          { token: tok },
         );
         setSelectedInviteEvents({ invite: { ...invite, status: "RESET" }, events });
       }
@@ -382,7 +417,7 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     try {
       await client.request<CandidateInvite>(`/v1/invites/${inv.invite_id}/monitoring`, {
         method: "PUT",
-        token: RECRUITER_TOKEN,
+        token: await ensureRecruiterToken(),
         body: JSON.stringify(nextPolicy),
       });
       await loadInvites();
@@ -396,7 +431,7 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     try {
       const events = await client.request<MonitoringEvent[]>(
         `/v1/invites/${invite.invite_id}/events`,
-        { token: RECRUITER_TOKEN },
+        { token: await ensureRecruiterToken() },
       );
       setSelectedInviteEvents({ invite, events });
     } catch (e) {
@@ -410,7 +445,7 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     try {
       const dossier = await client.request<CandidateDossierResponse>(
         `/v1/invites/${invite.invite_id}/dossier`,
-        { token: RECRUITER_TOKEN },
+        { token: await ensureRecruiterToken() },
       );
       setSelectedDossier(dossier);
       setDossierTab("overview");
@@ -526,6 +561,48 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
           </a>
         </div>
       </header>
+
+      {needsRecruiterLogin && (
+        <div
+          style={{
+            margin: "14px 24px 0",
+            padding: "12px 14px",
+            background: "#121a2a",
+            border: "1px solid var(--blue)",
+            borderRadius: "8px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "12px",
+          }}
+        >
+          <span style={{ fontSize: "12.5px" }}>
+            Recruiter authentication required to issue a signed HMAC session token:
+          </span>
+          <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+            <input
+              type="password"
+              className="rc-input"
+              style={{ width: "220px" }}
+              value={recruiterKeyInput}
+              onChange={(e) => setRecruiterKeyInput(e.target.value)}
+              placeholder="Recruiter access key"
+            />
+            <button
+              type="button"
+              className="rc-btn rc-btn-green"
+              onClick={() => {
+                void authenticateRecruiter().then(() => {
+                  void loadAssessments();
+                  void loadInvites();
+                });
+              }}
+            >
+              Sign In
+            </button>
+          </div>
+        </div>
+      )}
 
       {errorMsg && (
         <div
