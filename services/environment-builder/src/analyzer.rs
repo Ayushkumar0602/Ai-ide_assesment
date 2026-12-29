@@ -163,7 +163,7 @@ impl RepoAnalyzer {
             }
         }
 
-        // 2. Python detection
+        // 2. Python / Django detection
         if has_file("pyproject.toml") || has_file("requirements.txt") {
             languages.push(DetectedLanguage::Python);
             runtimes.push(RuntimeSpec {
@@ -173,6 +173,49 @@ impl RepoAnalyzer {
             });
             if has_file("poetry.lock") || has_file("uv.lock") || has_file("requirements.txt") {
                 lockfiles.push("python-deps".to_string());
+            }
+            if test_commands.is_empty() {
+                test_commands.push(vec!["pytest".to_string()]);
+            }
+        }
+
+        // 3. Java / Spring Boot detection
+        if has_file("pom.xml") || has_file("mvnw") {
+            languages.push(DetectedLanguage::Java);
+            runtimes.push(RuntimeSpec {
+                name: "java".to_string(),
+                version: "17".to_string(),
+                base_image_digest: None,
+            });
+            if has_file("pom.xml") {
+                lockfiles.push("pom.xml".to_string());
+            }
+            if test_commands.is_empty() {
+                test_commands.push(vec![
+                    "sh".to_string(),
+                    "mvnw".to_string(),
+                    "test".to_string(),
+                ]);
+            }
+        }
+
+        // 4. C++ project detection
+        let has_cpp_sources = repo.files.keys().any(|p| {
+            let s = p.to_string_lossy();
+            s.ends_with(".cpp") || s.ends_with(".cc") || s.ends_with(".hpp")
+        });
+        if has_cpp_sources || has_file("test.sh") || has_file("CMakeLists.txt") {
+            languages.push(DetectedLanguage::Cpp);
+            runtimes.push(RuntimeSpec {
+                name: "cpp".to_string(),
+                version: "14".to_string(),
+                base_image_digest: None,
+            });
+            if has_file("test.sh") {
+                lockfiles.push("test.sh".to_string());
+                if test_commands.is_empty() {
+                    test_commands.push(vec!["sh".to_string(), "test.sh".to_string()]);
+                }
             }
         }
 

@@ -292,6 +292,7 @@ impl LlmProvider for AssessmentLlmEngine {
 
 struct RuntimeWorkspaceTools {
     entry: Arc<WorkspaceEntry>,
+    data_root: PathBuf,
 }
 
 #[async_trait]
@@ -335,34 +336,9 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
     }
 
     async fn run_public_tests(&self) -> Result<(i32, String), String> {
-        let test_files = discover_public_test_files(&self.entry.ws_dir);
-        let mut cmd = if !test_files.is_empty() {
-            let mut c = Command::new("node");
-            c.arg("--no-warnings").arg("--test");
-            for tf in &test_files {
-                c.arg(tf);
-            }
-            c
-        } else {
-            let mut c = Command::new("npm");
-            c.args(["test"]);
-            c
-        };
-        cmd.current_dir(&self.entry.ws_dir)
-            .env_clear()
-            .env("PATH", safe_node_path())
-            .kill_on_drop(true);
-        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
-            .await
-            .map_err(|_| "public test execution timed out".to_string())?
-            .map_err(|e| e.to_string())?;
-        let code = out.status.code().unwrap_or(-1);
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok((code, combined))
+        let (code, stdout, stderr) =
+            run_workspace_test_command(&self.entry.ws_dir, &self.data_root, 120).await?;
+        Ok((code, format!("{stdout}\n{stderr}")))
     }
 
     async fn edit_file(
@@ -455,47 +431,54 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
         }
         hidden_files.sort();
 
-        let mut cmd = if hidden_files.is_empty() {
-            let mut c = Command::new("npm");
-            c.arg("test");
-            c
+        let (exit_code_opt, combined) = if hidden_files.is_empty() {
+            let (code, stdout, stderr) = run_workspace_test_command(
+                &grading_dir,
+                &self.data_root,
+                timeout.as_secs().max(120),
+            )
+            .await?;
+            (Some(code), format!("{stdout}\n{stderr}"))
         } else {
-            let mut c = Command::new("node");
-            c.arg("--no-warnings").arg("--test");
+            let mut cmd = Command::new("node");
+            cmd.arg("--no-warnings").arg("--test");
             for f in &hidden_files {
-                c.arg(f);
+                cmd.arg(f);
             }
-            c
+            cmd.current_dir(&grading_dir)
+                .env_clear()
+                .env("PATH", safe_node_path())
+                .kill_on_drop(true);
+
+            let output = tokio::time::timeout(timeout, cmd.output())
+                .await
+                .map_err(|_| "hidden grader timed out".to_string())?
+                .map_err(|e| e.to_string())?;
+            let txt = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            (output.status.code(), txt)
         };
-        cmd.current_dir(&grading_dir)
-            .env_clear()
-            .env("PATH", safe_node_path())
-            .kill_on_drop(true);
 
-        let output = tokio::time::timeout(timeout, cmd.output())
-            .await
-            .map_err(|_| "hidden grader timed out".to_string())?
-            .map_err(|e| e.to_string())?;
+        let succeeded = exit_code_opt == Some(0);
+        let expected_total = if hidden_files.is_empty() {
+            collect_public_case_items(&grading_dir).len()
+        } else {
+            hidden_files
+                .iter()
+                .filter_map(|f| fs::read_to_string(grading_dir.join(f)).ok())
+                .map(|src| extract_test_names_from_js(&src).len())
+                .sum::<usize>()
+        };
 
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let expected_total = hidden_files
-            .iter()
-            .filter_map(|f| fs::read_to_string(grading_dir.join(f)).ok())
-            .map(|src| extract_test_names_from_js(&src).len())
-            .sum::<usize>();
-
-        let (passed, total) =
-            parse_node_test_counts(&combined, expected_total, output.status.success());
-        let summary = if output.status.success() {
-            format!("All {passed}/{total} hidden grading checks passed.")
+        let (passed, total) = parse_multi_stack_test_counts(&combined, expected_total, succeeded);
+        let summary = if succeeded {
+            format!("All {passed}/{total} grading checks passed.")
         } else {
             format!(
-                "{passed}/{total} hidden grading checks passed (exit {:?}). Review failing public & hidden invariants.",
-                output.status.code()
+                "{passed}/{total} grading checks passed (exit {exit_code_opt:?}). Review failing checks and invariants."
             )
         };
 
@@ -505,11 +488,11 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
         Ok(EvaluationRun {
             submission_id: submission.submission_id,
             state: EvaluationState::Completed,
-            exit_code: output.status.code(),
+            exit_code: exit_code_opt,
             passed_tests: u32::try_from(passed).unwrap_or(0),
             total_tests: u32::try_from(total).unwrap_or(1),
             duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
-            grader_version: "node-hidden-grader-v2".to_string(),
+            grader_version: "multi-stack-grader-v3".to_string(),
             candidate_visible_summary: summary,
         })
     }
@@ -1041,6 +1024,7 @@ impl LightweightOnDemandRuntime {
 
         let tools = RuntimeWorkspaceTools {
             entry: entry.clone(),
+            data_root: self.data_root.clone(),
         };
 
         let (gw_tx, forwarder) = if let Some(dto_tx) = stream_tx {
@@ -1511,34 +1495,11 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         workspace_id: WorkspaceId,
     ) -> Result<TestRunOutput, ApplicationError> {
         let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
-        let test_files = discover_public_test_files(&entry.ws_dir);
-        let mut cmd = if !test_files.is_empty() {
-            let mut c = Command::new("node");
-            c.arg("--no-warnings").arg("--test");
-            for tf in &test_files {
-                c.arg(tf);
-            }
-            c
-        } else {
-            let mut c = Command::new("npm");
-            c.args(["test"]);
-            c
-        };
-        cmd.current_dir(&entry.ws_dir)
-            .env_clear()
-            .env("PATH", safe_node_path())
-            .kill_on_drop(true);
+        let (exit_code, stdout, stderr) =
+            run_workspace_test_command(&entry.ws_dir, &self.data_root, 120)
+                .await
+                .map_err(ApplicationError::Infrastructure)?;
 
-        let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
-            .await
-            .map_err(|_| ApplicationError::Infrastructure("test execution timed out".to_string()))?
-            .map_err(|e| {
-                ApplicationError::Infrastructure(format!("failed spawning test run: {e}"))
-            })?;
-
-        let exit_code = out.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         let mut result = TestRunOutput {
             exit_code,
             stdout,
@@ -2072,11 +2033,63 @@ fn discover_public_test_files(ws_dir: &Path) -> Vec<String> {
     list_relative_files(ws_dir)
         .into_iter()
         .filter(|rel| {
-            (rel.ends_with(".test.js") || rel.ends_with(".spec.js"))
-                && !rel.contains("hidden")
+            !rel.contains("hidden")
                 && !rel.starts_with(".platform")
+                && !rel.starts_with("frontend/")
+                && (rel.ends_with(".test.js")
+                    || rel.ends_with(".spec.js")
+                    || (rel.ends_with(".py")
+                        && (rel.contains("tests/") || rel.ends_with("_test.py")))
+                    || rel.ends_with("Test.java")
+                    || rel.ends_with("Tests.java")
+                    || (rel.starts_with("tests/") && rel.ends_with(".cpp")))
         })
         .collect()
+}
+
+fn extract_test_names_from_source(rel_path: &str, source: &str) -> Vec<(usize, String)> {
+    if rel_path.ends_with(".js") || rel_path.ends_with(".mjs") {
+        return extract_test_names_from_js(source);
+    }
+    let mut names = Vec::new();
+    if rel_path.ends_with(".py") {
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("def test_")
+                && let Some(end) = rest.find('(')
+            {
+                names.push((names.len(), format!("test_{}", &rest[..end])));
+            }
+        }
+        return names;
+    }
+    if rel_path.ends_with(".cpp") {
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("void test_")
+                && let Some(end) = rest.find('(')
+            {
+                names.push((names.len(), format!("test_{}", &rest[..end])));
+            }
+        }
+        return names;
+    }
+    if rel_path.ends_with(".java") {
+        let lines: Vec<&str> = source.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            if line.trim().starts_with("@Test")
+                && let Some(sig) = lines.get(idx + 1)
+                && let Some(void_idx) = sig.find("void ")
+                && let Some(paren_idx) = sig[void_idx + 5..].find('(')
+            {
+                let name = sig[void_idx + 5..void_idx + 5 + paren_idx].trim();
+                if !name.is_empty() {
+                    names.push((names.len(), name.to_string()));
+                }
+            }
+        }
+    }
+    names
 }
 
 fn extract_test_names_from_js(source: &str) -> Vec<(usize, String)> {
@@ -2096,17 +2109,36 @@ fn extract_test_names_from_js(source: &str) -> Vec<(usize, String)> {
     names
 }
 
+fn collect_public_case_items(ws_dir: &Path) -> Vec<(String, String)> {
+    let test_files = discover_public_test_files(ws_dir);
+    let mut items = Vec::new();
+    for rel in &test_files {
+        if let Ok(source) = fs::read_to_string(ws_dir.join(rel)) {
+            for (_, name) in extract_test_names_from_source(rel, &source) {
+                items.push((rel.clone(), name));
+            }
+        }
+    }
+    items
+}
+
 fn parse_public_cases_from_map(
     files: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (rel_pb, bytes) in files {
         let rel = rel_pb.to_string_lossy().replace('\\', "/");
-        if (rel.ends_with(".test.js") || rel.ends_with(".spec.js"))
-            && !rel.contains("hidden")
+        if !rel.contains("hidden")
+            && !rel.starts_with("frontend/")
+            && (rel.ends_with(".test.js")
+                || rel.ends_with(".spec.js")
+                || (rel.ends_with(".py") && (rel.contains("tests/") || rel.ends_with("_test.py")))
+                || rel.ends_with("Test.java")
+                || rel.ends_with("Tests.java")
+                || (rel.starts_with("tests/") && rel.ends_with(".cpp")))
             && let Ok(src) = String::from_utf8(bytes.clone())
         {
-            for (_, name) in extract_test_names_from_js(&src) {
+            for (_, name) in extract_test_names_from_source(&rel, &src) {
                 out.push((rel.clone(), name));
             }
         }
@@ -2118,21 +2150,10 @@ fn parse_public_test_cases(
     ws_dir: &Path,
     last_run: Option<&TestRunOutput>,
 ) -> Vec<WorkspaceTestCaseView> {
-    let test_files = discover_public_test_files(ws_dir);
-    let mut items: Vec<(String, String)> = Vec::new();
-    for rel in &test_files {
-        if let Ok(source) = fs::read_to_string(ws_dir.join(rel)) {
-            for (_, name) in extract_test_names_from_js(&source) {
-                items.push((rel.clone(), name));
-            }
-        }
-    }
+    let mut items = collect_public_case_items(ws_dir);
 
     if items.is_empty() {
-        items.push((
-            "package.json".to_string(),
-            "Public suite (npm test)".to_string(),
-        ));
+        items.push(("package.json".to_string(), "Public suite".to_string()));
     }
 
     let combined = last_run
@@ -2153,13 +2174,19 @@ fn parse_public_test_cases(
                     let failed = combined.lines().any(|l| {
                         l.contains(&name)
                             && (l.contains('✖')
+                                || l.contains('✕')
                                 || l.contains("not ok")
+                                || l.contains("FAILED")
                                 || l.to_ascii_lowercase().contains("fail"))
                     });
                     let passed = combined.lines().any(|l| {
                         l.contains(&name)
                             && !l.contains("not ok")
-                            && (l.contains('✔') || l.contains("ok "))
+                            && !l.contains("FAILED")
+                            && (l.contains('✔')
+                                || l.contains('✓')
+                                || l.contains("ok ")
+                                || l.contains("PASSED"))
                     });
                     let st = if failed || (run.exit_code != 0 && !passed) {
                         "failed"
@@ -2182,18 +2209,70 @@ fn parse_public_test_cases(
         .collect()
 }
 
-fn parse_node_test_counts(
+fn parse_trailing_number_before(line: &str, keyword: &str) -> Option<usize> {
+    let idx = line.find(keyword)?;
+    line[..idx]
+        .split_whitespace()
+        .last()
+        .and_then(|s| s.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok())
+}
+
+fn parse_multi_stack_test_counts(
     combined: &str,
     expected_total: usize,
     succeeded: bool,
 ) -> (usize, usize) {
+    for line in combined.lines().rev() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains(" failed,") && lower.contains(" passed") {
+            let f = parse_trailing_number_before(&lower, " failed,").unwrap_or(0);
+            let p = parse_trailing_number_before(&lower, " passed").unwrap_or(0);
+            if p + f > 0 {
+                return (p, (p + f).max(expected_total));
+            }
+        }
+        if lower.contains("tests run:") && lower.contains("failures:") {
+            let run_n = lower
+                .split("tests run:")
+                .nth(1)
+                .and_then(|r| r.split(',').next())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let fail_n = lower
+                .split("failures:")
+                .nth(1)
+                .and_then(|r| r.split(',').next())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let err_n = lower
+                .split("errors:")
+                .nth(1)
+                .and_then(|r| r.split(',').next())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if run_n > 0 {
+                return (
+                    run_n.saturating_sub(fail_n + err_n),
+                    run_n.max(expected_total),
+                );
+            }
+        }
+        if lower.contains("passed") && (lower.contains("failed") || lower.contains("====")) {
+            let p = parse_trailing_number_before(&lower, " passed").unwrap_or(0);
+            let f = parse_trailing_number_before(&lower, " failed").unwrap_or(0);
+            if p + f > 0 {
+                return (p, (p + f).max(expected_total));
+            }
+        }
+    }
+
     let mut pass_count = 0usize;
     let mut fail_count = 0usize;
     for line in combined.lines() {
         let t = line.trim();
-        if t.starts_with("✔ ") || t.starts_with("ok ") {
+        if t.starts_with("✔ ") || t.starts_with("✓ ") || t.starts_with("ok ") {
             pass_count += 1;
-        } else if t.starts_with("✖ ") || t.starts_with("not ok ") {
+        } else if t.starts_with("✖ ") || t.starts_with("✕ ") || t.starts_with("not ok ") {
             fail_count += 1;
         }
     }
@@ -2205,6 +2284,167 @@ fn parse_node_test_counts(
         pass_count.min(total)
     };
     (passed, total)
+}
+
+async fn ensure_python_pytest(data_root: &Path, req_file: &Path) -> Result<PathBuf, String> {
+    let venv_dir = data_root.join("toolchains").join("django-venv");
+    let pytest_bin = venv_dir.join("bin").join("pytest");
+    if pytest_bin.exists() {
+        return Ok(pytest_bin);
+    }
+    fs::create_dir_all(data_root.join("toolchains")).map_err(|e| e.to_string())?;
+    let mut venv_cmd = Command::new("python3");
+    venv_cmd
+        .args(["-m", "venv"])
+        .arg(&venv_dir)
+        .kill_on_drop(true);
+    let venv_out = tokio::time::timeout(Duration::from_secs(60), venv_cmd.output())
+        .await
+        .map_err(|_| "python venv setup timed out".to_string())?
+        .map_err(|e| format!("python3 -m venv failed: {e}"))?;
+    if !venv_out.status.success() {
+        return Err(String::from_utf8_lossy(&venv_out.stderr).into_owned());
+    }
+    let pip_bin = venv_dir.join("bin").join("pip");
+    let mut pip_cmd = Command::new(&pip_bin);
+    pip_cmd
+        .args(["install", "--no-input", "-q", "-r"])
+        .arg(req_file)
+        .kill_on_drop(true);
+    let pip_out = tokio::time::timeout(Duration::from_secs(180), pip_cmd.output())
+        .await
+        .map_err(|_| "pip install timed out".to_string())?
+        .map_err(|e| format!("pip install failed: {e}"))?;
+    if !pip_out.status.success() {
+        return Err(String::from_utf8_lossy(&pip_out.stderr).into_owned());
+    }
+    Ok(pytest_bin)
+}
+
+async fn ensure_node_jest_modules(ws_dir: &Path, data_root: &Path) -> Result<(), String> {
+    if ws_dir.join("node_modules").exists() {
+        return Ok(());
+    }
+    let toolchain_dir = data_root.join("toolchains").join("node-jest");
+    let cached_modules = toolchain_dir.join("node_modules");
+    if !cached_modules.exists() {
+        fs::create_dir_all(&toolchain_dir).map_err(|e| e.to_string())?;
+        if ws_dir.join("package.json").exists() {
+            fs::copy(
+                ws_dir.join("package.json"),
+                toolchain_dir.join("package.json"),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let mut install_cmd = Command::new("npm");
+        install_cmd
+            .args(["install", "--no-audit", "--no-fund"])
+            .current_dir(&toolchain_dir)
+            .env_clear()
+            .env("PATH", safe_node_path())
+            .env(
+                "HOME",
+                std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()),
+            )
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(180), install_cmd.output())
+            .await
+            .map_err(|_| "npm install for Jest timed out".to_string())?
+            .map_err(|e| format!("npm install failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "npm install failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(&cached_modules, ws_dir.join("node_modules"));
+    }
+    Ok(())
+}
+
+async fn run_workspace_test_command(
+    ws_dir: &Path,
+    data_root: &Path,
+    timeout_secs: u64,
+) -> Result<(i32, String, String), String> {
+    let mut cmd = if ws_dir.join("test.sh").exists() {
+        let mut c = Command::new("sh");
+        c.arg("test.sh");
+        c.env_clear().env("PATH", safe_node_path());
+        c
+    } else if ws_dir.join("mvnw").exists() || ws_dir.join("pom.xml").exists() {
+        let mut c = if ws_dir.join("mvnw").exists() {
+            let mut m = Command::new("sh");
+            m.args(["mvnw", "test"]);
+            m
+        } else {
+            let mut m = Command::new("mvn");
+            m.arg("test");
+            m
+        };
+        let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        c.env_clear()
+            .env("PATH", safe_node_path())
+            .env("HOME", home_dir);
+        c
+    } else if ws_dir.join("pytest.ini").exists() || ws_dir.join("requirements.txt").exists() {
+        let req_path = ws_dir.join("requirements.txt");
+        let pytest_bin = ensure_python_pytest(data_root, &req_path).await?;
+        let mut c = Command::new(pytest_bin);
+        c.args(["-v"]);
+        c.env_clear().env("PATH", safe_node_path());
+        c
+    } else {
+        let is_jest = ws_dir.join("jest.config.js").exists()
+            || fs::read_to_string(ws_dir.join("package.json"))
+                .map(|s| s.contains("\"jest\""))
+                .unwrap_or(false);
+        if is_jest {
+            ensure_node_jest_modules(ws_dir, data_root).await?;
+            let mongo_cache = data_root.join("toolchains").join("mongodb-cache");
+            let _ = fs::create_dir_all(&mongo_cache);
+            let mut c = Command::new("npm");
+            c.args(["test"]);
+            c.env_clear()
+                .env("PATH", safe_node_path())
+                .env(
+                    "HOME",
+                    std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()),
+                )
+                .env("MONGOMS_DOWNLOAD_DIR", mongo_cache);
+            c
+        } else {
+            let test_files = discover_public_test_files(ws_dir);
+            let mut c = if !test_files.is_empty() {
+                let mut n = Command::new("node");
+                n.arg("--no-warnings").arg("--test");
+                for tf in &test_files {
+                    n.arg(tf);
+                }
+                n
+            } else {
+                let mut n = Command::new("npm");
+                n.args(["test"]);
+                n
+            };
+            c.env_clear().env("PATH", safe_node_path());
+            c
+        }
+    };
+
+    cmd.current_dir(ws_dir).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| "test execution timed out".to_string())?
+        .map_err(|e| format!("failed spawning test run: {e}"))?;
+
+    let exit_code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    Ok((exit_code, stdout, stderr))
 }
 
 fn cow_link_or_copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -2347,12 +2587,20 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
 fn is_locked_workspace_file(relative_path: &str) -> bool {
     let norm = relative_path.trim_start_matches("./");
     norm == "README.md"
+        || norm == "AI_ASSISTANT_RULES.md"
         || norm == "package.json"
         || norm == "package-lock.json"
+        || norm == "requirements.txt"
+        || norm == "pytest.ini"
+        || norm == "pom.xml"
+        || norm == "mvnw"
+        || norm == "test.sh"
         || norm == "db/schema.sql"
         || norm == "db/seed.sql"
         || norm.starts_with("test/")
         || norm.starts_with("tests/")
+        || norm.starts_with("backend/tests/")
+        || norm.starts_with("src/test/")
         || norm.ends_with(".test.js")
         || norm.ends_with(".spec.js")
 }
@@ -2707,5 +2955,38 @@ mod tests {
 
         restore_writable_permissions(&temp_root);
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn multi_stack_test_count_parser_and_locked_files() {
+        assert_eq!(
+            parse_multi_stack_test_counts("5 failed, 1 passed in 0.42s", 6, false),
+            (1, 6)
+        );
+        assert_eq!(
+            parse_multi_stack_test_counts("6 passed in 0.25s", 6, true),
+            (6, 6)
+        );
+        assert_eq!(
+            parse_multi_stack_test_counts(
+                "[ERROR] Tests run: 6, Failures: 4, Errors: 0, Skipped: 0",
+                6,
+                false
+            ),
+            (2, 6)
+        );
+        assert_eq!(
+            parse_multi_stack_test_counts("Tests: 2 failed, 4 passed, 6 total", 6, false),
+            (4, 6)
+        );
+        assert_eq!(
+            parse_multi_stack_test_counts("All 6 checks succeeded", 6, true),
+            (6, 6)
+        );
+        assert!(is_locked_workspace_file("AI_ASSISTANT_RULES.md"));
+        assert!(is_locked_workspace_file("backend/tests/test_returns.py"));
+        assert!(is_locked_workspace_file("src/test/java/AppTest.java"));
+        assert!(is_locked_workspace_file("test.sh"));
+        assert!(!is_locked_workspace_file("backend/returns/service.py"));
     }
 }

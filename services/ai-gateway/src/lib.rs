@@ -203,11 +203,19 @@ pub fn is_locked_ai_edit_path(path: &str) -> bool {
     }
     let lower = path.trim_start_matches("./").to_ascii_lowercase();
     lower == "readme.md"
+        || lower == "ai_assistant_rules.md"
         || lower == ".ws_meta.json"
         || lower == "package-lock.json"
+        || lower == "requirements.txt"
+        || lower == "pytest.ini"
+        || lower == "pom.xml"
+        || lower == "mvnw"
+        || lower == "test.sh"
         || lower.starts_with(".git/")
         || lower.starts_with("test/")
         || lower.starts_with("tests/")
+        || lower.starts_with("backend/tests/")
+        || lower.starts_with("src/test/")
         || lower.starts_with("db/")
         || lower.ends_with(".test.js")
         || lower.ends_with(".test.mjs")

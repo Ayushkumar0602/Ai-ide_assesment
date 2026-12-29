@@ -107,11 +107,79 @@ function languageForPath(path: string | null): string {
   if (path.endsWith(".css")) return "css";
   if (path.endsWith(".sql")) return "sql";
   if (path.endsWith(".py")) return "python";
+  if (path.endsWith(".cpp") || path.endsWith(".cc") || path.endsWith(".h") || path.endsWith(".hpp")) {
+    return "cpp";
+  }
+  if (path.endsWith(".java")) return "java";
+  if (path.endsWith(".sh")) return "shell";
+  if (path.endsWith(".xml")) return "xml";
+  if (path.endsWith(".yml") || path.endsWith(".yaml")) return "yaml";
+  if (path.endsWith(".ini")) return "ini";
   if (path.endsWith(".rs")) return "rust";
   return "plaintext";
 }
 
 function FileTypeBadge({ path }: { path: string }) {
+  if (path.endsWith(".py")) {
+    return (
+      <span
+        style={{
+          fontSize: "9px",
+          fontWeight: 800,
+          color: "#4ade80",
+          fontFamily: "monospace",
+          flexShrink: 0,
+        }}
+      >
+        PY
+      </span>
+    );
+  }
+  if (path.endsWith(".cpp") || path.endsWith(".cc") || path.endsWith(".h") || path.endsWith(".hpp")) {
+    return (
+      <span
+        style={{
+          fontSize: "8.5px",
+          fontWeight: 800,
+          color: "#60a5fa",
+          fontFamily: "monospace",
+          flexShrink: 0,
+        }}
+      >
+        C++
+      </span>
+    );
+  }
+  if (path.endsWith(".java")) {
+    return (
+      <span
+        style={{
+          fontSize: "8.5px",
+          fontWeight: 800,
+          color: "#fb923c",
+          fontFamily: "monospace",
+          flexShrink: 0,
+        }}
+      >
+        JAVA
+      </span>
+    );
+  }
+  if (path.endsWith(".sh")) {
+    return (
+      <span
+        style={{
+          fontSize: "9px",
+          fontWeight: 800,
+          color: "#a3e635",
+          fontFamily: "monospace",
+          flexShrink: 0,
+        }}
+      >
+        SH
+      </span>
+    );
+  }
   if (path.endsWith(".sql")) {
     return (
       <span
@@ -698,6 +766,9 @@ export function CandidateShell(_props: CandidateShellProps) {
       sessionStorage.setItem("candidate_ws", JSON.stringify({ wsId, bearer }));
 
       const preloadPaths = fileList.slice(0, 25).map((f) => f.relative_path);
+      const firstMutableSource = fileList.find(
+        (f) => !f.readonly && !f.relative_path.endsWith(".md") && !f.relative_path.endsWith(".json"),
+      )?.relative_path;
       const preferredTabs = [
         "README.md",
         "src/server.js",
@@ -706,9 +777,15 @@ export function CandidateShell(_props: CandidateShellProps) {
         "public/app.js",
         "server.js",
         "test/public.test.js",
-      ].filter((p) => fileList.some((f) => f.relative_path === p));
-      const initialTabs =
-        preferredTabs.length > 0 ? preferredTabs : fileList.slice(0, 4).map((f) => f.relative_path);
+        firstMutableSource ?? "",
+      ].filter((p) => p && fileList.some((f) => f.relative_path === p));
+      const initialTabs = Array.from(
+        new Set(
+          preferredTabs.length > 0
+            ? preferredTabs
+            : fileList.slice(0, 4).map((f) => f.relative_path),
+        ),
+      );
       setOpenTabs(initialTabs);
 
       await Promise.allSettled(
@@ -733,14 +810,16 @@ export function CandidateShell(_props: CandidateShellProps) {
 
       const primary = initialTabs.includes("src/server.js")
         ? "src/server.js"
-        : initialTabs.includes("server.js")
-          ? "server.js"
-          : (initialTabs[0] ?? null);
+        : firstMutableSource && initialTabs.includes(firstMutableSource)
+          ? firstMutableSource
+          : initialTabs.includes("server.js")
+            ? "server.js"
+            : (initialTabs[0] ?? null);
       setActiveFile(primary);
 
       const defaultCtx = fileList.some((f) => f.relative_path === "src/server.js")
         ? ["src/server.js", "src/db.js"]
-        : [primary ?? "server.js"];
+        : [primary ?? "README.md"];
       setContextFiles(defaultCtx);
 
       const starterMsg: ChatMessage = fileList.some((f) => f.relative_path === "src/db.js")
@@ -793,6 +872,18 @@ export function CandidateShell(_props: CandidateShellProps) {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const qInvite = params.get("invite");
+    const qEmail = params.get("email");
+    const qPracticeAttemptId = params.get("practice_attempt_id");
+    const qReturnUrl = params.get("return_url");
+    if (qPracticeAttemptId || qReturnUrl) {
+      sessionStorage.setItem(
+        "practice_context",
+        JSON.stringify({
+          attemptId: qPracticeAttemptId ?? "",
+          returnUrl: qReturnUrl ?? "http://127.0.0.1:5175",
+        }),
+      );
+    }
 
     const savedConclusion = sessionStorage.getItem("candidate_conclusion");
     if (savedConclusion) {
@@ -863,6 +954,44 @@ export function CandidateShell(_props: CandidateShellProps) {
       } catch {
         sessionStorage.removeItem("candidate_session");
       }
+    }
+
+    if (qInvite && qEmail) {
+      setInviteCodeInput(qInvite.toUpperCase());
+      setEmailInput(qEmail);
+      setLoading(true);
+      void client
+        .request<{
+          bearer_token: string;
+          invite: CandidateInvite;
+          runtime: WorkspaceRuntimeInfo;
+        }>("/v1/candidate/login", {
+          method: "POST",
+          body: JSON.stringify({
+            invite_code: qInvite.trim().toUpperCase(),
+            email: qEmail.trim(),
+          }),
+        })
+        .then(async (res) => {
+          sessionStorage.removeItem("candidate_conclusion");
+          setConclusion(null);
+          setInvite(res.invite);
+          setSecondsLeft(computeRemainingSeconds(res.invite));
+          sessionStorage.setItem(
+            "candidate_session",
+            JSON.stringify({ bearer_token: res.bearer_token, invite: res.invite }),
+          );
+          if (res.invite.workspace_id) {
+            await loadWorkspaceData(res.invite.workspace_id, res.bearer_token);
+          }
+          setStage(res.invite.status === "STARTED" || !res.invite.monitoring_policy.require_honor_code ? "ide" : "lobby");
+        })
+        .catch((e) => {
+          const msg = (e as Error).message;
+          setError(msg);
+          setLoading(false);
+        });
+      return;
     }
 
     if (qInvite) {
@@ -1747,20 +1876,51 @@ export function CandidateShell(_props: CandidateShellProps) {
               Invite Reference:{" "}
               <code style={{ color: "#e6edf3" }}>{conclusion?.invite_code ?? "DEMO"}</code>
             </span>
-            <button
-              type="button"
-              className="ide-btn"
-              onClick={() => {
-                sessionStorage.removeItem("candidate_conclusion");
-                sessionStorage.removeItem("candidate_session");
-                sessionStorage.removeItem("candidate_ws");
-                setConclusion(null);
-                setInvite(null);
-                setStage("login");
-              }}
-            >
-              Return to Sign-In
-            </button>
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
+              {(() => {
+                try {
+                  const raw = sessionStorage.getItem("practice_context");
+                  if (!raw) return null;
+                  const parsed = JSON.parse(raw) as { attemptId?: string; returnUrl?: string };
+                  if (!parsed.attemptId && !parsed.returnUrl) return null;
+                  const base = parsed.returnUrl || "http://127.0.0.1:5175";
+                  const dest = parsed.attemptId
+                    ? `${base}?attempt_id=${encodeURIComponent(parsed.attemptId)}`
+                    : base;
+                  return (
+                    <a
+                      href={dest}
+                      className="ide-btn primary"
+                      style={{
+                        textDecoration: "none",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "6px",
+                      }}
+                    >
+                      Analyze Results & View Official Solution →
+                    </a>
+                  );
+                } catch {
+                  return null;
+                }
+              })()}
+              <button
+                type="button"
+                className="ide-btn"
+                onClick={() => {
+                  sessionStorage.removeItem("candidate_conclusion");
+                  sessionStorage.removeItem("candidate_session");
+                  sessionStorage.removeItem("candidate_ws");
+                  sessionStorage.removeItem("practice_context");
+                  setConclusion(null);
+                  setInvite(null);
+                  setStage("login");
+                }}
+              >
+                Return to Sign-In
+              </button>
+            </div>
           </div>
         </div>
       </div>
