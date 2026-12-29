@@ -27,7 +27,7 @@ pub use process_manager::{
     ManagedProcessInfo, ProcessLimits, ProcessManager, ProcessManagerError, ProcessOutputChunk,
     ProcessState,
 };
-pub use pty_manager::{PtyError, PtyManager, PtyOutputSlice};
+pub use pty_manager::{PtyError, PtyManager, PtyOutputSlice, PtyShellTarget};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum AgentError {

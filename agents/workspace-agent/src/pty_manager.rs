@@ -26,10 +26,24 @@ pub struct PtyOutputSlice {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyShellTarget {
+    /// Interactive `/bin/sh` inside an isolated `--network=none` workspace container.
+    DockerContainer {
+        image_tag: String,
+        memory_limit: String,
+        cpu_limit: String,
+        pids_limit: u32,
+    },
+    /// Host `/bin/sh` strictly for unit tests or explicit `DOCKER_EXECUTION_ENABLED=false`.
+    HostShell,
+}
+
 struct PtySession {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
+    container_name: Option<String>,
     ring: Arc<Mutex<(VecDeque<u8>, u64)>>,
     _reader_thread: std::thread::JoinHandle<()>,
 }
@@ -38,17 +52,40 @@ pub struct PtyManager {
     workspace_root: PathBuf,
     max_ptys: usize,
     ring_capacity_bytes: usize,
+    shell_target: Mutex<PtyShellTarget>,
     sessions: Mutex<HashMap<Uuid, PtySession>>,
 }
 
 impl PtyManager {
     #[must_use]
     pub fn new(workspace_root: PathBuf, max_ptys: usize, ring_capacity_bytes: usize) -> Self {
+        Self::new_with_target(
+            workspace_root,
+            max_ptys,
+            ring_capacity_bytes,
+            PtyShellTarget::HostShell,
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_target(
+        workspace_root: PathBuf,
+        max_ptys: usize,
+        ring_capacity_bytes: usize,
+        shell_target: PtyShellTarget,
+    ) -> Self {
         Self {
             workspace_root,
             max_ptys: max_ptys.max(1),
             ring_capacity_bytes: ring_capacity_bytes.max(1024),
+            shell_target: Mutex::new(shell_target),
             sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn set_shell_target(&self, target: PtyShellTarget) {
+        if let Ok(mut guard) = self.shell_target.lock() {
+            *guard = target;
         }
     }
 
@@ -58,6 +95,12 @@ impl PtyManager {
     }
 
     pub fn open_pty(&self, rows: u16, cols: u16) -> Result<Uuid, PtyError> {
+        let target = self
+            .shell_target
+            .lock()
+            .map_err(|_| PtyError::OperationFailed("shell target lock poisoned".to_string()))?
+            .clone();
+
         let mut guard = self
             .sessions
             .lock()
@@ -66,6 +109,7 @@ impl PtyManager {
             return Err(PtyError::QuotaExceeded { max: self.max_ptys });
         }
 
+        let id = Uuid::new_v4();
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -76,12 +120,76 @@ impl PtyManager {
             })
             .map_err(|e| PtyError::OperationFailed(e.to_string()))?;
 
-        let mut cmd = CommandBuilder::new("/bin/sh");
-        cmd.cwd(&self.workspace_root);
-        cmd.env_clear();
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("PATH", safe_runtime_path());
-        cmd.env("HOME", &self.workspace_root);
+        let (cmd, container_name) = match target {
+            PtyShellTarget::DockerContainer {
+                image_tag,
+                memory_limit,
+                cpu_limit,
+                pids_limit,
+            } => {
+                let docker_bin = resolve_docker_bin().ok_or_else(|| {
+                    PtyError::OperationFailed("docker CLI not found in PATH".to_string())
+                })?;
+                let abs_ws = std::fs::canonicalize(&self.workspace_root)
+                    .unwrap_or_else(|_| self.workspace_root.clone());
+                let short_id = &id.to_string()[..12];
+                let cname = format!("ws-term-{short_id}");
+                let mut c = CommandBuilder::new(docker_bin);
+                c.args([
+                    "run",
+                    "-it",
+                    "--rm",
+                    "--init",
+                    "--name",
+                    &cname,
+                    "--network=none",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
+                    "--pids-limit",
+                    &pids_limit.to_string(),
+                    "--memory",
+                    &memory_limit,
+                    "--cpus",
+                    &cpu_limit,
+                    "-e",
+                    "HOME=/tmp",
+                    "-e",
+                    "TERM=xterm-256color",
+                    "-e",
+                    "PATH=/opt/venv/bin:/opt/deps/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    "-e",
+                    "NODE_PATH=/opt/deps/node_modules",
+                    "-e",
+                    "MONGOMS_DOWNLOAD_DIR=/opt/mongo-cache",
+                    "-e",
+                    "MAVEN_OPTS=-Dmaven.repo.local=/opt/m2",
+                    "-v",
+                    &format!("{}:/workspace", abs_ws.display()),
+                    "-w",
+                    "/workspace",
+                    &image_tag,
+                    "/bin/sh",
+                ]);
+                c.env_clear();
+                if let Some(home) = std::env::var_os("HOME") {
+                    c.env("HOME", home);
+                }
+                if let Some(p) = std::env::var_os("PATH") {
+                    c.env("PATH", p);
+                }
+                c.env("TERM", "xterm-256color");
+                (c, Some(cname))
+            }
+            PtyShellTarget::HostShell => {
+                let mut c = CommandBuilder::new("/bin/sh");
+                c.cwd(&self.workspace_root);
+                c.env_clear();
+                c.env("TERM", "xterm-256color");
+                c.env("PATH", safe_runtime_path());
+                c.env("HOME", &self.workspace_root);
+                (c, None)
+            }
+        };
 
         let child = pair
             .slave
@@ -121,13 +229,13 @@ impl PtyManager {
             }
         });
 
-        let id = Uuid::new_v4();
         guard.insert(
             id,
             PtySession {
                 master: pair.master,
                 writer,
                 child,
+                container_name,
                 ring,
                 _reader_thread: reader_thread,
             },
@@ -200,8 +308,40 @@ impl PtyManager {
         let mut session = guard.remove(&pty_id).ok_or(PtyError::NotFound(pty_id))?;
         let _ = session.child.kill();
         let _ = session.child.wait();
+        if let Some(cname) = session.container_name.take()
+            && let Some(docker_bin) = resolve_docker_bin()
+        {
+            std::thread::spawn(move || {
+                let _ = std::process::Command::new(docker_bin)
+                    .args(["rm", "-f", &cname])
+                    .output();
+            });
+        }
         Ok(())
     }
+}
+
+fn resolve_docker_bin() -> Option<PathBuf> {
+    if let Some(parent_path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&parent_path) {
+            let cand = dir.join("docker");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for fixed in [
+        "/opt/homebrew/bin/docker",
+        "/usr/local/bin/docker",
+        "/Applications/Docker.app/Contents/Resources/bin/docker",
+        "/usr/bin/docker",
+    ] {
+        let p = PathBuf::from(fixed);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 fn safe_runtime_path() -> String {

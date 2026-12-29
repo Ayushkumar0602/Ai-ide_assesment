@@ -211,7 +211,8 @@ function createServer() {
 
 if (require.main === module) {
   const port = Number(process.env.PORT || 3000);
-  createServer().listen(port, '127.0.0.1', () => console.log(`Listening on ${port}`));
+  const host = process.env.HOST || '0.0.0.0';
+  createServer().listen(port, host, () => console.log(`Listening on ${host}:${port}`));
 }
 module.exports = { createServer };
 "#,
@@ -340,10 +341,11 @@ const { createServer } = require('./src/server.js');
 
 if (require.main === module) {
   const port = Number(process.env.PORT || 3000);
+  const host = process.env.HOST || '0.0.0.0';
   const dbPath = process.env.DB_PATH || path.join(__dirname, 'data', 'shop.sqlite');
   const { server } = createServer({ dbPath });
-  server.listen(port, '127.0.0.1', () => {
-    console.log(`ShopSphere Full-Stack listening on http://127.0.0.1:${port}`);
+  server.listen(port, host, () => {
+    console.log(`ShopSphere Full-Stack listening on http://${host}:${port}`);
   });
 }
 

@@ -27,9 +27,10 @@ use control_plane_api_http::{
 use control_plane_application::ApplicationError;
 use control_plane_domain::{AssessmentVersion, DomainError, WorkspaceMetadata};
 use environment_builder::{
-    ArchiveLimits, BuildRequest, BuildSandbox, EnvironmentBuildPipeline, InMemoryBuildCache,
-    RepoAnalyzer, SafeUnpacker, SandboxBuildOutcome, SandboxLimits, UnpackedRepo,
-    builder::BuildError, unpacker::compute_sha256_digest, validate_manifest_value,
+    ArchiveLimits, BuildRequest, BuildSandbox, DockerBuildSandbox, DockerRuntimeConfig,
+    EnvironmentBuildPipeline, InMemoryBuildCache, RepoAnalyzer, SafeUnpacker, SandboxBuildOutcome,
+    SandboxLimits, UnpackedRepo, build_docker_plan, builder::BuildError, load_image_manifest,
+    resolve_docker_bin, unpacker::compute_sha256_digest, validate_manifest_value,
 };
 use grading_worker::{
     EvaluationRun, EvaluationState, HiddenGraderSandbox, SubmissionAndGradingService,
@@ -41,12 +42,13 @@ use tokio::process::{Child, Command};
 use tracing::{info, warn};
 use uuid::Uuid;
 use workspace_agent::{
-    FileSyncError, FileSyncOperation, ProcessLimits, WorkspaceAgent, file_sync::sha256_digest,
+    FileSyncError, FileSyncOperation, ProcessLimits, PtyShellTarget, WorkspaceAgent,
+    file_sync::sha256_digest,
 };
 
 use crate::sample_repos::{build_template_package, clone_github_repo_to_package};
 
-/// Lightweight sandbox builder checking local toolchain availability without heavyweight IDE images.
+/// Lightweight host fallback sandbox strictly used only when `DOCKER_EXECUTION_ENABLED=false`.
 struct LocalBuildSandbox;
 
 #[async_trait]
@@ -293,6 +295,7 @@ impl LlmProvider for AssessmentLlmEngine {
 struct RuntimeWorkspaceTools {
     entry: Arc<WorkspaceEntry>,
     data_root: PathBuf,
+    docker_cfg: DockerRuntimeConfig,
 }
 
 #[async_trait]
@@ -374,8 +377,21 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
     }
 
     async fn run_public_tests(&self) -> Result<(i32, String), String> {
-        let (code, stdout, stderr) =
-            run_workspace_test_command(&self.entry.ws_dir, &self.data_root, 120).await?;
+        let image_tag = ensure_workspace_image_tag(
+            &self.data_root,
+            &self.entry.ws_dir,
+            &self.docker_cfg,
+            Some(&self.entry.image_tag),
+        )
+        .await?;
+        let (code, stdout, stderr) = run_workspace_test_command(
+            &self.entry.ws_dir,
+            &self.data_root,
+            &self.docker_cfg,
+            Some(&image_tag),
+            120,
+        )
+        .await?;
         Ok((code, format!("{stdout}\n{stderr}")))
     }
 
@@ -405,41 +421,62 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
             }
         }
 
-        let abs_root = abs_data_root(&self.data_root);
-        let venv_dir = abs_root.join("toolchains").join("django-venv");
-        let venv_bin = venv_dir.join("bin");
-        let path_env = if venv_bin.exists() {
-            format!("{}:{}", venv_bin.display(), safe_node_path())
+        let out = if self.docker_cfg.enabled {
+            let image_tag = ensure_workspace_image_tag(
+                &self.data_root,
+                &self.entry.ws_dir,
+                &self.docker_cfg,
+                Some(&self.entry.image_tag),
+            )
+            .await?;
+            run_docker_ephemeral(
+                &self.docker_cfg,
+                &self.entry.ws_dir,
+                &image_tag,
+                trimmed,
+                60,
+            )
+            .await?
         } else {
-            safe_node_path()
+            let abs_root = abs_data_root(&self.data_root);
+            let venv_dir = abs_root.join("toolchains").join("django-venv");
+            let venv_bin = venv_dir.join("bin");
+            let path_env = if venv_bin.exists() {
+                format!("{}:{}", venv_bin.display(), safe_node_path())
+            } else {
+                safe_node_path()
+            };
+            let mongo_cache = abs_root.join("toolchains").join("mongodb-cache");
+            let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", trimmed])
+                .current_dir(&self.entry.ws_dir)
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home_dir)
+                .env("MONGOMS_DOWNLOAD_DIR", mongo_cache)
+                .kill_on_drop(true);
+            if venv_dir.exists() {
+                cmd.env("VIRTUAL_ENV", &venv_dir);
+            }
+
+            let res = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+                .await
+                .map_err(|_| "command timed out after 60s".to_string())?
+                .map_err(|e| format!("failed spawning command: {e}"))?;
+            (
+                res.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&res.stdout).into_owned(),
+                String::from_utf8_lossy(&res.stderr).into_owned(),
+            )
         };
-        let mongo_cache = abs_root.join("toolchains").join("mongodb-cache");
-        let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
 
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", trimmed])
-            .current_dir(&self.entry.ws_dir)
-            .env_clear()
-            .env("PATH", path_env)
-            .env("HOME", home_dir)
-            .env("MONGOMS_DOWNLOAD_DIR", mongo_cache)
-            .kill_on_drop(true);
-        if venv_dir.exists() {
-            cmd.env("VIRTUAL_ENV", &venv_dir);
-        }
-
-        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-            .await
-            .map_err(|_| "command timed out after 60s".to_string())?
-            .map_err(|e| format!("failed spawning command: {e}"))?;
-
-        let code = out.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let (code, stdout, stderr) = out;
         let combined = if stderr.trim().is_empty() {
-            stdout.into_owned()
+            stdout
         } else if stdout.trim().is_empty() {
-            stderr.into_owned()
+            stderr
         } else {
             format!("{stdout}\n{stderr}")
         };
@@ -518,6 +555,7 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
 
 struct IsolatedHiddenGrader {
     data_root: PathBuf,
+    docker_cfg: DockerRuntimeConfig,
 }
 
 #[async_trait]
@@ -562,11 +600,31 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
         }
         hidden_files.sort();
 
+        let image_tag =
+            ensure_workspace_image_tag(&self.data_root, &ws_dir, &self.docker_cfg, None).await?;
+
         let (exit_code_opt, combined) = if hidden_files.is_empty() {
             let (code, stdout, stderr) = run_workspace_test_command(
                 &grading_dir,
                 &self.data_root,
+                &self.docker_cfg,
+                Some(&image_tag),
                 timeout.as_secs().max(120),
+            )
+            .await?;
+            (Some(code), format!("{stdout}\n{stderr}"))
+        } else if self.docker_cfg.enabled {
+            let mut shell_cmd = String::from("node --no-warnings --test");
+            for f in &hidden_files {
+                shell_cmd.push(' ');
+                shell_cmd.push_str(&shell_escape_single(f));
+            }
+            let (code, stdout, stderr) = run_docker_ephemeral(
+                &self.docker_cfg,
+                &grading_dir,
+                &image_tag,
+                &shell_cmd,
+                timeout.as_secs().max(60),
             )
             .await?;
             (Some(code), format!("{stdout}\n{stderr}"))
@@ -631,7 +689,23 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
 
 struct PreviewProcess {
     port: u16,
-    child: Child,
+    container_name: Option<String>,
+    child: Option<Child>,
+}
+
+async fn stop_preview_proc(mut proc: PreviewProcess) {
+    if let Some(cname) = proc.container_name.take()
+        && let Some(docker_bin) = resolve_docker_bin()
+    {
+        let _ = Command::new(docker_bin)
+            .args(["rm", "-f", &cname])
+            .output()
+            .await;
+    }
+    if let Some(mut ch) = proc.child.take() {
+        let _ = ch.kill().await;
+        let _ = ch.wait().await;
+    }
 }
 
 struct WorkspaceEntry {
@@ -639,6 +713,7 @@ struct WorkspaceEntry {
     organization_id: platform_types::OrganizationId,
     candidate_id: platform_types::CandidateId,
     ws_dir: PathBuf,
+    image_tag: String,
     preview_token: String,
     agent: Arc<WorkspaceAgent>,
     op_seq: AtomicU64,
@@ -705,10 +780,11 @@ impl WorkspacePtySession for WorkspaceEntryPtySession {
     }
 }
 
-/// Zero-idle-container runtime using browser Monaco IDE + Copy-on-Write files + on-demand compute.
+/// Zero-idle-container runtime using browser Monaco IDE + Copy-on-Write files + on-demand Docker sandboxes.
 pub struct LightweightOnDemandRuntime {
     data_root: PathBuf,
     gateway_url: String,
+    docker_cfg: DockerRuntimeConfig,
     http: reqwest::Client,
     repos: Mutex<HashMap<String, UnpackedRepo>>,
     workspaces: Mutex<HashMap<WorkspaceId, Arc<WorkspaceEntry>>>,
@@ -718,10 +794,19 @@ pub struct LightweightOnDemandRuntime {
 
 impl LightweightOnDemandRuntime {
     pub fn new(data_root: PathBuf, gateway_url: impl Into<String>) -> Result<Self, String> {
+        Self::new_with_docker(data_root, gateway_url, DockerRuntimeConfig::from_env())
+    }
+
+    pub fn new_with_docker(
+        data_root: PathBuf,
+        gateway_url: impl Into<String>,
+        docker_cfg: DockerRuntimeConfig,
+    ) -> Result<Self, String> {
         fs::create_dir_all(data_root.join("base-repos")).map_err(|e| e.to_string())?;
         fs::create_dir_all(data_root.join("hidden-suites")).map_err(|e| e.to_string())?;
         fs::create_dir_all(data_root.join("workspaces")).map_err(|e| e.to_string())?;
         fs::create_dir_all(data_root.join("grading")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(data_root.join("images")).map_err(|e| e.to_string())?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -729,11 +814,15 @@ impl LightweightOnDemandRuntime {
         Ok(Self {
             data_root: data_root.clone(),
             gateway_url: gateway_url.into(),
+            docker_cfg: docker_cfg.clone(),
             http,
             repos: Mutex::new(HashMap::new()),
             workspaces: Mutex::new(HashMap::new()),
             ai_gateway: AiGatewayService::new(AssessmentLlmEngine::from_env()),
-            grading: SubmissionAndGradingService::new(IsolatedHiddenGrader { data_root }),
+            grading: SubmissionAndGradingService::new(IsolatedHiddenGrader {
+                data_root,
+                docker_cfg,
+            }),
         })
     }
 
@@ -863,7 +952,7 @@ impl LightweightOnDemandRuntime {
         if (org_hint.is_some() || cand_hint.is_some())
             && (meta_org != Some(org_id) || meta_cand != Some(cand_id))
         {
-            let mut updated_meta = saved_meta.unwrap_or_else(|| serde_json::json!({}));
+            let mut updated_meta = saved_meta.clone().unwrap_or_else(|| serde_json::json!({}));
             if let Some(obj) = updated_meta.as_object_mut() {
                 obj.insert(
                     "organization_id".to_string(),
@@ -893,6 +982,33 @@ impl LightweightOnDemandRuntime {
             .sync_from_disk()
             .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
 
+        let image_tag = saved_meta
+            .as_ref()
+            .and_then(|m| m["image_tag"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                saved_meta
+                    .as_ref()
+                    .and_then(|m| m["repository_digest"].as_str())
+                    .and_then(|dig| load_image_manifest(&self.data_root.join("images"), dig))
+                    .map(|rec| rec.image_tag)
+            })
+            .unwrap_or_else(|| resolve_workspace_fallback_image(&self.docker_cfg, &ws_dir));
+
+        if self.docker_cfg.enabled {
+            agent
+                .ptys
+                .set_shell_target(PtyShellTarget::DockerContainer {
+                    image_tag: image_tag.clone(),
+                    memory_limit: self.docker_cfg.run_memory_limit.clone(),
+                    cpu_limit: self.docker_cfg.run_cpu_limit.clone(),
+                    pids_limit: self.docker_cfg.run_pids_limit,
+                });
+        } else {
+            agent.ptys.set_shell_target(PtyShellTarget::HostShell);
+        }
+
         let mut guard = self.workspaces.lock().map_err(|_| {
             ApplicationError::Infrastructure("workspaces lock poisoned".to_string())
         })?;
@@ -911,6 +1027,7 @@ impl LightweightOnDemandRuntime {
             organization_id: org_id,
             candidate_id: cand_id,
             ws_dir,
+            image_tag,
             preview_token: format!(
                 "pv-{}",
                 workspace_id
@@ -960,7 +1077,9 @@ impl LightweightOnDemandRuntime {
             .ok()
             .and_then(|mut g| {
                 if let Some(proc) = g.as_mut() {
-                    if proc.child.try_wait().ok().flatten().is_some() {
+                    if let Some(ch) = proc.child.as_mut()
+                        && ch.try_wait().ok().flatten().is_some()
+                    {
                         *g = None;
                         return None;
                     }
@@ -979,6 +1098,11 @@ impl LightweightOnDemandRuntime {
         });
 
         let preview_logs = read_preview_log_tail(&entry.ws_dir);
+        let arch_mode = if self.docker_cfg.enabled {
+            format!("docker-on-demand ({})", entry.image_tag)
+        } else {
+            "thin-browser-ide-on-demand".to_string()
+        };
 
         WorkspaceRuntimeInfo {
             workspace_id: entry.workspace_id.as_uuid(),
@@ -990,7 +1114,7 @@ impl LightweightOnDemandRuntime {
             terminal_active,
             preview_active,
             hidden_test_count: entry.hidden_test_count,
-            architecture_mode: "thin-browser-ide-on-demand".to_string(),
+            architecture_mode: arch_mode,
             assessment_title: derived_title,
             preview_logs,
         }
@@ -1069,6 +1193,73 @@ impl LightweightOnDemandRuntime {
         }
         Err(ApplicationError::Infrastructure(format!(
             "preview server on port {port} did not become ready in time"
+        )))
+    }
+
+    async fn wait_for_docker_preview(
+        docker_bin: &Path,
+        container_name: &str,
+        port: u16,
+        http: &reqwest::Client,
+        max_wait: Duration,
+    ) -> Result<(), ApplicationError> {
+        let url = format!("http://127.0.0.1:{port}/");
+        let attempts = (max_wait.as_millis() / 200).max(1);
+        for _ in 0..attempts {
+            if http
+                .get(&url)
+                .timeout(Duration::from_millis(450))
+                .send()
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            let running = Command::new(docker_bin)
+                .args(["inspect", "--format", "{{.State.Running}}", container_name])
+                .output()
+                .await
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+                .unwrap_or(false);
+            if !running {
+                let logs_out = Command::new(docker_bin)
+                    .args(["logs", "--tail", "40", container_name])
+                    .output()
+                    .await
+                    .ok()
+                    .map(|o| {
+                        format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&o.stdout),
+                            String::from_utf8_lossy(&o.stderr)
+                        )
+                    })
+                    .unwrap_or_default();
+                return Err(ApplicationError::Infrastructure(format!(
+                    "preview container exited unexpectedly:\n{}",
+                    logs_out.trim()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let logs_out = Command::new(docker_bin)
+            .args(["logs", "--tail", "40", container_name])
+            .output()
+            .await
+            .ok()
+            .map(|o| {
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+            })
+            .unwrap_or_default();
+        Err(ApplicationError::Infrastructure(format!(
+            "preview container on port {port} timed out waiting for HTTP readiness.\n{}",
+            logs_out.trim()
         )))
     }
 
@@ -1179,6 +1370,7 @@ impl LightweightOnDemandRuntime {
         let tools = RuntimeWorkspaceTools {
             entry: entry.clone(),
             data_root: self.data_root.clone(),
+            docker_cfg: self.docker_cfg.clone(),
         };
         let trimmed_q = req.question.trim().to_ascii_lowercase();
         let trivial_greeting = snippets.is_empty()
@@ -1496,17 +1688,42 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             .ok()
             .and_then(|g| g.get(repository_digest).cloned())
             .unwrap_or_else(|| {
+                let safe_name = sanitize_digest(repository_digest);
+                let base_dir = self.data_root.join("base-repos").join(&safe_name);
+                if base_dir.exists()
+                    && let Ok(unpacked) = load_unpacked_from_dir(&base_dir, repository_digest)
+                {
+                    return unpacked;
+                }
                 let pkg = build_template_package("shopsphere-fullstack-sqlite");
                 SafeUnpacker::unpack_zip(&pkg.workspace_zip, None, ArchiveLimits::default())
                     .unwrap_or_else(|_| unreachable!())
             });
-        let pipeline =
-            EnvironmentBuildPipeline::new(LocalBuildSandbox, InMemoryBuildCache::default());
-        let artifact = pipeline
-            .build(&manifest, &repo, SandboxLimits::default(), true, false)
-            .await
-            .map_err(|e| ApplicationError::Infrastructure(format!("build failed: {e}")))?;
-        Ok(artifact.outcome.image_digest)
+
+        let outcome = if self.docker_cfg.enabled {
+            let pipeline = EnvironmentBuildPipeline::new(
+                DockerBuildSandbox::new(
+                    self.docker_cfg.clone(),
+                    self.data_root.join("images"),
+                    repository_digest,
+                ),
+                InMemoryBuildCache::default(),
+            );
+            pipeline
+                .build(&manifest, &repo, SandboxLimits::default(), true, false)
+                .await
+                .map_err(|e| {
+                    ApplicationError::Infrastructure(format!("docker build failed: {e}"))
+                })?
+        } else {
+            let pipeline =
+                EnvironmentBuildPipeline::new(LocalBuildSandbox, InMemoryBuildCache::default());
+            pipeline
+                .build(&manifest, &repo, SandboxLimits::default(), true, false)
+                .await
+                .map_err(|e| ApplicationError::Infrastructure(format!("build failed: {e}")))?
+        };
+        Ok(outcome.outcome.image_digest)
     }
 
     async fn provision_workspace(
@@ -1537,6 +1754,17 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             })?;
         }
 
+        let image_tag = ensure_workspace_image_tag(
+            &self.data_root,
+            &ws_dir,
+            &self.docker_cfg,
+            load_image_manifest(&self.data_root.join("images"), &digest_str)
+                .map(|r| r.image_tag)
+                .as_deref(),
+        )
+        .await
+        .map_err(ApplicationError::Infrastructure)?;
+
         let hidden_count = self.hidden_test_count_for_digest(&digest_str);
         let title_from_readme = fs::read_to_string(ws_dir.join("README.md"))
             .ok()
@@ -1549,6 +1777,7 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             ws_dir.join(".ws_meta.json"),
             serde_json::json!({
                 "repository_digest": digest_str,
+                "image_tag": image_tag,
                 "hidden_test_count": hidden_count,
                 "title": title_from_readme,
                 "organization_id": ws.organization_id.to_string(),
@@ -1568,7 +1797,8 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         info!(
             workspace_id = %ws.workspace_id,
             hidden_tests = hidden_count,
-            "provisioned zero-container CoW workspace for thin browser IDE"
+            image_tag = %entry.image_tag,
+            "provisioned CoW workspace paired with immutable Docker base image (0 containers running until run/preview/terminal)"
         );
         Ok(self.build_runtime_info(&entry))
     }
@@ -1745,10 +1975,23 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         workspace_id: WorkspaceId,
     ) -> Result<TestRunOutput, ApplicationError> {
         let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
-        let (exit_code, stdout, stderr) =
-            run_workspace_test_command(&entry.ws_dir, &self.data_root, 120)
-                .await
-                .map_err(ApplicationError::Infrastructure)?;
+        let image_tag = ensure_workspace_image_tag(
+            &self.data_root,
+            &entry.ws_dir,
+            &self.docker_cfg,
+            Some(&entry.image_tag),
+        )
+        .await
+        .map_err(ApplicationError::Infrastructure)?;
+        let (exit_code, stdout, stderr) = run_workspace_test_command(
+            &entry.ws_dir,
+            &self.data_root,
+            &self.docker_cfg,
+            Some(&image_tag),
+            120,
+        )
+        .await
+        .map_err(ApplicationError::Infrastructure)?;
 
         let mut result = TestRunOutput {
             exit_code,
@@ -1773,10 +2016,13 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
 
         let existing_port = entry.preview.lock().ok().and_then(|mut g| {
             if let Some(proc) = g.as_mut() {
-                if proc.child.try_wait().ok().flatten().is_none() {
-                    return Some(proc.port);
+                if let Some(ch) = proc.child.as_mut()
+                    && ch.try_wait().ok().flatten().is_some()
+                {
+                    *g = None;
+                    return None;
                 }
-                *g = None;
+                return Some(proc.port);
             }
             None
         });
@@ -1799,6 +2045,151 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?
             .port();
         drop(listener);
+
+        if self.docker_cfg.enabled {
+            let image_tag = ensure_workspace_image_tag(
+                &self.data_root,
+                &entry.ws_dir,
+                &self.docker_cfg,
+                Some(&entry.image_tag),
+            )
+            .await
+            .map_err(ApplicationError::Infrastructure)?;
+
+            let docker_bin = resolve_docker_bin().ok_or_else(|| {
+                ApplicationError::Infrastructure("docker CLI not found in PATH".to_string())
+            })?;
+
+            let mut wait_budget = Duration::from_secs(12);
+            let preview_cmd = if entry.ws_dir.join("backend/manage.py").exists() {
+                wait_budget = Duration::from_secs(15);
+                format!(
+                    "/opt/venv/bin/python backend/manage.py migrate --run-syncdb --noinput >/dev/null 2>&1 || true; exec /opt/venv/bin/python backend/manage.py runserver 0.0.0.0:{app_port} --noreload"
+                )
+            } else if entry.ws_dir.join("mvnw").exists() || entry.ws_dir.join("pom.xml").exists() {
+                wait_budget = Duration::from_secs(50);
+                format!(
+                    "exec mvn -o -Dmaven.repo.local=/opt/m2 spring-boot:run -Dspring-boot.run.arguments=\"--server.port={app_port} --server.address=0.0.0.0\""
+                )
+            } else {
+                let entry_file = if entry.ws_dir.join("server.js").exists() {
+                    "server.js"
+                } else if entry.ws_dir.join("src/server.js").exists() {
+                    "src/server.js"
+                } else {
+                    return Err(ApplicationError::Infrastructure(
+                        "No web server entrypoint detected for this project (expected server.js, src/server.js, backend/manage.py, or pom.xml)."
+                            .to_string(),
+                    ));
+                };
+                let pkg_raw =
+                    fs::read_to_string(entry.ws_dir.join("package.json")).unwrap_or_default();
+                if pkg_raw.contains("\"mongodb-memory-server\"") {
+                    wait_budget = Duration::from_secs(25);
+                    format!(
+                        "export HOST=0.0.0.0 PORT={app_port} PREVIEW_ENTRY={entry_file}; exec node --no-warnings -e 'const {{MongoMemoryServer}}=require(\"/opt/deps/node_modules/mongodb-memory-server\");(async()=>{{const m=await MongoMemoryServer.create({{binary:{{downloadDir:process.env.MONGOMS_DOWNLOAD_DIR||\"/opt/mongo-cache\"}}}});process.env.MONGODB_URI=m.getUri();require(\"./\"+process.env.PREVIEW_ENTRY);const c=async()=>{{try{{await m.stop()}}catch{{}}process.exit(0)}};process.on(\"SIGTERM\",c);process.on(\"SIGINT\",c);}})();'"
+                    )
+                } else {
+                    format!(
+                        "export HOST=0.0.0.0 PORT={app_port}; exec node --no-warnings {entry_file}"
+                    )
+                }
+            };
+
+            let abs_ws = abs_data_root(&entry.ws_dir);
+            let cname = format!("ws-preview-{}-{}", &workspace_id.to_string()[..8], app_port);
+            let _ = Command::new(&docker_bin)
+                .args(["rm", "-f", &cname])
+                .output()
+                .await;
+
+            let out = Command::new(&docker_bin)
+                .args([
+                    "run",
+                    "-d",
+                    "--init",
+                    "--name",
+                    &cname,
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
+                    "--pids-limit",
+                    &self.docker_cfg.run_pids_limit.to_string(),
+                    "--memory",
+                    &self.docker_cfg.run_memory_limit,
+                    "--cpus",
+                    &self.docker_cfg.run_cpu_limit,
+                    "-p",
+                    &format!("127.0.0.1:{app_port}:{app_port}"),
+                    "-e",
+                    "HOME=/tmp",
+                    "-e",
+                    "HOST=0.0.0.0",
+                    "-e",
+                    &format!("PORT={app_port}"),
+                    "-e",
+                    "NODE_PATH=/opt/deps/node_modules",
+                    "-e",
+                    "MONGOMS_DOWNLOAD_DIR=/opt/mongo-cache",
+                    "-e",
+                    "MAVEN_OPTS=-Dmaven.repo.local=/opt/m2",
+                    "-e",
+                    "PATH=/opt/venv/bin:/opt/deps/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    "-v",
+                    &format!("{}:/workspace", abs_ws.display()),
+                    "-w",
+                    "/workspace",
+                    &image_tag,
+                    "/bin/sh",
+                    "-c",
+                    &preview_cmd,
+                ])
+                .output()
+                .await
+                .map_err(|e| {
+                    ApplicationError::Infrastructure(format!("failed starting preview container: {e}"))
+                })?;
+            if !out.status.success() {
+                return Err(ApplicationError::Infrastructure(format!(
+                    "docker run preview failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
+
+            if let Err(err) = Self::wait_for_docker_preview(
+                &docker_bin,
+                &cname,
+                app_port,
+                &self.http,
+                wait_budget,
+            )
+            .await
+            {
+                let _ = Command::new(&docker_bin)
+                    .args(["rm", "-f", &cname])
+                    .output()
+                    .await;
+                return Err(err);
+            }
+
+            if let Err(err) = self.register_preview_route(&entry, app_port).await {
+                let _ = Command::new(&docker_bin)
+                    .args(["rm", "-f", &cname])
+                    .output()
+                    .await;
+                return Err(err);
+            }
+
+            if let Ok(mut guard) = entry.preview.lock() {
+                *guard = Some(PreviewProcess {
+                    port: app_port,
+                    container_name: Some(cname),
+                    child: None,
+                });
+            }
+
+            info!(workspace_id = %workspace_id, port = app_port, image_tag = %image_tag, "started on-demand Docker preview container");
+            return Ok(self.build_runtime_info(&entry));
+        }
 
         let log_path = entry.ws_dir.join(".preview.log");
         let stdout_log = fs::OpenOptions::new()
@@ -1960,7 +2351,8 @@ const { MongoMemoryServer } = require("mongodb-memory-server");
         if let Ok(mut guard) = entry.preview.lock() {
             *guard = Some(PreviewProcess {
                 port: app_port,
-                child,
+                container_name: None,
+                child: Some(child),
             });
         }
 
@@ -1974,11 +2366,11 @@ const { MongoMemoryServer } = require("mongodb-memory-server");
     ) -> Result<WorkspaceRuntimeInfo, ApplicationError> {
         let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
         let prev = entry.preview.lock().ok().and_then(|mut g| g.take());
-        if let Some(mut proc) = prev {
-            let _ = proc.child.kill().await;
-            let _ = proc.child.wait().await;
-            self.deregister_preview_route(workspace_id, proc.port).await;
-            info!(workspace_id = %workspace_id, port = proc.port, "stopped on-demand preview server");
+        if let Some(proc) = prev {
+            let port = proc.port;
+            stop_preview_proc(proc).await;
+            self.deregister_preview_route(workspace_id, port).await;
+            info!(workspace_id = %workspace_id, port = port, "stopped on-demand preview server");
         }
         Ok(self.build_runtime_info(&entry))
     }
@@ -2042,11 +2434,10 @@ const { MongoMemoryServer } = require("mongodb-memory-server");
         )?;
 
         let prev = entry.preview.lock().ok().and_then(|mut g| g.take());
-        if let Some(mut proc) = prev {
-            let _ = proc.child.kill().await;
-            let _ = proc.child.wait().await;
-            self.deregister_preview_route(ws.workspace_id, proc.port)
-                .await;
+        if let Some(proc) = prev {
+            let port = proc.port;
+            stop_preview_proc(proc).await;
+            self.deregister_preview_route(ws.workspace_id, port).await;
         }
 
         let (sub, created) = self
@@ -2096,10 +2487,10 @@ const { MongoMemoryServer } = require("mongodb-memory-server");
             .and_then(|mut g| g.remove(&workspace_id));
         if let Some(entry) = removed {
             let prev = entry.preview.lock().ok().and_then(|mut g| g.take());
-            if let Some(mut proc) = prev {
-                let _ = proc.child.kill().await;
-                let _ = proc.child.wait().await;
-                self.deregister_preview_route(workspace_id, proc.port).await;
+            if let Some(proc) = prev {
+                let port = proc.port;
+                stop_preview_proc(proc).await;
+                self.deregister_preview_route(workspace_id, port).await;
             }
         }
         let ws_dir = self
@@ -2293,6 +2684,7 @@ const { MongoMemoryServer } = require("mongodb-memory-server");
         };
         let grader = IsolatedHiddenGrader {
             data_root: self.data_root.clone(),
+            docker_cfg: self.docker_cfg.clone(),
         };
         let eval = grader
             .run_hidden_tests(&temp_sub, &ver.repository_digest, Duration::from_secs(30))
@@ -2743,8 +3135,20 @@ async fn ensure_node_jest_modules(ws_dir: &Path, data_root: &Path) -> Result<(),
 async fn run_workspace_test_command(
     ws_dir: &Path,
     data_root: &Path,
+    docker_cfg: &DockerRuntimeConfig,
+    image_tag: Option<&str>,
     timeout_secs: u64,
 ) -> Result<(i32, String, String), String> {
+    if docker_cfg.enabled {
+        let resolved_tag = match image_tag {
+            Some(t) if !t.trim().is_empty() => t.to_string(),
+            _ => ensure_workspace_image_tag(data_root, ws_dir, docker_cfg, None).await?,
+        };
+        let test_cmd = build_container_test_shell_cmd(ws_dir);
+        return run_docker_ephemeral(docker_cfg, ws_dir, &resolved_tag, &test_cmd, timeout_secs)
+            .await;
+    }
+
     let mut cmd = if ws_dir.join("test.sh").exists() {
         let mut c = Command::new("sh");
         c.arg("test.sh");
@@ -2817,6 +3221,203 @@ async fn run_workspace_test_command(
         .await
         .map_err(|_| "test execution timed out".to_string())?
         .map_err(|e| format!("failed spawning test run: {e}"))?;
+
+    let exit_code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    Ok((exit_code, stdout, stderr))
+}
+
+fn shell_escape_single(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\"'\"'"))
+}
+
+fn build_container_test_shell_cmd(ws_dir: &Path) -> String {
+    if ws_dir.join("test.sh").exists() {
+        return "sh test.sh".to_string();
+    }
+    if ws_dir.join("mvnw").exists() || ws_dir.join("pom.xml").exists() {
+        return "mvn -o -Dmaven.repo.local=/opt/m2 test".to_string();
+    }
+    if ws_dir.join("pytest.ini").exists() || ws_dir.join("requirements.txt").exists() {
+        return "/opt/venv/bin/pytest -v".to_string();
+    }
+    let is_jest = ws_dir.join("jest.config.js").exists()
+        || fs::read_to_string(ws_dir.join("package.json"))
+            .map(|s| s.contains("\"jest\""))
+            .unwrap_or(false);
+    if is_jest {
+        return "/opt/deps/node_modules/.bin/jest".to_string();
+    }
+    let test_files = discover_public_test_files(ws_dir);
+    if !test_files.is_empty() {
+        let mut s = String::from("node --no-warnings --test");
+        for tf in &test_files {
+            s.push(' ');
+            s.push_str(&shell_escape_single(tf));
+        }
+        return s;
+    }
+    "npm test".to_string()
+}
+
+fn load_unpacked_from_dir(dir: &Path, digest: &str) -> Result<UnpackedRepo, String> {
+    let mut files = std::collections::BTreeMap::new();
+    for rel in list_relative_files(dir) {
+        if let Ok(bytes) = fs::read(dir.join(&rel)) {
+            files.insert(PathBuf::from(rel), bytes);
+        }
+    }
+    let sha =
+        Sha256Digest::parse(digest).unwrap_or_else(|_| compute_sha256_digest(digest.as_bytes()));
+    Ok(UnpackedRepo {
+        archive_digest: sha,
+        files,
+    })
+}
+
+fn resolve_workspace_fallback_image(cfg: &DockerRuntimeConfig, ws_dir: &Path) -> String {
+    if let Ok(unpacked) = load_unpacked_from_dir(
+        ws_dir,
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    ) {
+        let proposal = RepoAnalyzer::analyze(&unpacked, "workspace", None);
+        let plan = build_docker_plan(cfg, &proposal.proposed_manifest, &unpacked.files);
+        return plan.image_tag;
+    }
+    cfg.qualify_image(&cfg.node_base_image)
+}
+
+async fn ensure_workspace_image_tag(
+    data_root: &Path,
+    ws_dir: &Path,
+    docker_cfg: &DockerRuntimeConfig,
+    hint_tag: Option<&str>,
+) -> Result<String, String> {
+    if !docker_cfg.enabled {
+        return Ok("host-dev".to_string());
+    }
+
+    // Clear any legacy host node_modules symlink so Linux containers resolve /opt/deps/node_modules cleanly.
+    let stale_nm = ws_dir.join("node_modules");
+    if stale_nm
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_file(&stale_nm);
+    }
+
+    let docker_bin = resolve_docker_bin()
+        .ok_or_else(|| "docker CLI not found while DOCKER_EXECUTION_ENABLED=true".to_string())?;
+
+    let meta_path = ws_dir.join(".ws_meta.json");
+    let meta_json = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let repo_digest = meta_json
+        .as_ref()
+        .and_then(|m| m["repository_digest"].as_str())
+        .unwrap_or("workspace")
+        .to_string();
+
+    if let Some(tag) = hint_tag.filter(|t| !t.trim().is_empty()) {
+        let present = Command::new(&docker_bin)
+            .args(["image", "inspect", tag])
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if present {
+            return Ok(tag.to_string());
+        }
+    }
+
+    let unpacked = load_unpacked_from_dir(ws_dir, &repo_digest)?;
+    let proposal = RepoAnalyzer::analyze(&unpacked, "workspace", None);
+    let plan = build_docker_plan(docker_cfg, &proposal.proposed_manifest, &unpacked.files);
+
+    let present = Command::new(&docker_bin)
+        .args(["image", "inspect", &plan.image_tag])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if !present {
+        let sandbox =
+            DockerBuildSandbox::new(docker_cfg.clone(), data_root.join("images"), &repo_digest);
+        let pipeline = EnvironmentBuildPipeline::new(sandbox, InMemoryBuildCache::default());
+        pipeline
+            .build(
+                &proposal.proposed_manifest,
+                &unpacked,
+                SandboxLimits::default(),
+                true,
+                false,
+            )
+            .await
+            .map_err(|e| format!("failed preparing Docker assessment image: {e}"))?;
+    }
+
+    if let Some(mut m) = meta_json
+        && let Some(obj) = m.as_object_mut()
+    {
+        obj.insert("image_tag".to_string(), serde_json::json!(plan.image_tag));
+        let _ = fs::write(&meta_path, m.to_string());
+    }
+    Ok(plan.image_tag)
+}
+
+async fn run_docker_ephemeral(
+    cfg: &DockerRuntimeConfig,
+    ws_dir: &Path,
+    image_tag: &str,
+    shell_cmd: &str,
+    timeout_secs: u64,
+) -> Result<(i32, String, String), String> {
+    let docker_bin = resolve_docker_bin()
+        .ok_or_else(|| "docker CLI not found while DOCKER_EXECUTION_ENABLED=true".to_string())?;
+    let abs_ws = abs_data_root(ws_dir);
+    let mut cmd = Command::new(docker_bin);
+    cmd.args([
+        "run",
+        "--rm",
+        "--init",
+        "--network=none",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit",
+        &cfg.run_pids_limit.to_string(),
+        "--memory",
+        &cfg.run_memory_limit,
+        "--cpus",
+        &cfg.run_cpu_limit,
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "NODE_PATH=/opt/deps/node_modules",
+        "-e",
+        "MONGOMS_DOWNLOAD_DIR=/opt/mongo-cache",
+        "-e",
+        "MAVEN_OPTS=-Dmaven.repo.local=/opt/m2",
+        "-e",
+        "PATH=/opt/venv/bin:/opt/deps/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "-v",
+        &format!("{}:/workspace", abs_ws.display()),
+        "-w",
+        "/workspace",
+        image_tag,
+        "/bin/sh",
+        "-c",
+        shell_cmd,
+    ])
+    .kill_on_drop(true);
+
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| format!("container execution timed out after {timeout_secs}s"))?
+        .map_err(|e| format!("failed spawning docker run: {e}"))?;
 
     let exit_code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
