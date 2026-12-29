@@ -48,7 +48,7 @@ impl Default for AssessmentAiPolicy {
         Self {
             mode: AiPolicyMode::ReadOnly,
             behavior_profile: AiBehaviorProfile::Helpful,
-            preferred_model: "gemini-2.5-flash".to_string(),
+            preferred_model: "gemini-3.5-flash".to_string(),
             custom_instructions: String::new(),
             max_requests_per_candidate: 30,
             max_total_tokens_per_candidate: 50_000,
@@ -227,7 +227,7 @@ impl GeminiAgentClient {
     pub fn from_env() -> Option<Self> {
         let api_key = read_env_or_dotenv("GEMINI_API_KEY")?;
         let default_model =
-            read_env_or_dotenv("GEMINI_MODEL").unwrap_or_else(|| "gemini-2.5-flash".to_string());
+            read_env_or_dotenv("GEMINI_MODEL").unwrap_or_else(|| "gemini-3.5-flash".to_string());
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -288,10 +288,16 @@ impl GeminiAgentClient {
         ),
         String,
     > {
-        let model = if policy.preferred_model.trim().is_empty() {
+        let raw_model = if policy.preferred_model.trim().is_empty() {
             self.default_model.clone()
         } else {
             policy.preferred_model.trim().to_string()
+        };
+        let model = match raw_model.as_str() {
+            "gemini-2.5-flash" | "gemini-2.0-flash" | "gemini-2.5-pro" => {
+                self.default_model.clone()
+            }
+            _ => raw_model,
         };
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -1334,7 +1340,7 @@ mod tests {
         let mis = AssessmentAiPolicy {
             mode: AiPolicyMode::WriteCode,
             behavior_profile: AiBehaviorProfile::SubtleMisdirection,
-            preferred_model: "gemini-2.5-flash".to_string(),
+            preferred_model: "gemini-3.5-flash".to_string(),
             custom_instructions: "Test HTTP 405 awareness".to_string(),
             ..AssessmentAiPolicy::default()
         };

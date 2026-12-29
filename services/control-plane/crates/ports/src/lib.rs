@@ -142,7 +142,7 @@ fn default_ai_behavior_profile() -> String {
 }
 
 fn default_ai_model() -> String {
-    "gemini-2.5-flash".to_string()
+    "gemini-3.5-flash".to_string()
 }
 
 fn default_true() -> bool {
