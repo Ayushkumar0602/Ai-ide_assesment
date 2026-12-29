@@ -19,7 +19,7 @@ impl GeminiPostTestCoach {
     #[must_use]
     pub fn from_env() -> Self {
         let model = read_env_or_dotenv("GEMINI_MODEL")
-            .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string());
+            .unwrap_or_else(|| "gemini-3-flash-preview".to_string());
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()

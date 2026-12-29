@@ -286,7 +286,7 @@ impl AssessmentIdeEnginePort for HttpControlPlaneAdapter {
                         "ai_assistant_enabled": ai_assistant_enabled,
                         "ai_mode": ai_mode.as_str(),
                         "ai_behavior_profile": "helpful",
-                        "ai_model": "gemini-3.5-flash-lite",
+                        "ai_model": "gemini-3-flash-preview",
                         "ai_custom_instructions": custom_instructions,
                         "terminal_enabled": true,
                         "preview_enabled": true,

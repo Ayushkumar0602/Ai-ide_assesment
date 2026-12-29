@@ -41,7 +41,7 @@ const DEFAULT_MONITORING_POLICY: MonitoringPolicy = {
   ai_assistant_enabled: true,
   ai_mode: "read_only",
   ai_behavior_profile: "helpful",
-  ai_model: "gemini-3.5-flash-lite",
+  ai_model: "gemini-3-flash-preview",
   ai_custom_instructions: "",
   terminal_enabled: true,
   preview_enabled: true,
@@ -1217,11 +1217,11 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                       <select
                         className="rc-input"
                         style={{ padding: "5px 8px", fontSize: "12px" }}
-                        value={policy.ai_model ?? "gemini-3.5-flash-lite"}
+                        value={policy.ai_model ?? "gemini-3-flash-preview"}
                         onChange={(e) => setPolicy((p) => ({ ...p, ai_model: e.target.value }))}
                       >
-                        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast)</option>
-                        <option value="gemini-3.5-flash">gemini-3.5-flash</option>
+                        <option value="gemini-3-flash-preview">gemini-3-flash-preview (Recommended)</option>
+                        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast Lite)</option>
                         <option value="gemini-flash-latest">gemini-flash-latest</option>
                         <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview</option>
                         <option value="gemini-pro-latest">gemini-pro-latest</option>

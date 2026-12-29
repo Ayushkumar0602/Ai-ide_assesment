@@ -3096,7 +3096,7 @@ export function CandidateShell(_props: CandidateShellProps) {
           {rightTab === "ai" && (
             <AiAssistantPane
               mode={resolveAiMode(policy)}
-              modelName={policy.ai_model ?? "gemini-3.5-flash-lite"}
+              modelName={policy.ai_model ?? "gemini-3-flash-preview"}
               workspaceState={workspaceState}
               busyAction={busyAction}
               chatMessages={chatMessages}

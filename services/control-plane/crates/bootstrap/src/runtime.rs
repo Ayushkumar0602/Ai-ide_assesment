@@ -304,7 +304,7 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
     async fn list_files_with_meta(&self) -> Vec<String> {
         list_relative_files(&self.entry.ws_dir)
             .into_iter()
-            .take(80)
+            .take(120)
             .map(|rel| {
                 let path = self.entry.ws_dir.join(&rel);
                 let lines = fs::read_to_string(path)
@@ -351,10 +351,17 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
         }
         let mut hits = Vec::new();
         for rel in list_relative_files(&self.entry.ws_dir) {
+            if rel.contains(".hidden")
+                || rel.contains("grading")
+                || rel.ends_with(".env")
+                || rel == "AI_ASSISTANT_RULES.md"
+            {
+                continue;
+            }
             if let Ok(text) = fs::read_to_string(self.entry.ws_dir.join(&rel)) {
                 for (idx, line) in text.lines().enumerate() {
                     if line.to_ascii_lowercase().contains(&q) {
-                        let snippet: String = line.trim().chars().take(110).collect();
+                        let snippet: String = line.trim().chars().take(150).collect();
                         hits.push(format!("{}:{}: {}", rel, idx + 1, snippet));
                         if hits.len() >= 30 {
                             return Ok(hits);
@@ -421,9 +428,9 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
             cmd.env("VIRTUAL_ENV", &venv_dir);
         }
 
-        let out = tokio::time::timeout(Duration::from_secs(25), cmd.output())
+        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
             .await
-            .map_err(|_| "command timed out after 25s".to_string())?
+            .map_err(|_| "command timed out after 60s".to_string())?
             .map_err(|e| format!("failed spawning command: {e}"))?;
 
         let code = out.status.code().unwrap_or(-1);
@@ -481,6 +488,31 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
             .apply(op)
             .map_err(|e| e.to_string())?;
         Ok(format!("Updated {relative_path}"))
+    }
+
+    async fn delete_file(&self, relative_path: &str) -> Result<String, String> {
+        if relative_path == ".ws_meta.json"
+            || relative_path == ".preview.log"
+            || is_locked_workspace_file(relative_path)
+        {
+            return Err(format!("'{relative_path}' is locked read-only"));
+        }
+        let clean = relative_path.trim_start_matches("./");
+        if clean.contains("..")
+            || clean.starts_with('/')
+            || clean.contains(".hidden")
+            || clean.contains("grading")
+            || clean.ends_with(".env")
+        {
+            return Err("restricted path".to_string());
+        }
+        let target = self.entry.ws_dir.join(clean);
+        if !target.exists() {
+            return Err(format!("file '{relative_path}' does not exist"));
+        }
+        fs::remove_file(&target).map_err(|e| format!("failed removing {relative_path}: {e}"))?;
+        let _ = self.entry.agent.files.sync_from_disk();
+        Ok(format!("Deleted {relative_path}"))
     }
 }
 
@@ -1148,67 +1180,83 @@ impl LightweightOnDemandRuntime {
             entry: entry.clone(),
             data_root: self.data_root.clone(),
         };
-        let mut index_entries = tools.list_files_with_meta().await;
-        if mode == AiPolicyMode::WriteCode {
-            index_entries.retain(|e| !e.starts_with("AI_ASSISTANT_RULES.md"));
-        }
-        let file_index = index_entries.join(", ");
+        let trimmed_q = req.question.trim().to_ascii_lowercase();
+        let trivial_greeting = snippets.is_empty()
+            && matches!(
+                trimmed_q.trim_end_matches(['!', '.', '?']),
+                "hi" | "hello" | "hey" | "thanks" | "thank you" | "ok" | "okay" | "yo"
+            );
 
-        let readme_raw = fs::read_to_string(entry.ws_dir.join("README.md")).unwrap_or_default();
-        let readme_head: String = readme_raw.chars().take(650).collect();
-        let active_line = active_tab_note
-            .map(|p| format!("\nActive Tab: {p}"))
-            .unwrap_or_default();
-        let history_note = entry
-            .recent_ai_turns
-            .lock()
-            .ok()
-            .map(|g| {
-                if g.is_empty() {
-                    String::new()
-                } else {
-                    let tail = &g[g.len().saturating_sub(3)..];
-                    format!("\nRecent Chat:\n{}", tail.join("\n"))
-                }
-            })
-            .unwrap_or_default();
-        let instructions = if readme_raw.chars().count() > 650 {
-            format!(
-                "Files: [{file_index}]{active_line}{history_note}\nREADME Preview: {readme_head}..."
-            )
+        let instructions = if trivial_greeting {
+            "Conversational greeting. Reply briefly in 1 sentence without calling tools."
+                .to_string()
         } else {
-            format!("Files: [{file_index}]{active_line}{history_note}\nREADME: {readme_head}")
+            let mut index_entries = tools.list_files_with_meta().await;
+            if mode == AiPolicyMode::WriteCode {
+                index_entries.retain(|e| !e.starts_with("AI_ASSISTANT_RULES.md"));
+            }
+            let file_index = index_entries.join(", ");
+
+            let readme_raw = fs::read_to_string(entry.ws_dir.join("README.md")).unwrap_or_default();
+            let readme_head: String = readme_raw.chars().take(650).collect();
+            let active_line = active_tab_note
+                .map(|p| format!("\nActive Tab: {p}"))
+                .unwrap_or_default();
+            let history_note = entry
+                .recent_ai_turns
+                .lock()
+                .ok()
+                .map(|g| {
+                    if g.is_empty() {
+                        String::new()
+                    } else {
+                        let tail = &g[g.len().saturating_sub(3)..];
+                        format!("\nRecent Chat:\n{}", tail.join("\n"))
+                    }
+                })
+                .unwrap_or_default();
+            if readme_raw.chars().count() > 650 {
+                format!(
+                    "Files: [{file_index}]{active_line}{history_note}\nREADME Preview: {readme_head}..."
+                )
+            } else {
+                format!("Files: [{file_index}]{active_line}{history_note}\nREADME: {readme_head}")
+            }
         };
 
-        let allowed_test_logs = entry
-            .last_test_run
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .map(|r| {
-                let combined = format!("{}\n{}", r.stdout, r.stderr);
-                let mut key_lines: Vec<&str> = combined
-                    .lines()
-                    .filter(|ln| {
-                        let l = ln.trim();
-                        l.starts_with("FAILED")
-                            || l.starts_with("ERROR")
-                            || l.contains("AssertionError")
-                            || l.contains("Tests run:")
-                            || l.contains("failed")
-                            || l.contains("passed in")
-                            || l.contains("FAIL ")
-                    })
-                    .take(16)
-                    .collect();
-                if key_lines.is_empty() {
-                    let all: Vec<&str> = combined.lines().collect();
-                    key_lines = all[all.len().saturating_sub(14)..].to_vec();
-                }
-                let joined: String = key_lines.join("\n").chars().take(900).collect();
-                vec![format!("last_test exit={}\n{}", r.exit_code, joined)]
-            })
-            .unwrap_or_default();
+        let allowed_test_logs = if trivial_greeting {
+            Vec::new()
+        } else {
+            entry
+                .last_test_run
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(|r| {
+                    let combined = format!("{}\n{}", r.stdout, r.stderr);
+                    let mut key_lines: Vec<&str> = combined
+                        .lines()
+                        .filter(|ln| {
+                            let l = ln.trim();
+                            l.starts_with("FAILED")
+                                || l.starts_with("ERROR")
+                                || l.contains("AssertionError")
+                                || l.contains("Tests run:")
+                                || l.contains("failed")
+                                || l.contains("passed in")
+                                || l.contains("FAIL ")
+                        })
+                        .take(16)
+                        .collect();
+                    if key_lines.is_empty() {
+                        let all: Vec<&str> = combined.lines().collect();
+                        key_lines = all[all.len().saturating_sub(14)..].to_vec();
+                    }
+                    let joined: String = key_lines.join("\n").chars().take(900).collect();
+                    vec![format!("last_test exit={}\n{}", r.exit_code, joined)]
+                })
+                .unwrap_or_default()
+        };
 
         let (gw_tx, forwarder) = if let Some(dto_tx) = stream_tx {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AiStreamEvent>();
