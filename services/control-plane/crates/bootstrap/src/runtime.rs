@@ -2084,20 +2084,25 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
                 };
                 let pkg_raw =
                     fs::read_to_string(entry.ws_dir.join("package.json")).unwrap_or_default();
+                let bind0_setup = "cat >/tmp/_bind0.js <<'B0EOF'\nconst n=require('node:net'),o=n.Server.prototype.listen;n.Server.prototype.listen=function(...a){if(a[0]&&typeof a[0]==='object'&&(a[0].host==='127.0.0.1'||a[0].host==='localhost'))a[0]={...a[0],host:'0.0.0.0'};else if(typeof a[1]==='string'&&(a[1]==='127.0.0.1'||a[1]==='localhost'))a[1]='0.0.0.0';return o.apply(this,a);};\nB0EOF";
                 if pkg_raw.contains("\"mongodb-memory-server\"") {
                     wait_budget = Duration::from_secs(25);
                     format!(
-                        "export HOST=0.0.0.0 PORT={app_port} PREVIEW_ENTRY={entry_file}; exec node --no-warnings -e 'const {{MongoMemoryServer}}=require(\"/opt/deps/node_modules/mongodb-memory-server\");(async()=>{{const bin=process.env.MONGOMS_SYSTEM_BINARY?{{systemBinary:process.env.MONGOMS_SYSTEM_BINARY}}:{{downloadDir:process.env.MONGOMS_DOWNLOAD_DIR||\"/opt/mongo-cache\"}};const m=await MongoMemoryServer.create({{binary:bin}});process.env.MONGODB_URI=m.getUri();require(\"./\"+process.env.PREVIEW_ENTRY);const c=async()=>{{try{{await m.stop()}}catch{{}}process.exit(0)}};process.on(\"SIGTERM\",c);process.on(\"SIGINT\",c);}})();'"
+                        "{bind0_setup}\nexport HOST=0.0.0.0 PORT={app_port} PREVIEW_ENTRY={entry_file}; exec node --no-warnings --require=/tmp/_bind0.js -e 'const {{MongoMemoryServer}}=require(\"/opt/deps/node_modules/mongodb-memory-server\");(async()=>{{const bin=process.env.MONGOMS_SYSTEM_BINARY?{{systemBinary:process.env.MONGOMS_SYSTEM_BINARY}}:{{downloadDir:process.env.MONGOMS_DOWNLOAD_DIR||\"/opt/mongo-cache\"}};const m=await MongoMemoryServer.create({{binary:bin}});process.env.MONGODB_URI=m.getUri();require(\"./\"+process.env.PREVIEW_ENTRY);const c=async()=>{{try{{await m.stop()}}catch{{}}process.exit(0)}};process.on(\"SIGTERM\",c);process.on(\"SIGINT\",c);}})();'"
                     )
                 } else {
                     format!(
-                        "export HOST=0.0.0.0 PORT={app_port}; exec node --no-warnings {entry_file}"
+                        "{bind0_setup}\nexport HOST=0.0.0.0 PORT={app_port}; exec node --no-warnings --require=/tmp/_bind0.js {entry_file}"
                     )
                 }
             };
 
             let abs_ws = abs_data_root(&entry.ws_dir);
-            let cname = format!("ws-preview-{}-{}", &workspace_id.to_string()[..8], app_port);
+            let cname = format!(
+                "ws-preview-{}-{}",
+                workspace_id.as_uuid().simple(),
+                app_port
+            );
             let _ = Command::new(&docker_bin)
                 .args(["rm", "-f", &cname])
                 .output()
