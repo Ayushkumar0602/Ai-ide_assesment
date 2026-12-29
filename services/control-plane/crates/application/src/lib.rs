@@ -596,6 +596,15 @@ mod tests {
                 .into());
             }
             *cur = version.clone();
+            if version.state == AssessmentLifecycleState::Published
+                && let Some(a) = self
+                    .assessments
+                    .lock()
+                    .unwrap()
+                    .get_mut(&(version.organization_id, version.assessment_id))
+            {
+                a.state = AssessmentLifecycleState::Published;
+            }
             Ok(())
         }
     }

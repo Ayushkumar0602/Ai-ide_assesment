@@ -404,6 +404,7 @@ impl AssessmentRepository for PostgresControlPlaneStore {
         let expected_i64 = to_i64_version(expected_state_version)?;
         let next_i64 = to_i64_version(version.state_version)?;
 
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let updated = sqlx::query(
             "UPDATE assessment_versions
              SET state = $1, state_version = $2, environment_definition = $3, environment_image_digest = $4, immutable = $5, published_at = $6
@@ -418,17 +419,33 @@ impl AssessmentRepository for PostgresControlPlaneStore {
         .bind(version.organization_id.as_uuid())
         .bind(version.assessment_version_id.as_uuid())
         .bind(expected_i64)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
 
         if updated.rows_affected() == 0 {
+            tx.rollback().await.map_err(map_sqlx_err)?;
             return Err(DomainError::ConcurrencyConflict {
                 expected: expected_state_version.value(),
                 actual: 0,
             }
             .into());
         }
+
+        if version.state == AssessmentLifecycleState::Published {
+            sqlx::query(
+                "UPDATE assessments
+                 SET state = 'PUBLISHED', version = version + 1
+                 WHERE organization_id = $1 AND assessment_id = $2 AND state != 'ARCHIVED'",
+            )
+            .bind(version.organization_id.as_uuid())
+            .bind(version.assessment_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 }
@@ -1623,5 +1640,8 @@ mod integration_tests {
                 .len(),
             1
         );
+
+        // Clean up test fixture rows so local dev Postgres remains spotless.
+        let _ = store.delete_assessment(assessment_id, org).await.unwrap();
     }
 }

@@ -233,7 +233,10 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
   }, [section, loadInvites]);
 
   const publishedAssessments = useMemo(
-    () => assessments.filter((a) => a.state === "PUBLISHED"),
+    () =>
+      assessments.filter(
+        (a) => a.state === "PUBLISHED" || (a.latest_version_number ?? 0) > 0,
+      ),
     [assessments],
   );
 
@@ -382,15 +385,30 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
   };
 
   const handleBuildAndPublish = async () => {
-    if (!selectedAssessment || !analysis) return;
+    if (!analysis) return;
     setBusy(true);
     setErrorMsg(null);
     try {
       const tok = await ensureRecruiterToken();
-      const freshAssessment = await client.request<AssessmentDto>(
-        `/v1/assessments/${selectedAssessment.assessment_id}`,
-        { token: tok },
-      );
+      let freshAssessment: AssessmentDto;
+      if (selectedAssessment) {
+        freshAssessment = await client.request<AssessmentDto>(
+          `/v1/assessments/${selectedAssessment.assessment_id}`,
+          { token: tok },
+        );
+      } else {
+        const draftTitle = title.trim() || "Untitled Coding Assessment";
+        freshAssessment = await client.request<AssessmentDto>("/v1/assessments", {
+          method: "POST",
+          token: tok,
+          body: JSON.stringify({
+            organization_id: DEFAULT_ORG_ID,
+            title: draftTitle,
+            duration_minutes: duration || 90,
+          }),
+        });
+        setSelectedAssessment(freshAssessment);
+      }
 
       const ver = await client.request<AssessmentVersionDto>(
         `/v1/assessments/${freshAssessment.assessment_id}/versions`,
@@ -1752,7 +1770,7 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                           </div>
                         </button>
                         <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
-                          {a.state === "PUBLISHED" && (
+                          {(a.state === "PUBLISHED" || (a.latest_version_number ?? 0) > 0) && (
                             <button
                               type="button"
                               className="rc-btn rc-btn-green"
@@ -1965,12 +1983,12 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                         <button
                           type="button"
                           className="rc-btn rc-btn-green"
-                          disabled={busy || !selectedAssessment}
+                          disabled={busy}
                           onClick={handleBuildAndPublish}
                         >
                           {selectedAssessment
                             ? `Validate & Publish "${selectedAssessment.title}"`
-                            : "Select Assessment on Left First"}
+                            : `Create & Publish "${title.trim() || "Assessment"}"`}
                         </button>
                         {publishedVersion && (
                           <button

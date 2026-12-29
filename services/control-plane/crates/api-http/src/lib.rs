@@ -3627,63 +3627,71 @@ async fn bootstrap_demo(
     };
     let manifest = analysis["proposed_manifest"].clone();
 
-    let assessment = match state
-        .control_plane
-        .create_assessment(
-            &recruiter_auth,
-            CreateAssessmentCmd {
-                organization_id: org_id,
-                title: title.to_string(),
-                duration_minutes: 90,
-            },
-        )
-        .await
-    {
-        Ok(a) => a,
-        Err(e) => return map_app_error(e, &req_id),
-    };
-
-    let mut ver = match state
-        .control_plane
-        .create_assessment_version(
-            &recruiter_auth,
-            CreateAssessmentVersionCmd {
-                organization_id: org_id,
-                assessment_id: assessment.assessment_id,
-                repository_digest: repo_digest,
-                environment_definition: manifest.clone(),
-                expected_assessment_version: Some(assessment.version),
-            },
-        )
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => return map_app_error(e, &req_id),
-    };
-
-    let img_digest = match rt.build_and_validate(&repo_digest_str, &manifest).await {
-        Ok(d) => d,
-        Err(e) => return map_app_error(e, &req_id),
-    };
-
-    for (st, img) in [
-        (AssessmentLifecycleState::Analyzing, None),
-        (AssessmentLifecycleState::Building, None),
-        (AssessmentLifecycleState::Validating, None),
-        (AssessmentLifecycleState::Ready, Some(img_digest)),
-        (AssessmentLifecycleState::Published, None),
-    ] {
-        ver = match state
+    // Reuse an already-published matching template assessment under the same org to avoid
+    // cluttering the Recruiter library with duplicate assessment rows on repeated demo invites.
+    let existing_published = if demo_req.organization_id.is_some() {
+        if let Ok(existing_list) = state
             .control_plane
-            .transition_assessment_version(
+            .list_assessments(&recruiter_auth, org_id)
+            .await
+        {
+            let mut found = None;
+            for cand_a in existing_list {
+                if cand_a.title == title
+                    && (cand_a.state == AssessmentLifecycleState::Published
+                        || cand_a.latest_version_number.is_some())
+                    && let Ok(v) = state
+                        .control_plane
+                        .get_latest_assessment_version(
+                            &recruiter_auth,
+                            org_id,
+                            cand_a.assessment_id,
+                        )
+                        .await
+                    && v.state == AssessmentLifecycleState::Published
+                    && v.repository_digest == repo_digest
+                {
+                    found = Some((cand_a, v));
+                    break;
+                }
+            }
+            found
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (assessment, ver) = if let Some((existing_a, existing_v)) = existing_published {
+        (existing_a, existing_v)
+    } else {
+        let assessment = match state
+            .control_plane
+            .create_assessment(
                 &recruiter_auth,
-                TransitionVersionCmd {
+                CreateAssessmentCmd {
+                    organization_id: org_id,
+                    title: title.to_string(),
+                    duration_minutes: 90,
+                },
+            )
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => return map_app_error(e, &req_id),
+        };
+
+        let mut ver = match state
+            .control_plane
+            .create_assessment_version(
+                &recruiter_auth,
+                CreateAssessmentVersionCmd {
                     organization_id: org_id,
                     assessment_id: assessment.assessment_id,
-                    version_number: ver.version_number,
-                    next_state: st,
-                    expected_state_version: ver.state_version,
-                    environment_image_digest: img,
+                    repository_digest: repo_digest,
+                    environment_definition: manifest.clone(),
+                    expected_assessment_version: Some(assessment.version),
                 },
             )
             .await
@@ -3691,7 +3699,40 @@ async fn bootstrap_demo(
             Ok(v) => v,
             Err(e) => return map_app_error(e, &req_id),
         };
-    }
+
+        let img_digest = match rt.build_and_validate(&repo_digest_str, &manifest).await {
+            Ok(d) => d,
+            Err(e) => return map_app_error(e, &req_id),
+        };
+
+        for (st, img) in [
+            (AssessmentLifecycleState::Analyzing, None),
+            (AssessmentLifecycleState::Building, None),
+            (AssessmentLifecycleState::Validating, None),
+            (AssessmentLifecycleState::Ready, Some(img_digest)),
+            (AssessmentLifecycleState::Published, None),
+        ] {
+            ver = match state
+                .control_plane
+                .transition_assessment_version(
+                    &recruiter_auth,
+                    TransitionVersionCmd {
+                        organization_id: org_id,
+                        assessment_id: assessment.assessment_id,
+                        version_number: ver.version_number,
+                        next_state: st,
+                        expected_state_version: ver.state_version,
+                        environment_image_digest: img,
+                    },
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => return map_app_error(e, &req_id),
+            };
+        }
+        (assessment, ver)
+    };
 
     let cand_id = CandidateId::new_v4();
     let cand_auth = AuthContext {
@@ -3952,6 +3993,15 @@ mod tests {
                 .into());
             }
             *cur = v.clone();
+            if v.state == AssessmentLifecycleState::Published
+                && let Some(a) = self
+                    .assessments
+                    .lock()
+                    .unwrap()
+                    .get_mut(&(v.organization_id, v.assessment_id))
+            {
+                a.state = AssessmentLifecycleState::Published;
+            }
             Ok(())
         }
     }
