@@ -521,10 +521,26 @@ async fn forward_http(
         builder = builder.header(name, val);
     }
 
+    let wants_json = upstream_path.starts_with("/api")
+        || in_headers
+            .get(http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("application/json"));
+
     let upstream_res = match builder.send().await {
         Ok(r) => r,
         Err(err) => {
             warn!(error = %err, target = %target_url, "upstream HTTP proxy failure");
+            if wants_json {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "error": "upstream_error",
+                        "message": "Preview application server crashed or is offline. Click Restart Server or check Preview Logs."
+                    })),
+                )
+                    .into_response();
+            }
             return (StatusCode::BAD_GATEWAY, "upstream error").into_response();
         }
     };

@@ -1002,6 +1002,31 @@ export function CandidateShell(_props: CandidateShellProps) {
     }
   };
 
+  const handleRestartPreview = async () => {
+    if (!workspaceId || !token) return;
+    setRunMenuOpen(false);
+    setBusyAction("Restarting app...");
+    setError(null);
+    try {
+      await flushAllDirtyFiles();
+      await client.request<WorkspaceRuntimeInfo>(
+        `/v1/workspaces/${workspaceId}/preview/stop`,
+        { method: "POST", token },
+      );
+      const rt = await client.request<WorkspaceRuntimeInfo>(
+        `/v1/workspaces/${workspaceId}/preview/start`,
+        { method: "POST", token },
+      );
+      setRuntime(rt);
+      setPreviewKey((k) => k + 1);
+      setRightTab("preview");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleAskAi = async (promptOverride?: string) => {
     if (!workspaceId || !token) return;
     const questionText = (promptOverride ?? aiQuestion).trim();
@@ -2729,6 +2754,15 @@ export function CandidateShell(_props: CandidateShellProps) {
                       <button
                         type="button"
                         className="ide-btn"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => void handleRestartPreview()}
+                        title="Save files and restart server"
+                      >
+                        ↻ Restart Server
+                      </button>
+                      <button
+                        type="button"
+                        className="ide-btn"
                         onClick={() => setPreviewKey((k) => k + 1)}
                       >
                         Reload
@@ -2771,14 +2805,37 @@ export function CandidateShell(_props: CandidateShellProps) {
                     <span style={{ fontFamily: "monospace", overflow: "hidden", textOverflow: "ellipsis" }}>
                       {runtime.preview_url}
                     </span>
-                    <a
-                      href={runtime.preview_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{ color: "#4f9cf9", textDecoration: "none", flexShrink: 0 }}
-                    >
-                      Open ↗
-                    </a>
+                    <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (workspaceId && token) {
+                            void client
+                              .request<{ runtime: WorkspaceRuntimeInfo }>(`/v1/workspaces/${workspaceId}`, { token })
+                              .then((res) => setRuntime(res.runtime))
+                              .catch(() => {});
+                          }
+                        }}
+                        style={{
+                          background: "none",
+                          border: "none",
+                          color: "#8b949e",
+                          cursor: "pointer",
+                          fontSize: "11px",
+                          padding: 0,
+                        }}
+                      >
+                        Refresh Logs
+                      </button>
+                      <a
+                        href={runtime.preview_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ color: "#4f9cf9", textDecoration: "none", flexShrink: 0 }}
+                      >
+                        Open ↗
+                      </a>
+                    </div>
                   </div>
                   <iframe
                     key={previewKey}
@@ -2786,10 +2843,35 @@ export function CandidateShell(_props: CandidateShellProps) {
                     src={runtime.preview_url}
                     style={{ flex: 1, border: "none", width: "100%", background: "#ffffff" }}
                   />
+                  {runtime.preview_logs && (
+                    <div
+                      style={{
+                        borderTop: "1px solid var(--border)",
+                        background: "#0d1117",
+                        maxHeight: "130px",
+                        overflow: "auto",
+                        padding: "6px 10px",
+                      }}
+                    >
+                      <div style={{ fontSize: "10.5px", fontWeight: 700, color: "#8b949e", marginBottom: "4px" }}>
+                        PREVIEW SERVER LOGS
+                      </div>
+                      <pre
+                        style={{
+                          margin: 0,
+                          fontSize: "11px",
+                          color: runtime.preview_logs.includes("Error") ? "#f97583" : "#9aa4b2",
+                          whiteSpace: "pre-wrap",
+                        }}
+                      >
+                        {runtime.preview_logs}
+                      </pre>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div style={{ flex: 1, display: "grid", placeItems: "center", padding: "24px", textAlign: "center" }}>
-                  <div>
+                  <div style={{ maxWidth: "480px", width: "100%" }}>
                     <p style={{ margin: "0 0 12px", color: "#9aa4b2", fontSize: "12.5px" }}>
                       Start the application server to inspect your storefront &amp; API live.
                     </p>
@@ -2801,6 +2883,25 @@ export function CandidateShell(_props: CandidateShellProps) {
                     >
                       ▶ Start Preview
                     </button>
+                    {runtime.preview_logs && (
+                      <pre
+                        style={{
+                          marginTop: "12px",
+                          textAlign: "left",
+                          background: "#0d1117",
+                          border: "1px solid #30363d",
+                          borderRadius: "6px",
+                          padding: "8px 10px",
+                          maxHeight: "180px",
+                          overflow: "auto",
+                          fontSize: "11px",
+                          color: "#f97583",
+                          whiteSpace: "pre-wrap",
+                        }}
+                      >
+                        {runtime.preview_logs}
+                      </pre>
+                    )}
                   </div>
                 </div>
               )}

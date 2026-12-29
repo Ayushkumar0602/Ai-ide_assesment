@@ -79,6 +79,7 @@ export interface WorkspaceRuntimeInfo {
   hidden_test_count?: number;
   architecture_mode?: string;
   assessment_title?: string | null;
+  preview_logs?: string | null;
 }
 
 export interface WorkspaceFileEntry {

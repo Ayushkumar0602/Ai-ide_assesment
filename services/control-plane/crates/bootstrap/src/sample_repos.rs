@@ -613,6 +613,7 @@ function createServer({ dbPath = ':memory:' } = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
+    try {
     const url = new URL(req.url, 'http://localhost');
     const p = url.pathname;
 
@@ -729,6 +730,14 @@ function createServer({ dbPath = ':memory:' } = {}) {
     }
 
     sendJson(res, 404, { message: 'Route not found' });
+    } catch (err) {
+      console.error('[ShopSphere Request Error]', err);
+      if (!res.headersSent) {
+        sendJson(res, err?.status || 500, {
+          message: err?.message || 'Internal Server Error',
+        });
+      }
+    }
   });
 
   return { server, db };

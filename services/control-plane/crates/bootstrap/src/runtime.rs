@@ -654,7 +654,7 @@ impl LightweightOnDemandRuntime {
             .map(|list| {
                 list.into_iter()
                     .map(|f| f.relative_path)
-                    .filter(|p| p != ".ws_meta.json")
+                    .filter(|p| p != ".ws_meta.json" && p != ".preview.log")
                     .collect()
             })
             .unwrap_or_else(|_| list_relative_files(&entry.ws_dir));
@@ -690,6 +690,8 @@ impl LightweightOnDemandRuntime {
             )
         });
 
+        let preview_logs = read_preview_log_tail(&entry.ws_dir);
+
         WorkspaceRuntimeInfo {
             workspace_id: entry.workspace_id.as_uuid(),
             ide_gateway_url: String::new(),
@@ -702,6 +704,7 @@ impl LightweightOnDemandRuntime {
             hidden_test_count: entry.hidden_test_count,
             architecture_mode: "thin-browser-ide-on-demand".to_string(),
             assessment_title: derived_title,
+            preview_logs,
         }
     }
 
@@ -969,7 +972,7 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
         let mut out = Vec::with_capacity(entries.len());
         for f in entries {
-            if f.relative_path == ".ws_meta.json" {
+            if f.relative_path == ".ws_meta.json" || f.relative_path == ".preview.log" {
                 continue;
             }
             let content_res = entry.agent.files.read(&f.relative_path);
@@ -1188,6 +1191,21 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             "server.js"
         };
 
+        let log_path = entry.ws_dir.join(".preview.log");
+        let stdout_log = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .ok()
+            .map(std::process::Stdio::from);
+        let stderr_log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .ok()
+            .map(std::process::Stdio::from);
+
         let mut cmd = Command::new("node");
         cmd.arg("--no-warnings")
             .arg(entry_file)
@@ -1196,6 +1214,12 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             .env("PATH", safe_node_path())
             .env("PORT", app_port.to_string())
             .kill_on_drop(true);
+        if let Some(s) = stdout_log {
+            cmd.stdout(s);
+        }
+        if let Some(s) = stderr_log {
+            cmd.stderr(s);
+        }
 
         let mut child = cmd.spawn().map_err(|e| {
             ApplicationError::Infrastructure(format!("failed starting preview: {e}"))
@@ -1203,6 +1227,12 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
 
         if let Err(err) = Self::wait_for_tcp(app_port).await {
             let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(trace) = read_preview_log_tail(&entry.ws_dir) {
+                return Err(ApplicationError::Infrastructure(format!(
+                    "preview server failed to start:\n{trace}"
+                )));
+            }
             return Err(err);
         }
 
@@ -1621,6 +1651,21 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
     }
 }
 
+fn read_preview_log_tail(ws_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(ws_dir.join(".preview.log")).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let len = trimmed.len();
+    let tail = if len > 4096 {
+        &trimmed[len.saturating_sub(4096)..]
+    } else {
+        trimmed
+    };
+    Some(tail.to_string())
+}
+
 fn sanitize_digest(digest: &str) -> String {
     digest
         .chars()
@@ -1890,6 +1935,7 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
             || name_str == ".git"
             || name_str.starts_with(".tmp-")
             || name_str == ".ws_meta.json"
+            || name_str == ".preview.log"
             || name_str == ".DS_Store"
             || is_binary_runtime_artifact(&name_str)
         {
@@ -1934,7 +1980,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str == "node_modules" || name_str == ".git" || name_str == ".ws_meta.json" {
+        if name_str == "node_modules"
+            || name_str == ".git"
+            || name_str == ".ws_meta.json"
+            || name_str == ".preview.log"
+        {
             continue;
         }
         let target = dst.join(&name);

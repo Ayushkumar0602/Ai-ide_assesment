@@ -95,6 +95,8 @@ pub struct WorkspaceRuntimeInfo {
     pub architecture_mode: String,
     #[serde(default)]
     pub assessment_title: Option<String>,
+    #[serde(default)]
+    pub preview_logs: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
