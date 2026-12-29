@@ -1088,7 +1088,7 @@ impl LightweightOnDemandRuntime {
             custom_instructions,
             max_requests_per_candidate: max_requests,
             max_total_tokens_per_candidate: max_tokens,
-            provider_timeout: Duration::from_secs(85),
+            provider_timeout: Duration::from_secs(120),
             ..AssessmentAiPolicy::default()
         };
         let entry = self.ensure_workspace_entry(
@@ -1098,12 +1098,17 @@ impl LightweightOnDemandRuntime {
             None,
             None,
         )?;
+        let active_tab_note = req
+            .active_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|s| !(mode == AiPolicyMode::WriteCode && *s == "AI_ASSISTANT_RULES.md"))
+            .map(str::to_string);
+
+        // Attach ONLY explicitly @-selected context files (capped at 3 files, <= 90 lines each);
+        // unattached files stay on disk so search_code/read_file pull only needed slices.
         let mut requested_paths = Vec::new();
-        if let Some(active) = req.active_file
-            && !active.trim().is_empty()
-        {
-            requested_paths.push(active);
-        }
         for p in req.context_files {
             if !p.trim().is_empty()
                 && !(mode == AiPolicyMode::WriteCode && p.trim() == "AI_ASSISTANT_RULES.md")
@@ -1113,32 +1118,20 @@ impl LightweightOnDemandRuntime {
             }
         }
 
-        // Only attach user-selected/active files (capped at 4 files, <= 120 lines each) to avoid
-        // bloating prompt tokens; the agent uses search_code/read_file(start_line, end_line) on demand.
         let mut snippets = Vec::new();
-        for rel in requested_paths.into_iter().take(4) {
-            if mode == AiPolicyMode::WriteCode
-                && rel.trim_start_matches("./") == "AI_ASSISTANT_RULES.md"
-            {
-                continue;
-            }
-            if mode == AiPolicyMode::WriteCode
-                && rel.trim_start_matches("./") == "AI_ASSISTANT_RULES.md"
-            {
-                continue;
-            }
+        for rel in requested_paths.into_iter().take(3) {
             if let Ok(read) = entry.agent.files.read(&rel) {
                 let raw = String::from_utf8_lossy(&read.bytes);
                 let mut bounded: Vec<String> = raw
                     .lines()
-                    .take(120)
+                    .take(90)
                     .enumerate()
                     .map(|(i, ln)| format!("L{}: {ln}", i + 1))
                     .collect();
                 let total_lines = raw.lines().count();
-                if total_lines > 120 {
+                if total_lines > 90 {
                     bounded.push(format!(
-                        "...[showing 1..120 of {total_lines} lines; call read_file(\"{}\", 121, 240) for more]",
+                        "...[1..90/{total_lines}L; use read_file(\"{}\", 91, 180)]",
                         read.relative_path
                     ));
                 }
@@ -1160,13 +1153,14 @@ impl LightweightOnDemandRuntime {
         let file_index = index_entries.join(", ");
 
         let readme_raw = fs::read_to_string(entry.ws_dir.join("README.md")).unwrap_or_default();
-        let readme_head: String = readme_raw.chars().take(1200).collect();
-        let instructions = if readme_raw.chars().count() > 1200 {
-            format!(
-                "Workspace Files: [{file_index}]\n\nREADME Summary (truncated — call read_file('README.md', start_line, end_line) for full spec):\n{readme_head}..."
-            )
+        let readme_head: String = readme_raw.chars().take(650).collect();
+        let active_line = active_tab_note
+            .map(|p| format!("\nActive Tab: {p}"))
+            .unwrap_or_default();
+        let instructions = if readme_raw.chars().count() > 650 {
+            format!("Files: [{file_index}]{active_line}\nREADME Preview: {readme_head}...")
         } else {
-            format!("Workspace Files: [{file_index}]\n\n{readme_head}")
+            format!("Files: [{file_index}]{active_line}\nREADME: {readme_head}")
         };
 
         let allowed_test_logs = entry
@@ -1176,13 +1170,26 @@ impl LightweightOnDemandRuntime {
             .and_then(|g| g.clone())
             .map(|r| {
                 let combined = format!("{}\n{}", r.stdout, r.stderr);
-                let lines: Vec<&str> = combined.lines().collect();
-                let tail = &lines[lines.len().saturating_sub(45)..];
-                vec![format!(
-                    "last_test exit={}\n{}",
-                    r.exit_code,
-                    tail.join("\n")
-                )]
+                let mut key_lines: Vec<&str> = combined
+                    .lines()
+                    .filter(|ln| {
+                        let l = ln.trim();
+                        l.starts_with("FAILED")
+                            || l.starts_with("ERROR")
+                            || l.contains("AssertionError")
+                            || l.contains("Tests run:")
+                            || l.contains("failed")
+                            || l.contains("passed in")
+                            || l.contains("FAIL ")
+                    })
+                    .take(16)
+                    .collect();
+                if key_lines.is_empty() {
+                    let all: Vec<&str> = combined.lines().collect();
+                    key_lines = all[all.len().saturating_sub(14)..].to_vec();
+                }
+                let joined: String = key_lines.join("\n").chars().take(900).collect();
+                vec![format!("last_test exit={}\n{}", r.exit_code, joined)]
             })
             .unwrap_or_default();
 

@@ -645,10 +645,8 @@ export function CandidateShell(_props: CandidateShellProps) {
             : (initialTabs[0] ?? null);
       setActiveFile(primary);
 
-      const defaultCtx = fileList.some((f) => f.relative_path === "src/server.js")
-        ? ["src/server.js", "src/db.js"]
-        : [primary ?? "README.md"];
-      setContextFiles(defaultCtx);
+      // Keep @ context opt-in so unrelated open tabs do not consume prompt tokens unnecessarily.
+      setContextFiles([]);
 
       const starterMsg: ChatMessage = {
         id: "starter-task",
