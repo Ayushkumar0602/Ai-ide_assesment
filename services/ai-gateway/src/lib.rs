@@ -53,8 +53,8 @@ impl Default for AssessmentAiPolicy {
             behavior_profile: AiBehaviorProfile::Helpful,
             preferred_model: "gemini-3.5-flash-lite".to_string(),
             custom_instructions: String::new(),
-            max_requests_per_candidate: 30,
-            max_total_tokens_per_candidate: 50_000,
+            max_requests_per_candidate: 100,
+            max_total_tokens_per_candidate: 2_000_000,
             max_context_bytes: 32 * 1024,
             provider_timeout: Duration::from_secs(20),
         }

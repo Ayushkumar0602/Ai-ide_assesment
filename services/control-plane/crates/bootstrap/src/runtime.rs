@@ -1076,11 +1076,18 @@ impl LightweightOnDemandRuntime {
         } else {
             ai_cfg.custom_instructions
         };
+        let (max_requests, max_tokens) = if mode == AiPolicyMode::WriteCode {
+            (150, 3_000_000)
+        } else {
+            (100, 1_500_000)
+        };
         let policy = AssessmentAiPolicy {
             mode,
             behavior_profile,
             preferred_model: ai_cfg.model,
             custom_instructions,
+            max_requests_per_candidate: max_requests,
+            max_total_tokens_per_candidate: max_tokens,
             provider_timeout: Duration::from_secs(85),
             ..AssessmentAiPolicy::default()
         };
@@ -1115,7 +1122,9 @@ impl LightweightOnDemandRuntime {
             {
                 continue;
             }
-            if mode == AiPolicyMode::WriteCode && rel.trim_start_matches("./") == "AI_ASSISTANT_RULES.md" {
+            if mode == AiPolicyMode::WriteCode
+                && rel.trim_start_matches("./") == "AI_ASSISTANT_RULES.md"
+            {
                 continue;
             }
             if let Ok(read) = entry.agent.files.read(&rel) {
