@@ -239,6 +239,29 @@ impl ControlPlaneService {
             .ok_or_else(|| DomainError::NotFound("assessment version not found".to_string()).into())
     }
 
+    pub async fn get_latest_assessment_version(
+        &self,
+        auth: &AuthContext,
+        organization_id: OrganizationId,
+        assessment_id: AssessmentId,
+    ) -> Result<AssessmentVersion, ApplicationError> {
+        auth.require_organization(organization_id)?;
+        let assessment = self
+            .assessments
+            .get_assessment(organization_id, assessment_id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound("assessment not found".to_string()))?;
+        let version_number = assessment.latest_version_number.ok_or_else(|| {
+            DomainError::NotFound("assessment has no published version yet".to_string())
+        })?;
+        self.assessments
+            .get_version(organization_id, assessment_id, version_number)
+            .await?
+            .ok_or_else(|| {
+                DomainError::NotFound("latest assessment version not found".to_string()).into()
+            })
+    }
+
     pub async fn create_assessment_version(
         &self,
         auth: &AuthContext,

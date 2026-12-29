@@ -2,8 +2,11 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -88,6 +91,8 @@ pub struct ProposedFileEdit {
     pub relative_path: String,
     pub summary: String,
     pub updated_content: String,
+    #[serde(default)]
+    pub previous_content: Option<String>,
     pub applied: bool,
 }
 
@@ -98,6 +103,29 @@ pub struct AiAgentStep {
     pub target: String,
     pub summary: String,
     pub ok: bool,
+}
+
+/// Real-time execution progress emitted while the autonomous agent inspects files, runs commands, or edits code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AiStreamEvent {
+    Status {
+        phase: String,
+        message: String,
+    },
+    ToolStart {
+        step: u32,
+        tool: String,
+        target: String,
+    },
+    ToolResult {
+        step: u32,
+        tool: String,
+        target: String,
+        summary: String,
+        ok: bool,
+        edit: Option<ProposedFileEdit>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,12 +218,56 @@ pub fn is_locked_ai_edit_path(path: &str) -> bool {
         || lower.ends_with(".db")
 }
 
-/// Native Google Gemini REST API client with multi-turn function calling support.
-/// Activated automatically when `GEMINI_API_KEY` is present in the environment.
+/// Native Google Gemini REST API client with multi-turn function calling and smart multi-key failover.
+/// Activated automatically when `GEMINI_API_KEYS` or `GEMINI_API_KEY` is present in the environment.
 pub struct GeminiAgentClient {
     client: reqwest::Client,
-    api_key: String,
+    api_keys: Vec<String>,
     default_model: String,
+}
+
+static KEY_COOLDOWNS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+static NEXT_KEY_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+fn cooldown_map() -> &'static Mutex<HashMap<String, Instant>> {
+    KEY_COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn collect_gemini_keys_from(raw_keys: Option<&str>, single_key: Option<&str>) -> Vec<String> {
+    let mut keys = Vec::new();
+    for src in [raw_keys, single_key].into_iter().flatten() {
+        for part in src.split([',', ';', '\n']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !keys.iter().any(|existing: &String| existing == trimmed) {
+                keys.push(trimmed.to_string());
+            }
+        }
+    }
+    keys
+}
+
+fn select_healthy_key_index(keys: &[String], start_idx: usize, now: Instant) -> Option<usize> {
+    if keys.is_empty() {
+        return None;
+    }
+    let guard = cooldown_map().lock().ok();
+    for offset in 0..keys.len() {
+        let idx = (start_idx + offset) % keys.len();
+        let cooled_down = guard
+            .as_ref()
+            .and_then(|map| map.get(&keys[idx]))
+            .is_some_and(|until| *until > now);
+        if !cooled_down {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn mark_key_cooldown(key: &str, duration: Duration, now: Instant) {
+    if let Ok(mut guard) = cooldown_map().lock() {
+        guard.insert(key.to_string(), now + duration);
+    }
 }
 
 fn read_env_or_dotenv(name: &str) -> Option<String> {
@@ -225,7 +297,12 @@ fn read_env_or_dotenv(name: &str) -> Option<String> {
 impl GeminiAgentClient {
     #[must_use]
     pub fn from_env() -> Option<Self> {
-        let api_key = read_env_or_dotenv("GEMINI_API_KEY")?;
+        let multi = read_env_or_dotenv("GEMINI_API_KEYS");
+        let single = read_env_or_dotenv("GEMINI_API_KEY");
+        let api_keys = collect_gemini_keys_from(multi.as_deref(), single.as_deref());
+        if api_keys.is_empty() {
+            return None;
+        }
         let default_model = read_env_or_dotenv("GEMINI_MODEL")
             .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string());
         let client = reqwest::Client::builder()
@@ -234,7 +311,7 @@ impl GeminiAgentClient {
             .ok()?;
         Some(Self {
             client,
-            api_key,
+            api_keys,
             default_model,
         })
     }
@@ -277,6 +354,7 @@ impl GeminiAgentClient {
         policy: &AssessmentAiPolicy,
         user_prompt: &str,
         tools: &dyn WorkspaceToolExecutor,
+        tx: Option<&tokio::sync::mpsc::UnboundedSender<AiStreamEvent>>,
     ) -> Result<
         (
             String,
@@ -358,6 +436,20 @@ impl GeminiAgentClient {
         let mut total_completion_tokens = 0u32;
 
         for turn in 0..6u32 {
+            if let Some(sender) = tx {
+                let _ = sender.send(AiStreamEvent::Status {
+                    phase: if turn == 0 {
+                        "thinking".to_string()
+                    } else {
+                        "planning".to_string()
+                    },
+                    message: if turn == 0 {
+                        format!("Analyzing request with {model}...")
+                    } else {
+                        format!("Step turn {}: synthesizing tool results...", turn + 1)
+                    },
+                });
+            }
             let gen_cfg = if model.contains("pro") || model.contains("lite") {
                 serde_json::json!({ "temperature": 0.25 })
             } else {
@@ -410,6 +502,23 @@ impl GeminiAgentClient {
                 {
                     let step_num = u32::try_from(steps.len() + 1).unwrap_or(1);
                     let args = &fc["args"];
+                    let pre_target = match name {
+                        "list_files" => "workspace".to_string(),
+                        "read_file" | "edit_file" => {
+                            args["path"].as_str().unwrap_or("").to_string()
+                        }
+                        "search_code" => args["query"].as_str().unwrap_or("").to_string(),
+                        "run_public_tests" => "test/public".to_string(),
+                        other => other.to_string(),
+                    };
+                    if let Some(sender) = tx {
+                        let _ = sender.send(AiStreamEvent::ToolStart {
+                            step: step_num,
+                            tool: name.to_string(),
+                            target: pre_target,
+                        });
+                    }
+                    let mut latest_edit: Option<ProposedFileEdit> = None;
                     let (target, summary, ok, payload) = match name {
                         "list_files" => {
                             let files = tools.list_files().await;
@@ -485,12 +594,15 @@ impl GeminiAgentClient {
                                 Ok(norm) => {
                                     let rel = norm.to_string_lossy().replace('\\', "/");
                                     if is_locked_ai_edit_path(&rel) {
-                                        edits.push(ProposedFileEdit {
+                                        let ed = ProposedFileEdit {
                                             relative_path: rel.clone(),
                                             summary: "Blocked locked file edit".to_string(),
                                             updated_content: String::new(),
+                                            previous_content: None,
                                             applied: false,
-                                        });
+                                        };
+                                        latest_edit = Some(ed.clone());
+                                        edits.push(ed);
                                         (
                                             rel,
                                             "Blocked edit to locked file".to_string(),
@@ -498,15 +610,19 @@ impl GeminiAgentClient {
                                             serde_json::json!({ "error": "file is locked read-only" }),
                                         )
                                     } else {
+                                        let prev = tools.read_file(&rel).await.ok();
                                         match tools.edit_file(&rel, updated).await {
                                             Ok(msg) => {
-                                                edits.push(ProposedFileEdit {
+                                                let ed = ProposedFileEdit {
                                                     relative_path: rel.clone(),
                                                     summary: "Gemini agent applied edit"
                                                         .to_string(),
                                                     updated_content: updated.to_string(),
+                                                    previous_content: prev,
                                                     applied: true,
-                                                });
+                                                };
+                                                latest_edit = Some(ed.clone());
+                                                edits.push(ed);
                                                 (rel, msg, true, serde_json::json!({ "ok": true }))
                                             }
                                             Err(e) => (
@@ -533,6 +649,17 @@ impl GeminiAgentClient {
                             serde_json::json!({ "error": "tool disallowed" }),
                         ),
                     };
+
+                    if let Some(sender) = tx {
+                        let _ = sender.send(AiStreamEvent::ToolResult {
+                            step: step_num,
+                            tool: name.to_string(),
+                            target: target.clone(),
+                            summary: summary.clone(),
+                            ok,
+                            edit: latest_edit,
+                        });
+                    }
 
                     steps.push(AiAgentStep {
                         step: step_num,
@@ -586,13 +713,20 @@ impl GeminiAgentClient {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let backoff_ms = [500u64, 1200u64, 2500u64];
+        let max_attempts = (self.api_keys.len() * 2).max(3);
         let mut last_err = String::from("Gemini retry budget exhausted");
 
-        for (attempt, delay_ms) in backoff_ms.iter().enumerate() {
+        for attempt in 0..max_attempts {
+            let now = Instant::now();
+            let start_idx = NEXT_KEY_CURSOR.fetch_add(1, Ordering::Relaxed) % self.api_keys.len();
+            let key_idx =
+                select_healthy_key_index(&self.api_keys, start_idx, now).unwrap_or(start_idx);
+            let active_key = &self.api_keys[key_idx];
+
             match self
                 .client
                 .post(url)
-                .header("x-goog-api-key", &self.api_key)
+                .header("x-goog-api-key", active_key)
                 .json(body)
                 .send()
                 .await
@@ -606,20 +740,43 @@ impl GeminiAgentClient {
                             .map_err(|e| format!("invalid Gemini JSON: {e}"));
                     }
                     let err_txt = res.text().await.unwrap_or_default();
-                    last_err = format!("Gemini HTTP {status}: {err_txt}");
-                    let retryable = status.as_u16() == 429 || status.is_server_error();
-                    if !retryable || attempt + 1 >= backoff_ms.len() {
+                    last_err = format!("Gemini HTTP {status} (key #{}): {err_txt}", key_idx + 1);
+                    let code = status.as_u16();
+                    let is_rate_or_auth = code == 429 || code == 401 || code == 403;
+                    if is_rate_or_auth {
+                        let cooldown = if code == 429 {
+                            Duration::from_secs(45)
+                        } else {
+                            Duration::from_secs(300)
+                        };
+                        mark_key_cooldown(active_key, cooldown, Instant::now());
+                        let another_healthy = select_healthy_key_index(
+                            &self.api_keys,
+                            (key_idx + 1) % self.api_keys.len(),
+                            Instant::now(),
+                        )
+                        .is_some();
+                        if attempt + 1 >= max_attempts {
+                            return Err(last_err);
+                        }
+                        if another_healthy {
+                            // Rotate immediately to the next healthy fallback key with minimal jitter.
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            continue;
+                        }
+                    } else if !status.is_server_error() || attempt + 1 >= max_attempts {
                         return Err(last_err);
                     }
                 }
                 Err(err) => {
-                    last_err = format!("Gemini transport error: {err}");
-                    if attempt + 1 >= backoff_ms.len() {
+                    last_err = format!("Gemini transport error (key #{}): {err}", key_idx + 1);
+                    if attempt + 1 >= max_attempts {
                         return Err(last_err);
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+            let delay = backoff_ms[attempt.min(backoff_ms.len() - 1)];
+            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
         Err(last_err)
     }
@@ -737,6 +894,7 @@ fn extract_proposed_edits(raw_answer: &str) -> (String, Vec<ProposedFileEdit>) {
                     relative_path: rel_str,
                     summary: "AI agent proposed update".to_string(),
                     updated_content,
+                    previous_content: None,
                     applied: false,
                 });
             }
@@ -943,6 +1101,20 @@ impl<P: LlmProvider> AiGatewayService<P> {
         tools: &dyn WorkspaceToolExecutor,
         now: DateTime<Utc>,
     ) -> Result<AiAssistResponse, AiGatewayError> {
+        self.run_agent_with_progress(auth, policy, req, tools, now, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_agent_with_progress(
+        &self,
+        auth: &AuthContext,
+        policy: &AssessmentAiPolicy,
+        req: AiAssistRequest,
+        tools: &dyn WorkspaceToolExecutor,
+        now: DateTime<Utc>,
+        tx: Option<tokio::sync::mpsc::UnboundedSender<AiStreamEvent>>,
+    ) -> Result<AiAssistResponse, AiGatewayError> {
         if policy.mode == AiPolicyMode::Disabled {
             return Err(AiGatewayError::PolicyDisabled);
         }
@@ -970,7 +1142,7 @@ impl<P: LlmProvider> AiGatewayService<P> {
             let (model, answer, prompt_tokens, completion_tokens, proposed_edits, agent_steps) =
                 tokio::time::timeout(
                     policy.provider_timeout,
-                    gemini.execute_agent_loop(policy, &prompt_with_logs, tools),
+                    gemini.execute_agent_loop(policy, &prompt_with_logs, tools, tx.as_ref()),
                 )
                 .await
                 .map_err(|_| AiGatewayError::ProviderDegraded("Gemini agent timeout".to_string()))?
@@ -1012,28 +1184,71 @@ impl<P: LlmProvider> AiGatewayService<P> {
 
         // Offline / keyless fallback runs real workspace inspection steps + configured behavior calibration.
         let mut agent_steps = Vec::new();
+        if let Some(sender) = &tx {
+            let _ = sender.send(AiStreamEvent::ToolStart {
+                step: 1,
+                tool: "list_files".to_string(),
+                target: "workspace".to_string(),
+            });
+        }
         let ws_files = tools.list_files().await;
+        let list_summary = format!("Inspected {} workspace files", ws_files.len());
+        if let Some(sender) = &tx {
+            let _ = sender.send(AiStreamEvent::ToolResult {
+                step: 1,
+                tool: "list_files".to_string(),
+                target: "workspace".to_string(),
+                summary: list_summary.clone(),
+                ok: true,
+                edit: None,
+            });
+        }
         agent_steps.push(AiAgentStep {
             step: 1,
             tool: "list_files".to_string(),
             target: "workspace".to_string(),
-            summary: format!("Inspected {} workspace files", ws_files.len()),
+            summary: list_summary,
             ok: true,
         });
         if let Some(first_src) = ws_files
             .iter()
             .find(|p| p.ends_with(".js") && !is_locked_ai_edit_path(p))
-            && let Ok(content) = tools.read_file(first_src).await
         {
-            agent_steps.push(AiAgentStep {
-                step: 2,
-                tool: "read_file".to_string(),
-                target: first_src.clone(),
-                summary: format!("Read {} ({} bytes)", first_src, content.len()),
-                ok: true,
-            });
+            if let Some(sender) = &tx {
+                let _ = sender.send(AiStreamEvent::ToolStart {
+                    step: 2,
+                    tool: "read_file".to_string(),
+                    target: first_src.clone(),
+                });
+            }
+            if let Ok(content) = tools.read_file(first_src).await {
+                let read_summary = format!("Read {} ({} bytes)", first_src, content.len());
+                if let Some(sender) = &tx {
+                    let _ = sender.send(AiStreamEvent::ToolResult {
+                        step: 2,
+                        tool: "read_file".to_string(),
+                        target: first_src.clone(),
+                        summary: read_summary.clone(),
+                        ok: true,
+                        edit: None,
+                    });
+                }
+                agent_steps.push(AiAgentStep {
+                    step: 2,
+                    tool: "read_file".to_string(),
+                    target: first_src.clone(),
+                    summary: read_summary,
+                    ok: true,
+                });
+            }
         }
 
+        if let Some(sender) = &tx {
+            let _ = sender.send(AiStreamEvent::Status {
+                phase: "thinking".to_string(),
+                message: "Synthesizing diagnosis...".to_string(),
+            });
+        }
         let mut enriched_prompt = sanitized.clone();
         enriched_prompt.system_instructions = GeminiAgentClient::build_system_instruction(policy);
 
@@ -1084,34 +1299,71 @@ impl<P: LlmProvider> AiGatewayService<P> {
         if policy.mode == AiPolicyMode::WriteCode {
             for ed in &mut proposed_edits {
                 if !is_locked_ai_edit_path(&ed.relative_path) {
+                    let step_num = u32::try_from(agent_steps.len() + 1).unwrap_or(1);
+                    if let Some(sender) = &tx {
+                        let _ = sender.send(AiStreamEvent::ToolStart {
+                            step: step_num,
+                            tool: "edit_file".to_string(),
+                            target: ed.relative_path.clone(),
+                        });
+                    }
+                    ed.previous_content = tools.read_file(&ed.relative_path).await.ok();
                     let applied = tools
                         .edit_file(&ed.relative_path, &ed.updated_content)
                         .await
                         .is_ok();
                     ed.applied = applied;
-                    let step_num = u32::try_from(agent_steps.len() + 1).unwrap_or(1);
+                    let summary = if applied {
+                        format!("Updated {}", ed.relative_path)
+                    } else {
+                        format!("Skipped {}", ed.relative_path)
+                    };
+                    if let Some(sender) = &tx {
+                        let _ = sender.send(AiStreamEvent::ToolResult {
+                            step: step_num,
+                            tool: "edit_file".to_string(),
+                            target: ed.relative_path.clone(),
+                            summary: summary.clone(),
+                            ok: applied,
+                            edit: Some(ed.clone()),
+                        });
+                    }
                     agent_steps.push(AiAgentStep {
                         step: step_num,
                         tool: "edit_file".to_string(),
                         target: ed.relative_path.clone(),
-                        summary: if applied {
-                            format!("Updated {}", ed.relative_path)
-                        } else {
-                            format!("Skipped {}", ed.relative_path)
-                        },
+                        summary,
                         ok: applied,
                     });
                 }
             }
         }
 
-        if let Ok((exit_code, _out)) = tools.run_public_tests().await {
-            let step_num = u32::try_from(agent_steps.len() + 1).unwrap_or(1);
-            agent_steps.push(AiAgentStep {
-                step: step_num,
+        let test_step_num = u32::try_from(agent_steps.len() + 1).unwrap_or(1);
+        if let Some(sender) = &tx {
+            let _ = sender.send(AiStreamEvent::ToolStart {
+                step: test_step_num,
                 tool: "run_public_tests".to_string(),
                 target: "public tests".to_string(),
-                summary: format!("Ran public tests (exit {exit_code})"),
+            });
+        }
+        if let Ok((exit_code, _out)) = tools.run_public_tests().await {
+            let summary = format!("Ran public tests (exit {exit_code})");
+            if let Some(sender) = &tx {
+                let _ = sender.send(AiStreamEvent::ToolResult {
+                    step: test_step_num,
+                    tool: "run_public_tests".to_string(),
+                    target: "public tests".to_string(),
+                    summary: summary.clone(),
+                    ok: exit_code == 0,
+                    edit: None,
+                });
+            }
+            agent_steps.push(AiAgentStep {
+                step: test_step_num,
+                tool: "run_public_tests".to_string(),
+                target: "public tests".to_string(),
+                summary,
                 ok: exit_code == 0,
             });
         }
@@ -1394,5 +1646,64 @@ mod tests {
         assert!(!res.agent_steps.is_empty());
         assert!(res.proposed_edits.is_empty());
         assert!(res.answer.contains("Guided Diagnostic Hints"));
+    }
+
+    #[tokio::test]
+    async fn multi_key_pool_skips_cooled_keys_and_streams_live_events() {
+        let keys = collect_gemini_keys_from(
+            Some("key-alpha, key-beta , key-alpha\nkey-gamma"),
+            Some("key-beta"),
+        );
+        assert_eq!(keys, vec!["key-alpha", "key-beta", "key-gamma"]);
+
+        let now = Instant::now();
+        mark_key_cooldown("key-alpha", Duration::from_secs(30), now);
+        let picked = select_healthy_key_index(&keys, 0, now);
+        assert_eq!(picked, Some(1));
+        assert_eq!(keys[picked.unwrap()], "key-beta");
+
+        let org = OrganizationId::new_v4();
+        let cand = CandidateId::new_v4();
+        let ws = WorkspaceId::new_v4();
+        let auth = AuthContext {
+            actor_id: cand.as_uuid(),
+            organization_id: org,
+            role: ActorRole::Candidate,
+            candidate_id: Some(cand),
+            bound_workspace_id: Some(ws),
+        };
+        let svc = AiGatewayService::new(MockLlm { fail: false });
+        let policy = AssessmentAiPolicy::default();
+        let req = AiAssistRequest {
+            organization_id: org,
+            candidate_id: cand,
+            workspace_id: ws,
+            question: "Inspect".to_string(),
+            problem_summary: "Fix".to_string(),
+            context_files: vec![],
+            allowed_test_logs: vec![],
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = svc
+            .run_agent_with_progress(&auth, &policy, req, &MockToolExec, Utc::now(), Some(tx))
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            seen.push(ev);
+        }
+        assert!(
+            seen.iter().any(
+                |e| matches!(e, AiStreamEvent::ToolStart { tool, .. } if tool == "list_files")
+            )
+        );
+        assert!(seen.iter().any(|e| matches!(
+            e,
+            AiStreamEvent::ToolResult {
+                tool,
+                ok: true,
+                ..
+            } if tool == "run_public_tests"
+        )));
     }
 }

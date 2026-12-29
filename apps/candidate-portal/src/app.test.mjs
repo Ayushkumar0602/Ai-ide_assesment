@@ -30,6 +30,11 @@ test("candidate portal matches HackerRank assessment layout, resizable panes, Mo
   assert.match(appSrc, /Reset Code to Starter/);
   assert.match(appSrc, /Agent \(Read-Only\)/);
   assert.match(appSrc, /Submit/);
+  assert.match(appSrc, /ai-live-activity/);
+  assert.match(appSrc, /Revert All/);
+  assert.match(appSrc, /assessment-conclusion/);
+  assert.match(appSrc, /candidate_conclusion/);
+  assert.match(appSrc, /\/ai\/ws/);
   assert.doesNotMatch(appSrc, /0 containers/);
   assert.match(termSrc, /@xterm\/xterm/);
   assert.match(termSrc, /terminal\/ws/);

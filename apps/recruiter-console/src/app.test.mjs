@@ -14,4 +14,7 @@ test("recruiter console supports invites by email, monitoring settings, live mon
   assert.match(src, /Monitoring Settings &amp; Invite Candidate by Email/);
   assert.match(src, /Live Candidate Monitoring &amp; Session Reset/);
   assert.match(src, /Reset Test/);
+  assert.match(src, /AnalyticsCharts/);
+  assert.match(src, /CandidateDossierView/);
+  assert.match(src, /Batch Add Multiple/);
 });

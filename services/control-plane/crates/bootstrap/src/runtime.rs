@@ -10,17 +10,19 @@ use std::{
 };
 
 use ai_gateway::{
-    AiAssistRequest, AiBehaviorProfile, AiGatewayService, AiPolicyMode, AssessmentAiPolicy,
-    ContextSnippet, LlmProvider, OpenAiCompatibleLlm, SanitizedPrompt, WorkspaceToolExecutor,
+    AiAssistRequest, AiBehaviorProfile, AiGatewayService, AiPolicyMode, AiStreamEvent,
+    AssessmentAiPolicy, ContextSnippet, LlmProvider, OpenAiCompatibleLlm, SanitizedPrompt,
+    WorkspaceToolExecutor,
 };
 use async_trait::async_trait;
 use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
 use control_plane_api_http::{
     AiAgentStepDto, AiProposedEditDto, AiQuestionRequest, AiQuestionResponse, AiRuntimeConfig,
-    AnalyzeRepoRequest, InteractiveRuntimePort, TestRunOutput, WorkspaceFileContent,
-    WorkspaceFileEntry, WorkspacePtySession, WorkspaceRuntimeInfo, WorkspaceSearchMatch,
-    WorkspaceTestCaseView, WorkspaceTestCasesResponse, WriteWorkspaceFileRequest,
+    AiStreamChunkDto, AnalyzeRepoRequest, InteractiveRuntimePort, TestRunOutput,
+    WorkspaceFileContent, WorkspaceFileEntry, WorkspacePtySession, WorkspaceRuntimeInfo,
+    WorkspaceSearchMatch, WorkspaceTestCaseView, WorkspaceTestCasesResponse,
+    WriteWorkspaceFileRequest,
 };
 use control_plane_application::ApplicationError;
 use control_plane_domain::{AssessmentVersion, DomainError, WorkspaceMetadata};
@@ -904,6 +906,231 @@ impl LightweightOnDemandRuntime {
             "preview server on port {port} did not become ready in time"
         )))
     }
+
+    async fn run_ai_internal(
+        &self,
+        auth: &AuthContext,
+        workspace_id: WorkspaceId,
+        ai_cfg: AiRuntimeConfig,
+        req: AiQuestionRequest,
+        stream_tx: Option<tokio::sync::mpsc::UnboundedSender<AiStreamChunkDto>>,
+    ) -> Result<AiQuestionResponse, ApplicationError> {
+        let mode = if ai_cfg.mode.eq_ignore_ascii_case("disabled") {
+            AiPolicyMode::Disabled
+        } else if ai_cfg.mode.eq_ignore_ascii_case("write_code")
+            || ai_cfg.mode.eq_ignore_ascii_case("write-code")
+        {
+            AiPolicyMode::WriteCode
+        } else {
+            AiPolicyMode::ReadOnly
+        };
+        let behavior_profile = if ai_cfg
+            .behavior_profile
+            .eq_ignore_ascii_case("subtle_misdirection")
+            || ai_cfg.behavior_profile.eq_ignore_ascii_case("misleading")
+        {
+            AiBehaviorProfile::SubtleMisdirection
+        } else if ai_cfg.behavior_profile.eq_ignore_ascii_case("socratic") {
+            AiBehaviorProfile::Socratic
+        } else {
+            AiBehaviorProfile::Helpful
+        };
+        let policy = AssessmentAiPolicy {
+            mode,
+            behavior_profile,
+            preferred_model: ai_cfg.model,
+            custom_instructions: ai_cfg.custom_instructions,
+            provider_timeout: Duration::from_secs(85),
+            ..AssessmentAiPolicy::default()
+        };
+        let entry = self.ensure_workspace_entry(
+            workspace_id,
+            Some(auth.organization_id),
+            auth.candidate_id,
+            None,
+            None,
+        )?;
+        let mut requested_paths = Vec::new();
+        if let Some(active) = req.active_file
+            && !active.trim().is_empty()
+        {
+            requested_paths.push(active);
+        }
+        for p in req.context_files {
+            if !p.trim().is_empty() && !requested_paths.iter().any(|existing| existing == &p) {
+                requested_paths.push(p);
+            }
+        }
+        for rel in list_relative_files(&entry.ws_dir) {
+            if rel != ".ws_meta.json" && !requested_paths.contains(&rel) {
+                requested_paths.push(rel);
+            }
+        }
+
+        let mut snippets = Vec::new();
+        for rel in requested_paths.into_iter().take(12) {
+            if let Ok(read) = entry.agent.files.read(&rel) {
+                snippets.push(ContextSnippet {
+                    relative_path: read.relative_path,
+                    content: String::from_utf8_lossy(&read.bytes).into_owned(),
+                });
+            }
+        }
+
+        let instructions = fs::read_to_string(entry.ws_dir.join("README.md")).unwrap_or_default();
+        let allowed_test_logs = entry
+            .last_test_run
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|r| {
+                vec![format!(
+                    "exit={} stdout:\n{}\n{}",
+                    r.exit_code, r.stdout, r.stderr
+                )]
+            })
+            .unwrap_or_default();
+
+        let tools = RuntimeWorkspaceTools {
+            entry: entry.clone(),
+        };
+
+        let (gw_tx, forwarder) = if let Some(dto_tx) = stream_tx {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AiStreamEvent>();
+            let jh = tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    let mapped = match ev {
+                        AiStreamEvent::Status { phase, message } => {
+                            AiStreamChunkDto::Status { phase, message }
+                        }
+                        AiStreamEvent::ToolStart { step, tool, target } => {
+                            AiStreamChunkDto::ToolStart { step, tool, target }
+                        }
+                        AiStreamEvent::ToolResult {
+                            step,
+                            tool,
+                            target,
+                            summary,
+                            ok,
+                            edit,
+                        } => AiStreamChunkDto::ToolResult {
+                            step,
+                            tool,
+                            target,
+                            summary,
+                            ok,
+                            edit: edit.map(|ed| AiProposedEditDto {
+                                relative_path: ed.relative_path,
+                                summary: ed.summary,
+                                applied: ed.applied,
+                                previous_content: ed.previous_content,
+                                updated_content: Some(ed.updated_content),
+                            }),
+                        },
+                    };
+                    if dto_tx.send(mapped).is_err() {
+                        break;
+                    }
+                }
+            });
+            (Some(tx), Some(jh))
+        } else {
+            (None, None)
+        };
+
+        let res = self
+            .ai_gateway
+            .run_agent_with_progress(
+                auth,
+                &policy,
+                AiAssistRequest {
+                    organization_id: auth.organization_id,
+                    candidate_id: auth.candidate_id.unwrap_or_else(|| auth.actor_id.into()),
+                    workspace_id,
+                    question: req.question,
+                    problem_summary: instructions,
+                    context_files: snippets,
+                    allowed_test_logs,
+                },
+                &tools,
+                Utc::now(),
+                gw_tx,
+            )
+            .await
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+
+        if let Some(jh) = forwarder {
+            let _ = jh.await;
+        }
+
+        let mut applied_edits = Vec::new();
+        for edit in res.proposed_edits {
+            if is_locked_workspace_file(&edit.relative_path) {
+                continue;
+            }
+            let updated_content = edit.updated_content;
+            let mut prev_content = edit.previous_content;
+            let applied = if edit.applied {
+                true
+            } else if mode == AiPolicyMode::WriteCode {
+                if prev_content.is_none() {
+                    prev_content = entry
+                        .agent
+                        .files
+                        .read(&edit.relative_path)
+                        .ok()
+                        .map(|r| String::from_utf8_lossy(&r.bytes).into_owned());
+                }
+                self.write_file(
+                    workspace_id,
+                    WriteWorkspaceFileRequest {
+                        relative_path: edit.relative_path.clone(),
+                        content: updated_content.clone(),
+                        expected_revision: None,
+                    },
+                )
+                .await
+                .is_ok()
+            } else {
+                false
+            };
+            applied_edits.push(AiProposedEditDto {
+                relative_path: edit.relative_path,
+                summary: edit.summary,
+                applied,
+                previous_content: prev_content,
+                updated_content: if applied { Some(updated_content) } else { None },
+            });
+        }
+
+        let agent_steps = res
+            .agent_steps
+            .into_iter()
+            .map(|s| AiAgentStepDto {
+                step: s.step,
+                tool: s.tool,
+                target: s.target,
+                summary: s.summary,
+                ok: s.ok,
+            })
+            .collect();
+
+        let mode_label = match res.policy_mode {
+            AiPolicyMode::Disabled => "disabled",
+            AiPolicyMode::ReadOnly => "read_only",
+            AiPolicyMode::WriteCode => "write_code",
+        };
+
+        Ok(AiQuestionResponse {
+            answer: res.answer,
+            model: res.model,
+            total_tokens: res.prompt_tokens + res.completion_tokens,
+            excluded_hidden_paths: res.excluded_hidden_paths,
+            mode: mode_label.to_string(),
+            proposed_edits: applied_edits,
+            agent_steps,
+        })
+    }
 }
 
 #[async_trait]
@@ -1416,163 +1643,20 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         ai_cfg: AiRuntimeConfig,
         req: AiQuestionRequest,
     ) -> Result<AiQuestionResponse, ApplicationError> {
-        let mode = if ai_cfg.mode.eq_ignore_ascii_case("disabled") {
-            AiPolicyMode::Disabled
-        } else if ai_cfg.mode.eq_ignore_ascii_case("write_code")
-            || ai_cfg.mode.eq_ignore_ascii_case("write-code")
-        {
-            AiPolicyMode::WriteCode
-        } else {
-            AiPolicyMode::ReadOnly
-        };
-        let behavior_profile = if ai_cfg
-            .behavior_profile
-            .eq_ignore_ascii_case("subtle_misdirection")
-            || ai_cfg.behavior_profile.eq_ignore_ascii_case("misleading")
-        {
-            AiBehaviorProfile::SubtleMisdirection
-        } else if ai_cfg.behavior_profile.eq_ignore_ascii_case("socratic") {
-            AiBehaviorProfile::Socratic
-        } else {
-            AiBehaviorProfile::Helpful
-        };
-        let policy = AssessmentAiPolicy {
-            mode,
-            behavior_profile,
-            preferred_model: ai_cfg.model,
-            custom_instructions: ai_cfg.custom_instructions,
-            provider_timeout: Duration::from_secs(85),
-            ..AssessmentAiPolicy::default()
-        };
-        let entry = self.ensure_workspace_entry(
-            workspace_id,
-            Some(auth.organization_id),
-            auth.candidate_id,
-            None,
-            None,
-        )?;
-        let mut requested_paths = Vec::new();
-        if let Some(active) = req.active_file
-            && !active.trim().is_empty()
-        {
-            requested_paths.push(active);
-        }
-        for p in req.context_files {
-            if !p.trim().is_empty() && !requested_paths.iter().any(|existing| existing == &p) {
-                requested_paths.push(p);
-            }
-        }
-        for rel in list_relative_files(&entry.ws_dir) {
-            if rel != ".ws_meta.json" && !requested_paths.contains(&rel) {
-                requested_paths.push(rel);
-            }
-        }
-
-        let mut snippets = Vec::new();
-        for rel in requested_paths.into_iter().take(12) {
-            if let Ok(read) = entry.agent.files.read(&rel) {
-                snippets.push(ContextSnippet {
-                    relative_path: read.relative_path,
-                    content: String::from_utf8_lossy(&read.bytes).into_owned(),
-                });
-            }
-        }
-
-        let instructions = fs::read_to_string(entry.ws_dir.join("README.md")).unwrap_or_default();
-        let allowed_test_logs = entry
-            .last_test_run
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .map(|r| {
-                vec![format!(
-                    "exit={} stdout:\n{}\n{}",
-                    r.exit_code, r.stdout, r.stderr
-                )]
-            })
-            .unwrap_or_default();
-
-        let tools = RuntimeWorkspaceTools {
-            entry: entry.clone(),
-        };
-
-        let res = self
-            .ai_gateway
-            .run_agent(
-                auth,
-                &policy,
-                AiAssistRequest {
-                    organization_id: auth.organization_id,
-                    candidate_id: auth.candidate_id.unwrap_or_else(|| auth.actor_id.into()),
-                    workspace_id,
-                    question: req.question,
-                    problem_summary: instructions,
-                    context_files: snippets,
-                    allowed_test_logs,
-                },
-                &tools,
-                Utc::now(),
-            )
+        self.run_ai_internal(auth, workspace_id, ai_cfg, req, None)
             .await
-            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+    }
 
-        let mut applied_edits = Vec::new();
-        for edit in res.proposed_edits {
-            if is_locked_workspace_file(&edit.relative_path) {
-                continue;
-            }
-            // Note: edit_file inside tools already applies in Gemini function-calling path;
-            // ensure non-function-calling fallback edits are persisted cleanly too.
-            let applied = if edit.applied {
-                true
-            } else if mode == AiPolicyMode::WriteCode {
-                self.write_file(
-                    workspace_id,
-                    WriteWorkspaceFileRequest {
-                        relative_path: edit.relative_path.clone(),
-                        content: edit.updated_content,
-                        expected_revision: None,
-                    },
-                )
-                .await
-                .is_ok()
-            } else {
-                false
-            };
-            applied_edits.push(AiProposedEditDto {
-                relative_path: edit.relative_path,
-                summary: edit.summary,
-                applied,
-            });
-        }
-
-        let agent_steps = res
-            .agent_steps
-            .into_iter()
-            .map(|s| AiAgentStepDto {
-                step: s.step,
-                tool: s.tool,
-                target: s.target,
-                summary: s.summary,
-                ok: s.ok,
-            })
-            .collect();
-
-        let mode_label = match res.policy_mode {
-            AiPolicyMode::Disabled => "disabled",
-            AiPolicyMode::ReadOnly => "read_only",
-            AiPolicyMode::WriteCode => "write_code",
-        };
-
-        Ok(AiQuestionResponse {
-            answer: res.answer,
-            model: res.model,
-            total_tokens: res.prompt_tokens + res.completion_tokens,
-            excluded_hidden_paths: res.excluded_hidden_paths,
-            mode: mode_label.to_string(),
-            proposed_edits: applied_edits,
-            agent_steps,
-        })
+    async fn ask_ai_stream(
+        &self,
+        auth: &AuthContext,
+        workspace_id: WorkspaceId,
+        ai_cfg: AiRuntimeConfig,
+        req: AiQuestionRequest,
+        tx: tokio::sync::mpsc::UnboundedSender<AiStreamChunkDto>,
+    ) -> Result<AiQuestionResponse, ApplicationError> {
+        self.run_ai_internal(auth, workspace_id, ai_cfg, req, Some(tx))
+            .await
     }
 
     async fn finalize_and_grade(

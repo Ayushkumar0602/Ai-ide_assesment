@@ -7,9 +7,14 @@ import cssWorker from "monaco-editor/esm/vs/language/css/css.worker?worker";
 import htmlWorker from "monaco-editor/esm/vs/language/html/html.worker?worker";
 import tsWorker from "monaco-editor/esm/vs/language/typescript/ts.worker?worker";
 import {
+  ApiHttpError,
   PlatformApiClient,
   type AiAgentStepDto,
+  type AiHistoryTurn,
+  type AiProposedEditDto,
   type AiQuestionResponse,
+  type AiStreamChunk,
+  type CandidateConclusionSummary,
   type CandidateInvite,
   type DemoBootstrapResponse,
   type HiddenEvaluationResponse,
@@ -62,9 +67,20 @@ interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   text: string;
+  model?: string;
+  totalTokens?: number;
   contextFiles?: string[];
-  appliedEdits?: Array<{ relative_path: string; summary: string; applied: boolean }>;
+  appliedEdits?: AiProposedEditDto[];
   agentSteps?: AiAgentStepDto[];
+}
+
+interface LiveAgentStepItem {
+  step: number;
+  tool: string;
+  target: string;
+  summary?: string;
+  status: "running" | "done" | "error";
+  edit?: AiProposedEditDto | null;
 }
 
 interface SubmissionResult {
@@ -401,7 +417,7 @@ function AssistantMessageBody({
 
 type DragTarget = "left" | "right" | "terminal" | null;
 
-type PortalStage = "login" | "lobby" | "ide";
+type PortalStage = "login" | "lobby" | "ide" | "completed";
 
 interface PreLoginInviteInfo {
   invite_code: string;
@@ -503,6 +519,14 @@ export function CandidateShell(_props: CandidateShellProps) {
       text: "### Your Task\nFocus on fixing the bugs across **Frontend (`public/app.js`)**, **Backend (`src/server.js`)**, and **Database (`src/db.js`)**. Ask questions or attach `@file` context below—I inspect your workspace and guide you in read-only mode.",
     },
   ]);
+  const [aiRunning, setAiRunning] = useState(false);
+  const [aiLiveStatus, setAiLiveStatus] = useState<string | null>(null);
+  const [aiLiveSteps, setAiLiveSteps] = useState<LiveAgentStepItem[]>([]);
+  const [revertedEditKeys, setRevertedEditKeys] = useState<Record<string, boolean>>({});
+  const [expandedDiffKey, setExpandedDiffKey] = useState<string | null>(null);
+  const [conclusion, setConclusion] = useState<CandidateConclusionSummary | null>(null);
+  const aiSocketRef = useRef<WebSocket | null>(null);
+  const aiChatEndRef = useRef<HTMLDivElement | null>(null);
 
   const [submission, setSubmission] = useState<SubmissionResult | null>(null);
   const [hiddenCheck, setHiddenCheck] = useState<HiddenEvaluationResponse["evaluation"] | null>(
@@ -719,23 +743,46 @@ export function CandidateShell(_props: CandidateShellProps) {
         : [primary ?? "server.js"];
       setContextFiles(defaultCtx);
 
-      if (fileList.some((f) => f.relative_path === "src/db.js")) {
-        setChatMessages([
-          {
+      const starterMsg: ChatMessage = fileList.some((f) => f.relative_path === "src/db.js")
+        ? {
             id: "starter-task",
             role: "assistant",
             text: "### Your Task\nFocus on fixing the **ShopSphere Full-Stack Storefront, API & Database** bugs:\n1. Inspect `src/server.js` (`GET /api/health` and verified-purchaser validation in `POST /api/products/:id/reviews`).\n2. Inspect `src/db.js` (`listProducts` filters & atomic `createOrder` stock + `SAVE20` coupon discount).\n3. Inspect `public/app.js` (5-star rating bar).\n\nWould you like help pinpointing any specific route handler or query?",
-          },
-        ]);
-      } else {
-        setChatMessages([
-          {
+          }
+        : {
             id: "starter-task",
             role: "assistant",
             text: "### Your Task\nInspect the failing endpoints and public tests in your workspace. Attach any `@file` below to ask questions or request fix snippets.",
-          },
-        ]);
+          };
+
+      let restoredTurns: ChatMessage[] = [];
+      try {
+        const hist = await client.request<AiHistoryTurn[]>(
+          `/v1/workspaces/${wsId}/ai/history`,
+          { token: bearer },
+        );
+        if (Array.isArray(hist) && hist.length > 0) {
+          restoredTurns = hist.flatMap((turn) => [
+            {
+              id: `hist-u-${turn.audit_id}`,
+              role: "user" as const,
+              text: turn.question,
+            },
+            {
+              id: `hist-a-${turn.audit_id}`,
+              role: "assistant" as const,
+              text: turn.answer,
+              model: turn.model,
+              totalTokens: turn.total_tokens,
+              appliedEdits: turn.proposed_edits ?? [],
+              agentSteps: turn.agent_steps ?? [],
+            },
+          ]);
+        }
+      } catch {
+        // History is optional for stateless/demo sessions.
       }
+      setChatMessages([starterMsg, ...restoredTurns]);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -747,6 +794,46 @@ export function CandidateShell(_props: CandidateShellProps) {
     const params = new URLSearchParams(window.location.search);
     const qInvite = params.get("invite");
 
+    const savedConclusion = sessionStorage.getItem("candidate_conclusion");
+    if (savedConclusion) {
+      try {
+        const parsedConc = JSON.parse(savedConclusion) as CandidateConclusionSummary;
+        const matchesQuery =
+          !qInvite ||
+          parsedConc.invite_code.toUpperCase() === qInvite.trim().toUpperCase();
+        if (matchesQuery) {
+          setConclusion(parsedConc);
+          setStage("completed");
+          if (parsedConc.candidate_email && parsedConc.invite_code) {
+            void client
+              .request<{ conclusion: CandidateConclusionSummary }>(
+                "/v1/candidate/conclusion",
+                {
+                  method: "POST",
+                  body: JSON.stringify({
+                    invite_code: parsedConc.invite_code,
+                    email: parsedConc.candidate_email,
+                  }),
+                },
+              )
+              .then((fresh) => {
+                setConclusion(fresh.conclusion);
+                sessionStorage.setItem(
+                  "candidate_conclusion",
+                  JSON.stringify(fresh.conclusion),
+                );
+              })
+              .catch(() => {
+                // Keep cached conclusion snapshot if invite was reset or unavailable.
+              });
+          }
+          return;
+        }
+      } catch {
+        sessionStorage.removeItem("candidate_conclusion");
+      }
+    }
+
     const saved = sessionStorage.getItem("candidate_session");
     if (saved) {
       try {
@@ -757,7 +844,13 @@ export function CandidateShell(_props: CandidateShellProps) {
         const matchesQuery =
           !qInvite ||
           parsed.invite.invite_code.toUpperCase() === qInvite.trim().toUpperCase();
-        if (matchesQuery && parsed.invite.workspace_id) {
+        if (
+          matchesQuery &&
+          (parsed.invite.status === "SUBMITTED" || parsed.invite.status === "LOCKED")
+        ) {
+          sessionStorage.removeItem("candidate_session");
+          sessionStorage.removeItem("candidate_ws");
+        } else if (matchesQuery && parsed.invite.workspace_id) {
           setInvite(parsed.invite);
           setSecondsLeft(computeRemainingSeconds(parsed.invite));
           setStage(parsed.invite.status === "STARTED" ? "ide" : "lobby");
@@ -814,6 +907,8 @@ export function CandidateShell(_props: CandidateShellProps) {
           email: emailInput.trim(),
         }),
       });
+      sessionStorage.removeItem("candidate_conclusion");
+      setConclusion(null);
       setInvite(res.invite);
       setSecondsLeft(computeRemainingSeconds(res.invite));
       sessionStorage.setItem(
@@ -825,6 +920,20 @@ export function CandidateShell(_props: CandidateShellProps) {
       }
       setStage(res.invite.status === "STARTED" ? "ide" : "lobby");
     } catch (err) {
+      if (
+        err instanceof ApiHttpError &&
+        (err.code === "ASSESSMENT_SUBMITTED" || err.code === "ASSESSMENT_LOCKED") &&
+        err.details?.conclusion
+      ) {
+        const conc = err.details.conclusion as CandidateConclusionSummary;
+        sessionStorage.removeItem("candidate_session");
+        sessionStorage.removeItem("candidate_ws");
+        sessionStorage.setItem("candidate_conclusion", JSON.stringify(conc));
+        setConclusion(conc);
+        setStage("completed");
+        setLoading(false);
+        return;
+      }
       setError((err as Error).message);
       setLoading(false);
     }
@@ -1130,8 +1239,93 @@ export function CandidateShell(_props: CandidateShellProps) {
     }
   };
 
+  const syncEditedFilesFromServer = async (edits?: AiProposedEditDto[]) => {
+    if (!workspaceId || !token || !edits || edits.length === 0) return;
+    const appliedPaths = edits.filter((ed) => ed.applied).map((ed) => ed.relative_path);
+    if (appliedPaths.length === 0) return;
+    await Promise.allSettled(
+      appliedPaths.map(async (relPath) => {
+        const reloaded = await client.request<WorkspaceFileContent>(
+          `/v1/workspaces/${workspaceId}/files/read?path=${encodeURIComponent(relPath)}`,
+          { token },
+        );
+        setBuffers((prev) => ({
+          ...prev,
+          [relPath]: {
+            content: reloaded.content,
+            savedContent: reloaded.content,
+            initialContent: prev[relPath]?.initialContent ?? reloaded.content,
+            revision: reloaded.revision,
+            sha256: reloaded.sha256,
+            readonly: reloaded.readonly,
+          },
+        }));
+      }),
+    );
+  };
+
+  const handleRevertAiEdit = async (msgId: string, edit: AiProposedEditDto) => {
+    if (!workspaceId || !token || typeof edit.previous_content !== "string") return;
+    const key = `${msgId}:${edit.relative_path}`;
+    setBusyAction(`Reverting ${edit.relative_path}...`);
+    setError(null);
+    try {
+      const restored = await client.request<WorkspaceFileContent>(
+        `/v1/workspaces/${workspaceId}/files/write`,
+        {
+          method: "PUT",
+          token,
+          body: JSON.stringify({
+            relative_path: edit.relative_path,
+            content: edit.previous_content,
+          }),
+        },
+      );
+      setBuffers((prev) => ({
+        ...prev,
+        [edit.relative_path]: {
+          content: restored.content,
+          savedContent: restored.content,
+          initialContent: prev[edit.relative_path]?.initialContent ?? restored.content,
+          revision: restored.revision,
+          sha256: restored.sha256,
+          readonly: restored.readonly,
+        },
+      }));
+      setRevertedEditKeys((prev) => ({ ...prev, [key]: true }));
+      setSaveNotice(`Reverted ${fileBasename(edit.relative_path)}`);
+      setTimeout(() => setSaveNotice(null), 2000);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRevertAllTurnEdits = async (msgId: string, edits: AiProposedEditDto[]) => {
+    const revertible = edits.filter(
+      (ed) =>
+        ed.applied &&
+        typeof ed.previous_content === "string" &&
+        !revertedEditKeys[`${msgId}:${ed.relative_path}`],
+    );
+    for (const ed of revertible) {
+      await handleRevertAiEdit(msgId, ed);
+    }
+  };
+
+  const handleStopAi = () => {
+    if (aiSocketRef.current) {
+      aiSocketRef.current.close();
+      aiSocketRef.current = null;
+    }
+    setAiRunning(false);
+    setAiLiveStatus(null);
+    setBusyAction(null);
+  };
+
   const handleAskAi = async (promptOverride?: string) => {
-    if (!workspaceId || !token) return;
+    if (!workspaceId || !token || aiRunning) return;
     const questionText = (promptOverride ?? aiQuestion).trim();
     if (!questionText) return;
 
@@ -1145,10 +1339,13 @@ export function CandidateShell(_props: CandidateShellProps) {
     };
     setChatMessages((prev) => [...prev, userMsg]);
     if (!promptOverride) setAiQuestion("");
-    setBusyAction("Thinking...");
+    setRightTab("ai");
+    setAiRunning(true);
+    setAiLiveStatus("Connecting to autonomous agent...");
+    setAiLiveSteps([]);
     setError(null);
 
-    try {
+    const runHttpFallback = async () => {
       const res = await client.request<AiQuestionResponse>(`/v1/workspaces/${workspaceId}/ai`, {
         method: "POST",
         token,
@@ -1158,44 +1355,126 @@ export function CandidateShell(_props: CandidateShellProps) {
           context_files: contextFiles,
         }),
       });
-      if (res.proposed_edits && res.proposed_edits.length > 0) {
-        await Promise.allSettled(
-          res.proposed_edits
-            .filter((ed) => ed.applied)
-            .map(async (ed) => {
-              const reloaded = await client.request<WorkspaceFileContent>(
-                `/v1/workspaces/${workspaceId}/files/read?path=${encodeURIComponent(ed.relative_path)}`,
-                { token },
-              );
-              setBuffers((prev) => ({
-                ...prev,
-                [ed.relative_path]: {
-                  content: reloaded.content,
-                  savedContent: reloaded.content,
-                  initialContent: prev[ed.relative_path]?.initialContent ?? reloaded.content,
-                  revision: reloaded.revision,
-                  sha256: reloaded.sha256,
-                  readonly: reloaded.readonly,
-                },
-              }));
-            }),
-        );
-      }
+      await syncEditedFilesFromServer(res.proposed_edits);
       setChatMessages((prev) => [
         ...prev,
         {
           id: `a-${Date.now()}`,
           role: "assistant",
           text: res.answer,
+          model: res.model,
+          totalTokens: res.total_tokens,
           appliedEdits: res.proposed_edits,
           agentSteps: res.agent_steps,
         },
       ]);
-      setRightTab("ai");
+    };
+
+    try {
+      const wsBase = API_BASE.replace(/^http/, "ws");
+      await new Promise<void>((resolve, reject) => {
+        let receivedAnyFrame = false;
+        let finished = false;
+        const ws = new WebSocket(`${wsBase}/v1/workspaces/${workspaceId}/ai/ws`);
+        aiSocketRef.current = ws;
+
+        ws.onopen = () => {
+          setAiLiveStatus("Starting Gemini agent loop...");
+          ws.send(
+            JSON.stringify({
+              type: "ask",
+              token,
+              question: questionText,
+              active_file: activeFile,
+              context_files: contextFiles,
+            }),
+          );
+        };
+
+        ws.onmessage = (event) => {
+          receivedAnyFrame = true;
+          try {
+            const chunk = JSON.parse(String(event.data)) as AiStreamChunk;
+            if (chunk.type === "status") {
+              setAiLiveStatus(chunk.message);
+            } else if (chunk.type === "tool_start") {
+              setAiLiveSteps((prev) => [
+                ...prev,
+                {
+                  step: chunk.step,
+                  tool: chunk.tool,
+                  target: chunk.target,
+                  status: "running",
+                },
+              ]);
+            } else if (chunk.type === "tool_result") {
+              setAiLiveSteps((prev) =>
+                prev.map((st) =>
+                  st.step === chunk.step
+                    ? {
+                        ...st,
+                        summary: chunk.summary,
+                        status: chunk.ok ? "done" : "error",
+                        edit: chunk.edit ?? null,
+                      }
+                    : st,
+                ),
+              );
+              if (chunk.edit?.applied) {
+                void syncEditedFilesFromServer([chunk.edit]);
+              }
+            } else if (chunk.type === "done") {
+              finished = true;
+              const res = chunk.response;
+              void syncEditedFilesFromServer(res.proposed_edits).finally(() => {
+                setChatMessages((prev) => [
+                  ...prev,
+                  {
+                    id: `a-${Date.now()}`,
+                    role: "assistant",
+                    text: res.answer,
+                    model: res.model,
+                    totalTokens: res.total_tokens,
+                    appliedEdits: res.proposed_edits,
+                    agentSteps: res.agent_steps,
+                  },
+                ]);
+                ws.close();
+                resolve();
+              });
+            } else if (chunk.type === "error") {
+              finished = true;
+              ws.close();
+              reject(new Error(chunk.message));
+            }
+          } catch {
+            // Ignore malformed chunk frame.
+          }
+        };
+
+        ws.onerror = () => {
+          if (!receivedAnyFrame && !finished) {
+            runHttpFallback().then(resolve).catch(reject);
+          } else if (!finished) {
+            reject(new Error("WebSocket connection dropped while streaming AI response"));
+          }
+        };
+
+        ws.onclose = () => {
+          if (aiSocketRef.current === ws) {
+            aiSocketRef.current = null;
+          }
+          if (!finished) resolve();
+        };
+      });
     } catch (e) {
       setError((e as Error).message);
     } finally {
-      setBusyAction(null);
+      aiSocketRef.current = null;
+      setAiRunning(false);
+      setAiLiveStatus(null);
+      setAiLiveSteps([]);
+      setTimeout(() => aiChatEndRef.current?.scrollIntoView({ behavior: "smooth" }), 50);
     }
   };
 
@@ -1222,7 +1501,7 @@ export function CandidateShell(_props: CandidateShellProps) {
     if (!workspaceId || !token) return;
     if (
       !window.confirm(
-        "Final Submit will close your assessment, lock all editing/terminal access, and record your final grade. Continue?",
+        "Finish Test will permanently submit your code, close your IDE window, and lock re-entry. Continue?",
       )
     ) {
       return;
@@ -1232,35 +1511,44 @@ export function CandidateShell(_props: CandidateShellProps) {
     try {
       await flushAllDirtyFiles();
       setTerminalOpen(false);
-      const res = await client.request<SubmissionResult>(
-        `/v1/workspaces/${workspaceId}/finalize`,
-        {
-          method: "POST",
-          token,
-          headers: { "Idempotency-Key": `submit-${workspaceId}-${Date.now()}` },
-        },
-      );
+      const res = await client.request<
+        SubmissionResult & { conclusion?: CandidateConclusionSummary }
+      >(`/v1/workspaces/${workspaceId}/finalize`, {
+        method: "POST",
+        token,
+        headers: { "Idempotency-Key": `submit-${workspaceId}-${Date.now()}` },
+      });
+      const conc: CandidateConclusionSummary = res.conclusion ?? {
+        invite_id: invite?.invite_id ?? "",
+        invite_code: invite?.invite_code ?? "DEMO",
+        assessment_title:
+          invite?.assessment_title ?? runtime?.assessment_title ?? "Coding Assessment",
+        candidate_name: invite?.candidate_name ?? "Candidate",
+        candidate_email: invite?.candidate_email ?? emailInput.trim(),
+        status: "SUBMITTED",
+        started_at: invite?.started_at ?? null,
+        submitted_at: new Date().toISOString(),
+        duration_minutes: invite?.duration_minutes ?? 90,
+        submission_score: `${res.evaluation.passed_tests}/${res.evaluation.total_tests}`,
+        last_test_passed: res.evaluation.passed_tests,
+        last_test_total: res.evaluation.total_tests,
+        tab_switch_count: invite?.tab_switch_count ?? 0,
+        paste_event_count: invite?.paste_event_count ?? 0,
+        ai_turns_count: chatMessages.filter((m) => m.role === "user").length,
+        total_ai_tokens: chatMessages.reduce((acc, m) => acc + (m.totalTokens ?? 0), 0),
+        last_submission_summary: res.evaluation.candidate_visible_summary,
+      };
+      sessionStorage.removeItem("candidate_session");
+      sessionStorage.removeItem("candidate_ws");
+      sessionStorage.setItem("candidate_conclusion", JSON.stringify(conc));
+      setConclusion(conc);
       setSubmission(res);
       setWorkspaceState("FROZEN");
-      if (invite) {
-        const closedInvite = { ...invite, status: "SUBMITTED" };
-        setInvite(closedInvite);
-        sessionStorage.setItem(
-          "candidate_session",
-          JSON.stringify({ bearer_token: token, invite: closedInvite }),
-        );
-      }
-      setRuntime((prev) =>
-        prev
-          ? {
-              ...prev,
-              preview_active: false,
-              preview_url: null,
-              terminal_active: false,
-              container_running: false,
-            }
-          : prev,
-      );
+      setWorkspaceId(null);
+      setToken(null);
+      setRuntime(null);
+      setBuffers({});
+      setStage("completed");
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -1335,6 +1623,149 @@ export function CandidateShell(_props: CandidateShellProps) {
     return Boolean(b && b.content !== b.savedContent);
   };
   const selectedCase = testCases.find((t) => t.id === selectedCaseId) ?? testCases[0] ?? null;
+
+  if (stage === "completed") {
+    const isLocked = conclusion?.status === "LOCKED";
+    return (
+      <div
+        data-testid="candidate-portal"
+        style={{
+          minHeight: "100vh",
+          height: "100%",
+          overflowY: "auto",
+          display: "grid",
+          placeItems: "center",
+          background: "radial-gradient(circle at top, #121826 0%, #080a0e 65%)",
+          padding: "24px",
+        }}
+      >
+        <div
+          data-testid="assessment-conclusion"
+          style={{
+            maxWidth: "660px",
+            width: "100%",
+            background: "#0e1117",
+            border: `1px solid ${isLocked ? "rgba(244,93,93,0.45)" : "rgba(30,169,82,0.45)"}`,
+            borderRadius: "14px",
+            padding: "30px",
+            boxShadow: "0 20px 54px rgba(0,0,0,0.5)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: "14px", marginBottom: "16px" }}>
+            <div
+              style={{
+                width: "44px",
+                height: "44px",
+                borderRadius: "12px",
+                background: isLocked ? "rgba(244,93,93,0.16)" : "rgba(30,169,82,0.18)",
+                border: `1px solid ${isLocked ? "#f45d5d" : "#1ea952"}`,
+                color: isLocked ? "#ff8585" : "#27d96b",
+                display: "grid",
+                placeItems: "center",
+                fontSize: "22px",
+                fontWeight: 900,
+                flexShrink: 0,
+              }}
+            >
+              {isLocked ? "!" : "✓"}
+            </div>
+            <div>
+              <div
+                style={{
+                  fontSize: "11px",
+                  fontWeight: 800,
+                  letterSpacing: "0.08em",
+                  color: isLocked ? "#ff8585" : "#27d96b",
+                }}
+              >
+                {isLocked ? "SESSION LOCKED BY PROCTORING POLICY" : "ASSESSMENT SUBMITTED & CLOSED"}
+              </div>
+              <h1 style={{ margin: "3px 0 0", fontSize: "1.35rem", color: "#f4f7fb" }}>
+                {conclusion?.assessment_title ?? "Technical Assessment Completed"}
+              </h1>
+            </div>
+          </div>
+
+          <p style={{ margin: "0 0 18px", color: "#9aa4b2", fontSize: "0.9rem", lineHeight: 1.6 }}>
+            {isLocked
+              ? "Your assessment window has been locked and cannot be reopened. All recorded metrics and code snapshots have been preserved for your recruiter."
+              : "Thank you for completing your assessment. Your workspace, editor, terminal, and preview environment have been permanently frozen and closed. You can no longer re-enter the assessment IDE window."}
+          </p>
+
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))",
+              gap: "10px",
+              marginBottom: "18px",
+            }}
+          >
+            <ConclusionMetric
+              label="Candidate"
+              value={conclusion?.candidate_name || conclusion?.candidate_email || "Submitted"}
+              sub={conclusion?.candidate_email}
+            />
+            <ConclusionMetric
+              label="Final Evaluation"
+              value={conclusion?.submission_score ? `${conclusion.submission_score} passed` : "Recorded"}
+              accent="#27d96b"
+              sub={conclusion?.last_submission_summary ?? undefined}
+            />
+            <ConclusionMetric
+              label="AI Assistant Usage"
+              value={`${conclusion?.ai_turns_count ?? 0} turns`}
+              accent="#79c0ff"
+              sub={`${(conclusion?.total_ai_tokens ?? 0).toLocaleString()} tokens audited`}
+            />
+            <ConclusionMetric
+              label="Proctoring Telemetry"
+              value={`${conclusion?.tab_switch_count ?? 0} tab • ${conclusion?.paste_event_count ?? 0} paste`}
+              sub={
+                conclusion?.submitted_at
+                  ? `Closed ${new Date(conclusion.submitted_at).toLocaleString()}`
+                  : undefined
+              }
+            />
+          </div>
+
+          <div
+            style={{
+              background: "#131823",
+              border: "1px solid #222a3a",
+              borderRadius: "8px",
+              padding: "12px 14px",
+              fontSize: "12px",
+              color: "#9aa4b2",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: "10px",
+            }}
+          >
+            <span>
+              Invite Reference:{" "}
+              <code style={{ color: "#e6edf3" }}>{conclusion?.invite_code ?? "DEMO"}</code>
+            </span>
+            <button
+              type="button"
+              className="ide-btn"
+              onClick={() => {
+                sessionStorage.removeItem("candidate_conclusion");
+                sessionStorage.removeItem("candidate_session");
+                sessionStorage.removeItem("candidate_ws");
+                setConclusion(null);
+                setInvite(null);
+                setStage("login");
+              }}
+            >
+              Return to Sign-In
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (stage === "login" || !workspaceId || !runtime) {
     return (
@@ -2661,9 +3092,46 @@ export function CandidateShell(_props: CandidateShellProps) {
             )}
           </div>
 
-          {/* Tab 1: AI Assistant (clean matching screenshot) */}
+          {/* Tab 1: Antigravity-Style Autonomous Coding Agent */}
           {rightTab === "ai" && (
             <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+              <div
+                style={{
+                  padding: "7px 12px",
+                  borderBottom: "1px solid var(--border)",
+                  background: "#0b0e15",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  fontSize: "11px",
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", color: "#c9d1d9" }}>
+                  <span
+                    className={aiRunning ? "ai-pulse-dot" : ""}
+                    style={
+                      aiRunning
+                        ? undefined
+                        : {
+                            width: "7px",
+                            height: "7px",
+                            borderRadius: "50%",
+                            background: resolveAiMode(policy) === "write_code" ? "#27d96b" : "#60a5fa",
+                            display: "inline-block",
+                          }
+                    }
+                  />
+                  <strong>Gemini Agent</strong>
+                  <span style={{ color: "#6e7681" }}>•</span>
+                  <span style={{ color: "#8b949e" }}>
+                    {resolveAiMode(policy) === "write_code" ? "Read + Edit + Test" : "Read-Only Inspector"}
+                  </span>
+                </span>
+                <span style={{ color: "#6e7681", fontFamily: "monospace", fontSize: "10.5px" }}>
+                  {policy.ai_model ?? "gemini-3.5-flash-lite"}
+                </span>
+              </div>
+
               <div
                 style={{
                   flex: 1,
@@ -2674,155 +3142,359 @@ export function CandidateShell(_props: CandidateShellProps) {
                   gap: "12px",
                 }}
               >
-                {chatMessages.map((msg) => (
-                  <div
-                    key={msg.id}
-                    style={{
-                      background: msg.role === "user" ? "#171b24" : "transparent",
-                      border: msg.role === "user" ? "1px solid #262c3a" : "none",
-                      borderRadius: "8px",
-                      padding: msg.role === "user" ? "10px 12px" : "2px 0",
-                    }}
-                  >
-                    {msg.role === "user" && msg.contextFiles && msg.contextFiles.length > 0 && (
-                      <div style={{ display: "flex", gap: "5px", flexWrap: "wrap", marginBottom: "6px" }}>
-                        {msg.contextFiles.map((cf) => (
-                          <span
-                            key={cf}
-                            style={{
-                              fontSize: "11px",
-                              padding: "1px 6px",
-                              borderRadius: "4px",
-                              background: "#10131b",
-                              color: "#8b949e",
-                              border: "1px solid #252b38",
-                            }}
-                          >
-                            @{fileBasename(cf)}
-                          </span>
+                {chatMessages.map((msg) => {
+                  const appliedEdits = (msg.appliedEdits ?? []).filter((e) => e.applied);
+                  const revertibleCount = appliedEdits.filter(
+                    (ed) =>
+                      typeof ed.previous_content === "string" &&
+                      !revertedEditKeys[`${msg.id}:${ed.relative_path}`],
+                  ).length;
+
+                  return (
+                    <div
+                      key={msg.id}
+                      style={{
+                        background: msg.role === "user" ? "#161b26" : "transparent",
+                        border: msg.role === "user" ? "1px solid #262e3e" : "none",
+                        borderRadius: "9px",
+                        padding: msg.role === "user" ? "10px 12px" : "2px 0",
+                      }}
+                    >
+                      {msg.role === "user" && msg.contextFiles && msg.contextFiles.length > 0 && (
+                        <div style={{ display: "flex", gap: "5px", flexWrap: "wrap", marginBottom: "6px" }}>
+                          {msg.contextFiles.map((cf) => (
+                            <span
+                              key={cf}
+                              style={{
+                                fontSize: "10.5px",
+                                padding: "1px 6px",
+                                borderRadius: "4px",
+                                background: "#10131b",
+                                color: "#8b949e",
+                                border: "1px solid #252b38",
+                              }}
+                            >
+                              @{fileBasename(cf)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {msg.role === "assistant" ? (
+                        <div>
+                          {msg.agentSteps && msg.agentSteps.length > 0 && (
+                            <div className="ai-timeline-card">
+                              <div
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                  marginBottom: "6px",
+                                  fontSize: "11px",
+                                  color: "#8b949e",
+                                  fontWeight: 700,
+                                }}
+                              >
+                                <span>Agent Tasks Completed ({msg.agentSteps.length})</span>
+                                {msg.totalTokens ? (
+                                  <span style={{ fontWeight: 500, fontFamily: "monospace", fontSize: "10px" }}>
+                                    {msg.totalTokens.toLocaleString()} tok
+                                  </span>
+                                ) : null}
+                              </div>
+                              <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                                {msg.agentSteps.map((st) => (
+                                  <div key={`${st.step}-${st.tool}-${st.target}`} className="ai-step-row">
+                                    <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
+                                      <ToolTaskPill tool={st.tool} />
+                                      <span
+                                        style={{
+                                          color: "#c9d1d9",
+                                          overflow: "hidden",
+                                          textOverflow: "ellipsis",
+                                          whiteSpace: "nowrap",
+                                        }}
+                                        title={`${st.tool}(${st.target}): ${st.summary}`}
+                                      >
+                                        {st.summary}
+                                      </span>
+                                    </span>
+                                    <span
+                                      style={{
+                                        fontWeight: 800,
+                                        color: st.ok ? "#3fb950" : "#f97583",
+                                        flexShrink: 0,
+                                      }}
+                                    >
+                                      {st.ok ? "✓" : "✕"}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          <AssistantMessageBody
+                            text={msg.text}
+                            onOpenFile={(p) => void openOrFocusFile(p)}
+                          />
+
+                          {msg.appliedEdits && msg.appliedEdits.length > 0 && (
+                            <div className="ai-edit-card">
+                              <div
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                  marginBottom: "6px",
+                                  gap: "8px",
+                                }}
+                              >
+                                <span style={{ color: "#3fb950", fontWeight: 700, fontSize: "11.5px" }}>
+                                  {appliedEdits.length} file(s) modified
+                                </span>
+                                {revertibleCount > 1 && (
+                                  <button
+                                    type="button"
+                                    className="ide-btn"
+                                    style={{ padding: "2px 8px", fontSize: "10.5px", color: "#fbbf24" }}
+                                    onClick={() => void handleRevertAllTurnEdits(msg.id, msg.appliedEdits ?? [])}
+                                  >
+                                    ↺ Revert All
+                                  </button>
+                                )}
+                              </div>
+
+                              <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                                {msg.appliedEdits.map((ed) => {
+                                  const editKey = `${msg.id}:${ed.relative_path}`;
+                                  const isReverted = Boolean(revertedEditKeys[editKey]);
+                                  const isDiffOpen = expandedDiffKey === editKey;
+                                  const canRevert =
+                                    ed.applied && typeof ed.previous_content === "string" && !isReverted;
+
+                                  return (
+                                    <div
+                                      key={ed.relative_path}
+                                      style={{
+                                        background: "#151b27",
+                                        border: "1px solid #252f42",
+                                        borderRadius: "6px",
+                                        padding: "6px 8px",
+                                      }}
+                                    >
+                                      <div
+                                        style={{
+                                          display: "flex",
+                                          alignItems: "center",
+                                          justifyContent: "space-between",
+                                          gap: "6px",
+                                          fontSize: "11px",
+                                        }}
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={() => void openOrFocusFile(ed.relative_path)}
+                                          style={{
+                                            display: "flex",
+                                            alignItems: "center",
+                                            gap: "6px",
+                                            background: "none",
+                                            border: "none",
+                                            color: "#e6edf3",
+                                            cursor: "pointer",
+                                            padding: 0,
+                                            fontSize: "11.5px",
+                                            fontWeight: 600,
+                                          }}
+                                        >
+                                          <FileTypeBadge path={ed.relative_path} />
+                                          <span>{ed.relative_path}</span>
+                                        </button>
+
+                                        <div style={{ display: "flex", alignItems: "center", gap: "5px" }}>
+                                          {typeof ed.previous_content === "string" && (
+                                            <button
+                                              type="button"
+                                              className="ide-btn"
+                                              style={{ padding: "2px 6px", fontSize: "10px" }}
+                                              onClick={() =>
+                                                setExpandedDiffKey(isDiffOpen ? null : editKey)
+                                              }
+                                            >
+                                              {isDiffOpen ? "Hide Diff" : "Diff"}
+                                            </button>
+                                          )}
+                                          {canRevert ? (
+                                            <button
+                                              type="button"
+                                              className="ide-btn"
+                                              style={{
+                                                padding: "2px 7px",
+                                                fontSize: "10px",
+                                                borderColor: "rgba(251,191,36,0.45)",
+                                                color: "#fbbf24",
+                                              }}
+                                              onClick={() => void handleRevertAiEdit(msg.id, ed)}
+                                            >
+                                              ↺ Revert
+                                            </button>
+                                          ) : (
+                                            <span
+                                              style={{
+                                                color: isReverted
+                                                  ? "#fbbf24"
+                                                  : ed.applied
+                                                    ? "#3fb950"
+                                                    : "#8b949e",
+                                                fontSize: "10.5px",
+                                                fontWeight: 700,
+                                              }}
+                                            >
+                                              {isReverted ? "Reverted" : ed.applied ? "Applied" : "Skipped"}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      {isDiffOpen && typeof ed.previous_content === "string" && (
+                                        <div
+                                          style={{
+                                            marginTop: "6px",
+                                            display: "grid",
+                                            gridTemplateColumns: "1fr 1fr",
+                                            gap: "6px",
+                                            fontSize: "10px",
+                                          }}
+                                        >
+                                          <pre
+                                            style={{
+                                              margin: 0,
+                                              padding: "6px",
+                                              borderRadius: "4px",
+                                              background: "rgba(244,93,93,0.08)",
+                                              border: "1px solid rgba(244,93,93,0.28)",
+                                              maxHeight: "140px",
+                                              overflow: "auto",
+                                              color: "#fca5a5",
+                                            }}
+                                          >
+                                            {ed.previous_content}
+                                          </pre>
+                                          <pre
+                                            style={{
+                                              margin: 0,
+                                              padding: "6px",
+                                              borderRadius: "4px",
+                                              background: "rgba(30,169,82,0.08)",
+                                              border: "1px solid rgba(30,169,82,0.28)",
+                                              maxHeight: "140px",
+                                              overflow: "auto",
+                                              color: "#86efac",
+                                            }}
+                                          >
+                                            {ed.updated_content ?? ""}
+                                          </pre>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div>
+                          <div style={{ fontSize: "12.5px", lineHeight: 1.5, color: "#e6edf3" }}>
+                            {msg.text}
+                          </div>
+                          {activeFile && (
+                            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "6px" }}>
+                              <span
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: "5px",
+                                  fontSize: "10.5px",
+                                  padding: "2px 7px",
+                                  borderRadius: "4px",
+                                  background: "#10131b",
+                                  border: "1px solid #252b38",
+                                  color: "#c9d1d9",
+                                }}
+                              >
+                                <FileTypeBadge path={activeFile} />
+                                {fileBasename(activeFile)}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {aiRunning && (
+                  <div className="ai-timeline-card" data-testid="ai-live-activity">
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        marginBottom: aiLiveSteps.length > 0 ? "7px" : 0,
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: "8px", fontSize: "11.5px", fontWeight: 700, color: "#93c5fd" }}>
+                        <span className="ai-spinner" />
+                        <span>{aiLiveStatus ?? "Working on task..."}</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="ide-btn ide-btn-danger"
+                        style={{ padding: "2px 7px", fontSize: "10.5px" }}
+                        onClick={handleStopAi}
+                      >
+                        Stop
+                      </button>
+                    </div>
+
+                    {aiLiveSteps.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                        {aiLiveSteps.map((st) => (
+                          <div key={`${st.step}-${st.tool}-${st.target}`} className="ai-step-row">
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
+                              <ToolTaskPill tool={st.tool} />
+                              <span
+                                style={{
+                                  color: st.status === "running" ? "#e6edf3" : "#b7c0cd",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {st.status === "running"
+                                  ? `${friendlyToolVerb(st.tool)} ${st.target}...`
+                                  : st.summary ?? st.target}
+                              </span>
+                            </span>
+                            {st.status === "running" ? (
+                              <span className="ai-spinner" />
+                            ) : (
+                              <span style={{ color: st.status === "done" ? "#3fb950" : "#f97583", fontWeight: 800 }}>
+                                {st.status === "done" ? "✓" : "✕"}
+                              </span>
+                            )}
+                          </div>
                         ))}
                       </div>
                     )}
-
-                    {msg.role === "assistant" ? (
-                      <div>
-                        {msg.agentSteps && msg.agentSteps.length > 0 && (
-                          <div
-                            style={{
-                              marginBottom: "8px",
-                              border: "1px solid #222938",
-                              borderRadius: "6px",
-                              background: "#0f131c",
-                              padding: "6px 8px",
-                              fontSize: "11px",
-                            }}
-                          >
-                            <div style={{ color: "#8b949e", fontWeight: 700, marginBottom: "4px" }}>
-                              Agent Activity ({msg.agentSteps.length} steps)
-                            </div>
-                            <div style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
-                              {msg.agentSteps.map((st) => (
-                                <div
-                                  key={`${st.step}-${st.tool}-${st.target}`}
-                                  style={{
-                                    display: "flex",
-                                    justifyContent: "space-between",
-                                    gap: "8px",
-                                    color: st.ok ? "#c9d1d9" : "#f97583",
-                                  }}
-                                >
-                                  <span>
-                                    <code style={{ color: "#79c0ff" }}>{st.tool}</code>{" "}
-                                    <span>{st.summary}</span>
-                                  </span>
-                                  <span>{st.ok ? "✓" : "✕"}</span>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                        <AssistantMessageBody
-                          text={msg.text}
-                          onOpenFile={(p) => void openOrFocusFile(p)}
-                        />
-                        {msg.appliedEdits && msg.appliedEdits.length > 0 && (
-                          <div
-                            style={{
-                              marginTop: "8px",
-                              border: "1px solid #263142",
-                              borderRadius: "7px",
-                              background: "#121620",
-                              padding: "8px 10px",
-                              fontSize: "11.5px",
-                            }}
-                          >
-                            <div style={{ color: "#3fb950", fontWeight: 700, marginBottom: "5px" }}>
-                              ✓ {msg.appliedEdits.filter((e) => e.applied).length} file(s) updated
-                            </div>
-                            <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                              {msg.appliedEdits.map((ed) => (
-                                <button
-                                  key={ed.relative_path}
-                                  type="button"
-                                  onClick={() => void openOrFocusFile(ed.relative_path)}
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    justifyContent: "space-between",
-                                    background: "#161b26",
-                                    border: "1px solid #262e3f",
-                                    borderRadius: "5px",
-                                    color: "#c9d1d9",
-                                    padding: "4px 7px",
-                                    cursor: "pointer",
-                                    fontSize: "11px",
-                                  }}
-                                >
-                                  <span style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                                    <FileTypeBadge path={ed.relative_path} />
-                                    {ed.relative_path}
-                                  </span>
-                                  <span style={{ color: ed.applied ? "#3fb950" : "#8b949e" }}>
-                                    {ed.applied ? "Applied" : "Skipped"}
-                                  </span>
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    ) : (
-                      <div>
-                        <div style={{ fontSize: "12.5px", lineHeight: 1.5, color: "#e6edf3" }}>
-                          {msg.text}
-                        </div>
-                        {activeFile && (
-                          <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "6px" }}>
-                            <span
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: "5px",
-                                fontSize: "10.5px",
-                                padding: "2px 7px",
-                                borderRadius: "4px",
-                                background: "#10131b",
-                                border: "1px solid #252b38",
-                                color: "#c9d1d9",
-                              }}
-                            >
-                              <FileTypeBadge path={activeFile} />
-                              {fileBasename(activeFile)}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    )}
                   </div>
-                ))}
+                )}
+                <div ref={aiChatEndRef} />
               </div>
 
-              {/* Bottom Composer Card matching ref image */}
+              {/* Bottom Composer Card */}
               <div
                 style={{
                   margin: "0 10px 10px",
@@ -2968,15 +3640,26 @@ export function CandidateShell(_props: CandidateShellProps) {
                       ? "∞ Agent (Write Code Allowed)"
                       : "∞ Agent (Read-Only)"}
                   </span>
-                  <button
-                    type="button"
-                    className="ide-btn ide-btn-blue"
-                    style={{ padding: "3px 9px", fontSize: "11.5px" }}
-                    disabled={Boolean(busyAction) || !aiQuestion.trim()}
-                    onClick={() => void handleAskAi()}
-                  >
-                    ↑
-                  </button>
+                  {aiRunning ? (
+                    <button
+                      type="button"
+                      className="ide-btn ide-btn-danger"
+                      style={{ padding: "3px 10px", fontSize: "11.5px" }}
+                      onClick={handleStopAi}
+                    >
+                      ■ Stop
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ide-btn ide-btn-blue"
+                      style={{ padding: "3px 9px", fontSize: "11.5px" }}
+                      disabled={Boolean(busyAction) || !aiQuestion.trim()}
+                      onClick={() => void handleAskAi()}
+                    >
+                      ↑
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -3312,6 +3995,83 @@ export function CandidateShell(_props: CandidateShellProps) {
           )}
         </aside>
       </div>
+    </div>
+  );
+}
+
+function friendlyToolVerb(tool: string): string {
+  switch (tool) {
+    case "list_files":
+      return "Listing workspace";
+    case "read_file":
+      return "Reading";
+    case "search_code":
+      return "Searching";
+    case "run_public_tests":
+      return "Running";
+    case "edit_file":
+      return "Editing";
+    default:
+      return "Running";
+  }
+}
+
+function ToolTaskPill({ tool }: { tool: string }) {
+  const palette: Record<string, { label: string; bg: string; color: string }> = {
+    list_files: { label: "LS", bg: "rgba(139,148,158,0.16)", color: "#c9d1d9" },
+    read_file: { label: "READ", bg: "rgba(56,139,253,0.16)", color: "#79c0ff" },
+    search_code: { label: "GREP", bg: "rgba(163,113,247,0.18)", color: "#d2a8ff" },
+    run_public_tests: { label: "TEST", bg: "rgba(226,168,50,0.18)", color: "#fbbf24" },
+    edit_file: { label: "EDIT", bg: "rgba(30,169,82,0.18)", color: "#3fb950" },
+  };
+  const cfg = palette[tool] ?? { label: "CMD", bg: "#1c2230", color: "#93c5fd" };
+  return (
+    <span
+      style={{
+        fontSize: "9.5px",
+        fontWeight: 800,
+        fontFamily: "monospace",
+        padding: "1px 5px",
+        borderRadius: "4px",
+        background: cfg.bg,
+        color: cfg.color,
+        flexShrink: 0,
+      }}
+    >
+      {cfg.label}
+    </span>
+  );
+}
+
+function ConclusionMetric({
+  label,
+  value,
+  sub,
+  accent,
+}: {
+  label: string;
+  value: string;
+  sub?: string;
+  accent?: string;
+}) {
+  return (
+    <div
+      style={{
+        background: "#131722",
+        border: "1px solid #222a3a",
+        borderRadius: "9px",
+        padding: "12px 14px",
+      }}
+    >
+      <div style={{ fontSize: "10.5px", color: "#8b949e", marginBottom: "4px", textTransform: "uppercase", letterSpacing: "0.04em" }}>
+        {label}
+      </div>
+      <div style={{ fontSize: "15px", fontWeight: 700, color: accent ?? "#f0f6fc" }}>{value}</div>
+      {sub && (
+        <div style={{ fontSize: "11px", color: "#8b949e", marginTop: "4px", wordBreak: "break-word" }}>
+          {sub}
+        </div>
+      )}
     </div>
   );
 }

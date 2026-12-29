@@ -146,6 +146,8 @@ export interface AiProposedEditDto {
   relative_path: string;
   summary: string;
   applied: boolean;
+  previous_content?: string | null;
+  updated_content?: string | null;
 }
 
 export interface AiAgentStepDto {
@@ -154,6 +156,52 @@ export interface AiAgentStepDto {
   target: string;
   summary: string;
   ok: boolean;
+}
+
+export type AiStreamChunk =
+  | { type: "status"; phase: string; message: string }
+  | { type: "tool_start"; step: number; tool: string; target: string }
+  | {
+      type: "tool_result";
+      step: number;
+      tool: string;
+      target: string;
+      summary: string;
+      ok: boolean;
+      edit?: AiProposedEditDto | null;
+    }
+  | { type: "done"; response: AiQuestionResponse }
+  | { type: "error"; message: string };
+
+export interface CandidateConclusionSummary {
+  invite_id: string;
+  invite_code: string;
+  assessment_title: string;
+  candidate_name: string;
+  candidate_email: string;
+  status: string;
+  started_at: string | null;
+  submitted_at: string | null;
+  duration_minutes: number;
+  submission_score: string | null;
+  last_test_passed: number;
+  last_test_total: number;
+  tab_switch_count: number;
+  paste_event_count: number;
+  ai_turns_count: number;
+  total_ai_tokens: number;
+  last_submission_summary: string | null;
+}
+
+export interface AiHistoryTurn {
+  audit_id: string;
+  question: string;
+  answer: string;
+  model: string;
+  total_tokens: number;
+  proposed_edits: AiProposedEditDto[];
+  agent_steps: AiAgentStepDto[];
+  created_at: string;
 }
 
 export interface AiQuestionResponse {
@@ -262,7 +310,9 @@ export interface AiAuditLogRecord {
   model: string;
   question: string;
   answer: string;
-  proposed_edits_json: AiProposedEditDto[];
+  proposed_edits_json:
+    | AiProposedEditDto[]
+    | { edits?: AiProposedEditDto[]; agent_steps?: AiAgentStepDto[] };
   total_tokens: number;
   created_at: string;
 }
@@ -297,6 +347,18 @@ export interface WorkspaceView {
   ide_gateway_url: string | null;
 }
 
+export class ApiHttpError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly code?: string,
+    public readonly details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "ApiHttpError";
+  }
+}
+
 export class PlatformApiClient {
   constructor(private readonly baseUrl: string) {}
 
@@ -327,7 +389,7 @@ export class PlatformApiClient {
     const data = text ? JSON.parse(text) : null;
     if (!res.ok) {
       const msg = data?.message || `HTTP ${res.status}`;
-      throw new Error(msg);
+      throw new ApiHttpError(msg, res.status, data?.code, data?.details);
     }
     return data as T;
   }

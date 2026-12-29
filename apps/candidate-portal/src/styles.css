@@ -235,3 +235,67 @@ body,
   font-family: "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
   color: #79c0ff;
 }
+
+@keyframes aiPulse {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+.ai-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #60a5fa;
+  display: inline-block;
+  animation: aiPulse 1.2s ease-in-out infinite;
+}
+
+@keyframes aiSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ai-spinner {
+  width: 11px;
+  height: 11px;
+  border: 1.8px solid rgba(96, 165, 250, 0.25);
+  border-top-color: #60a5fa;
+  border-radius: 50%;
+  display: inline-block;
+  animation: aiSpin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+.ai-timeline-card {
+  border: 1px solid #232b3d;
+  border-radius: 8px;
+  background: linear-gradient(180deg, #101521 0%, #0d111b 100%);
+  padding: 8px 10px;
+  margin-bottom: 8px;
+}
+
+.ai-step-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 11.5px;
+}
+
+.ai-edit-card {
+  border: 1px solid #273347;
+  border-radius: 8px;
+  background: #101622;
+  padding: 8px 10px;
+  margin-top: 8px;
+}

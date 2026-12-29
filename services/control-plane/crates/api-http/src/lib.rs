@@ -188,6 +188,10 @@ pub struct AiProposedEditDto {
     pub relative_path: String,
     pub summary: String,
     pub applied: bool,
+    #[serde(default)]
+    pub previous_content: Option<String>,
+    #[serde(default)]
+    pub updated_content: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -197,6 +201,28 @@ pub struct AiAgentStepDto {
     pub target: String,
     pub summary: String,
     pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AiStreamChunkDto {
+    Status {
+        phase: String,
+        message: String,
+    },
+    ToolStart {
+        step: u32,
+        tool: String,
+        target: String,
+    },
+    ToolResult {
+        step: u32,
+        tool: String,
+        target: String,
+        summary: String,
+        ok: bool,
+        edit: Option<AiProposedEditDto>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +362,21 @@ pub trait InteractiveRuntimePort: Send + Sync {
         req: AiQuestionRequest,
     ) -> Result<AiQuestionResponse, ApplicationError>;
 
+    async fn ask_ai_stream(
+        &self,
+        auth: &AuthContext,
+        workspace_id: WorkspaceId,
+        ai_config: AiRuntimeConfig,
+        req: AiQuestionRequest,
+        tx: tokio::sync::mpsc::UnboundedSender<AiStreamChunkDto>,
+    ) -> Result<AiQuestionResponse, ApplicationError> {
+        let _ = tx.send(AiStreamChunkDto::Status {
+            phase: "thinking".to_string(),
+            message: "Processing agent request...".to_string(),
+        });
+        self.ask_ai(auth, workspace_id, ai_config, req).await
+    }
+
     async fn finalize_and_grade(
         &self,
         auth: &AuthContext,
@@ -404,6 +445,8 @@ struct ErrorResponseDto {
     message: String,
     retryable: bool,
     request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -702,6 +745,11 @@ pub fn build_router(state: ApiState, request_timeout: Duration, max_body_bytes: 
             get(workspace_terminal_ws),
         )
         .route("/v1/workspaces/{workspace_id}/ai", post(ask_workspace_ai))
+        .route("/v1/workspaces/{workspace_id}/ai/ws", get(workspace_ai_ws))
+        .route(
+            "/v1/workspaces/{workspace_id}/ai/history",
+            get(get_workspace_ai_history),
+        )
         .route(
             "/v1/workspaces/{workspace_id}/reset-code",
             post(reset_workspace_code_handler),
@@ -728,6 +776,7 @@ pub fn build_router(state: ApiState, request_timeout: Duration, max_body_bytes: 
         .route("/v1/invites/{invite_id}/reset", post(reset_invite_session))
         .route("/v1/candidate/invite-info", get(get_candidate_invite_info))
         .route("/v1/candidate/login", post(candidate_login))
+        .route("/v1/candidate/conclusion", post(get_candidate_conclusion))
         .route("/v1/recruiter/login", post(recruiter_login))
         .route(
             "/v1/candidate/invites/{invite_id}/start",
@@ -789,6 +838,17 @@ fn error_response(
     retryable: bool,
     request_id: &str,
 ) -> Response {
+    error_response_with_details(status, code, message, retryable, request_id, None)
+}
+
+fn error_response_with_details(
+    status: StatusCode,
+    code: &'static str,
+    message: &str,
+    retryable: bool,
+    request_id: &str,
+    details: Option<serde_json::Value>,
+) -> Response {
     (
         status,
         Json(ErrorResponseDto {
@@ -796,6 +856,7 @@ fn error_response(
             message: message.to_string(),
             retryable,
             request_id: request_id.to_string(),
+            details,
         }),
     )
         .into_response()
@@ -1842,38 +1903,309 @@ async fn ask_workspace_ai(
         .await
     {
         Ok(ans) => {
-            if let Some(inv_repo) = &state.invites {
-                let inv_id = inv_repo
-                    .find_invite_by_workspace(ws.workspace_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|i| i.invite_id);
-                let edits_json = serde_json::json!({
-                    "edits": ans.proposed_edits,
-                    "agent_steps": ans.agent_steps,
-                });
-                let _ = inv_repo
-                    .record_ai_audit_log(&AiAuditLogRecord {
-                        audit_id: Uuid::new_v4(),
-                        invite_id: inv_id,
-                        organization_id: ws.organization_id,
-                        workspace_id: ws.workspace_id,
-                        candidate_id: ws.candidate_id,
-                        policy_mode: audit_mode_label,
-                        model: ans.model.clone(),
-                        question: body.question,
-                        answer: ans.answer.clone(),
-                        proposed_edits_json: edits_json,
-                        total_tokens: ans.total_tokens,
-                        created_at: chrono::Utc::now(),
-                    })
-                    .await;
-            }
+            persist_ai_audit(&state, &ws, &audit_mode_label, &body.question, &ans).await;
             (StatusCode::OK, Json(ans)).into_response()
         }
         Err(e) => map_app_error(e, &req_id),
     }
+}
+
+async fn persist_ai_audit(
+    state: &ApiState,
+    ws: &WorkspaceMetadata,
+    audit_mode_label: &str,
+    question: &str,
+    ans: &AiQuestionResponse,
+) {
+    let Some(inv_repo) = &state.invites else {
+        return;
+    };
+    let inv_id = inv_repo
+        .find_invite_by_workspace(ws.workspace_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|i| i.invite_id);
+    let edits_json = serde_json::json!({
+        "edits": ans.proposed_edits,
+        "agent_steps": ans.agent_steps,
+    });
+    let _ = inv_repo
+        .record_ai_audit_log(&AiAuditLogRecord {
+            audit_id: Uuid::new_v4(),
+            invite_id: inv_id,
+            organization_id: ws.organization_id,
+            workspace_id: ws.workspace_id,
+            candidate_id: ws.candidate_id,
+            policy_mode: audit_mode_label.to_string(),
+            model: ans.model.clone(),
+            question: question.to_string(),
+            answer: ans.answer.clone(),
+            proposed_edits_json: edits_json,
+            total_tokens: ans.total_tokens,
+            created_at: chrono::Utc::now(),
+        })
+        .await;
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AiWsClientMsg {
+    Ask {
+        token: String,
+        question: String,
+        #[serde(default)]
+        active_file: Option<String>,
+        #[serde(default)]
+        context_files: Vec<String>,
+    },
+}
+
+async fn workspace_ai_ws(
+    ws_upgrade: WebSocketUpgrade,
+    State(state): State<ApiState>,
+    Path(workspace_id): Path<Uuid>,
+) -> Response {
+    ws_upgrade.on_upgrade(move |socket| handle_ai_ws(socket, state, workspace_id))
+}
+
+async fn handle_ai_ws(mut socket: WebSocket, state: ApiState, workspace_id: Uuid) {
+    let Some(Ok(Message::Text(first_text))) = socket.recv().await else {
+        return;
+    };
+    let Ok(AiWsClientMsg::Ask {
+        token,
+        question,
+        active_file,
+        context_files,
+    }) = serde_json::from_str(&first_text)
+    else {
+        let _ = socket
+            .send(Message::Text(
+                serde_json::json!({ "type": "error", "message": "invalid AI WebSocket request" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        return;
+    };
+
+    let mut headers = HeaderMap::new();
+    let Ok(header_val) = HeaderValue::from_str(&format!("Bearer {token}")) else {
+        return;
+    };
+    headers.insert(http::header::AUTHORIZATION, header_val);
+
+    let Ok(auth) = state.authenticator.authenticate(&headers).await else {
+        let _ = socket
+            .send(Message::Text(
+                serde_json::json!({ "type": "error", "message": "unauthorized AI session" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        return;
+    };
+
+    let Ok(ws_meta) = state
+        .control_plane
+        .get_workspace_ref(
+            &auth,
+            auth.organization_id,
+            WorkspaceId::from_uuid(workspace_id),
+        )
+        .await
+    else {
+        let _ = socket
+            .send(Message::Text(
+                serde_json::json!({ "type": "error", "message": "workspace forbidden or missing" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        return;
+    };
+
+    let ai_cfg = match enforce_workspace_policy(
+        &state,
+        ws_meta.workspace_id,
+        WorkspaceAction::AskAi,
+        "ws-ai",
+    )
+    .await
+    {
+        Ok(cfg) => cfg,
+        Err(_) => {
+            let _ = socket
+                .send(Message::Text(
+                    serde_json::json!({
+                        "type": "error",
+                        "message": "AI assistant is disabled, expired, or locked for this assessment"
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            return;
+        }
+    };
+
+    let Some(rt) = state.runtime.as_ref().cloned() else {
+        let _ = socket
+            .send(Message::Text(
+                serde_json::json!({ "type": "error", "message": "runtime disabled" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        return;
+    };
+
+    let audit_mode_label = format!("{}:{}", ai_cfg.mode, ai_cfg.behavior_profile);
+    let req_payload = AiQuestionRequest {
+        question: question.clone(),
+        active_file,
+        context_files,
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AiStreamChunkDto>();
+    let rt_clone = rt.clone();
+    let auth_clone = auth.clone();
+    let ws_id = ws_meta.workspace_id;
+    let handle = tokio::spawn(async move {
+        rt_clone
+            .ask_ai_stream(&auth_clone, ws_id, ai_cfg, req_payload, tx)
+            .await
+    });
+
+    loop {
+        tokio::select! {
+            chunk = rx.recv() => {
+                match chunk {
+                    Some(ev) => {
+                        if let Ok(txt) = serde_json::to_string(&ev)
+                            && socket.send(Message::Text(txt.into())).await.is_err()
+                        {
+                            handle.abort();
+                            return;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        handle.abort();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    match handle.await {
+        Ok(Ok(ans)) => {
+            persist_ai_audit(&state, &ws_meta, &audit_mode_label, &question, &ans).await;
+            let _ = socket
+                .send(Message::Text(
+                    serde_json::json!({ "type": "done", "response": ans })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+        }
+        Ok(Err(e)) => {
+            let _ = socket
+                .send(Message::Text(
+                    serde_json::json!({ "type": "error", "message": e.to_string() })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+        }
+        Err(join_err) => {
+            let _ = socket
+                .send(Message::Text(
+                    serde_json::json!({ "type": "error", "message": format!("agent aborted: {join_err}") })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+        }
+    }
+}
+
+async fn get_workspace_ai_history(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let ws = match state
+        .control_plane
+        .get_workspace_ref(
+            &auth,
+            auth.organization_id,
+            WorkspaceId::from_uuid(workspace_id),
+        )
+        .await
+    {
+        Ok(w) => w,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+    if let Err(e) = auth.require_workspace(ws.organization_id, ws.candidate_id, ws.workspace_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    let Some(inv_repo) = &state.invites else {
+        return (StatusCode::OK, Json(serde_json::json!([]))).into_response();
+    };
+    let Ok(Some(inv)) = inv_repo.find_invite_by_workspace(ws.workspace_id).await else {
+        return (StatusCode::OK, Json(serde_json::json!([]))).into_response();
+    };
+    if inv.status == "SUBMITTED" || inv.status == "LOCKED" {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "ASSESSMENT_SUBMITTED",
+            "Session is closed; workspace AI history is restricted.",
+            false,
+            &req_id,
+        );
+    }
+    let mut logs = inv_repo
+        .list_ai_audits_for_invite(inv.invite_id, ws.organization_id)
+        .await
+        .unwrap_or_default();
+    // Reverse to chronological order and strip hidden behavior calibration flags.
+    logs.reverse();
+    let sanitized: Vec<serde_json::Value> = logs
+        .into_iter()
+        .map(|l| {
+            let edits = l
+                .proposed_edits_json
+                .get("edits")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            let steps = l
+                .proposed_edits_json
+                .get("agent_steps")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            serde_json::json!({
+                "audit_id": l.audit_id,
+                "question": l.question,
+                "answer": l.answer,
+                "model": l.model,
+                "total_tokens": l.total_tokens,
+                "proposed_edits": edits,
+                "agent_steps": steps,
+                "created_at": l.created_at,
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(sanitized)).into_response()
 }
 
 async fn search_workspace(
@@ -1991,7 +2323,7 @@ async fn finalize_workspace(
         Err(e) => return map_app_error(e, &req_id),
     };
     match rt.finalize_and_grade(&auth, &ws, &ver, idem).await {
-        Ok(res) => {
+        Ok(mut res) => {
             if let Some(inv_repo) = &state.invites {
                 let p = u32::try_from(res["evaluation"]["passed_tests"].as_u64().unwrap_or(0))
                     .unwrap_or(0);
@@ -2030,7 +2362,7 @@ async fn finalize_workspace(
                             passed_tests: p,
                             total_tests: t,
                             duration_ms: dur,
-                            candidate_visible_summary: summary,
+                            candidate_visible_summary: summary.clone(),
                             hidden_report_json: res["evaluation"].clone(),
                             code_diff_json: code_diff,
                             submitted_at: now,
@@ -2047,6 +2379,12 @@ async fn finalize_workspace(
                             created_at: now,
                         })
                         .await;
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.insert(
+                            "conclusion".to_string(),
+                            build_conclusion_summary(inv_repo.as_ref(), &inv, Some(summary)).await,
+                        );
+                    }
                 }
             }
             (StatusCode::ACCEPTED, Json(res)).into_response()
@@ -2105,7 +2443,8 @@ async fn reset_workspace_code_handler(
 #[derive(Debug, Deserialize)]
 struct CreateInviteBody {
     assessment_id: Uuid,
-    assessment_version_id: Uuid,
+    #[serde(default)]
+    assessment_version_id: Option<Uuid>,
     candidate_email: String,
     candidate_name: String,
     #[serde(default)]
@@ -2171,15 +2510,29 @@ async fn create_invite(
         Ok(a) => a,
         Err(e) => return map_app_error(e, &req_id),
     };
-    let ver = match state
-        .control_plane
-        .get_assessment_version(
-            &auth,
-            auth.organization_id,
-            AssessmentVersionId::from_uuid(body.assessment_version_id),
-        )
-        .await
-    {
+    let ver = match body.assessment_version_id {
+        Some(ver_id) => {
+            state
+                .control_plane
+                .get_assessment_version(
+                    &auth,
+                    auth.organization_id,
+                    AssessmentVersionId::from_uuid(ver_id),
+                )
+                .await
+        }
+        None => {
+            state
+                .control_plane
+                .get_latest_assessment_version(
+                    &auth,
+                    auth.organization_id,
+                    AssessmentId::from_uuid(body.assessment_id),
+                )
+                .await
+        }
+    };
+    let ver = match ver {
         Ok(v) => v,
         Err(e) => return map_app_error(e, &req_id),
     };
@@ -2458,6 +2811,108 @@ async fn get_candidate_invite_info(
     }
 }
 
+async fn build_conclusion_summary(
+    inv_repo: &dyn InviteMonitoringRepository,
+    inv: &CandidateInvite,
+    summary_override: Option<String>,
+) -> serde_json::Value {
+    let ai_logs = inv_repo
+        .list_ai_audits_for_invite(inv.invite_id, inv.organization_id)
+        .await
+        .unwrap_or_default();
+    let total_ai_tokens: u64 = ai_logs.iter().map(|l| u64::from(l.total_tokens)).sum();
+    let submissions = inv_repo
+        .list_submissions_for_invite(inv.invite_id, inv.organization_id)
+        .await
+        .unwrap_or_default();
+    let last_summary = summary_override.or_else(|| {
+        submissions
+            .first()
+            .map(|s| s.candidate_visible_summary.clone())
+    });
+    serde_json::json!({
+        "invite_id": inv.invite_id,
+        "invite_code": inv.invite_code,
+        "assessment_title": inv.assessment_title,
+        "candidate_name": inv.candidate_name,
+        "candidate_email": inv.candidate_email,
+        "status": inv.status,
+        "started_at": inv.started_at,
+        "submitted_at": inv.submitted_at,
+        "duration_minutes": inv.duration_minutes,
+        "submission_score": inv.submission_score,
+        "last_test_passed": inv.last_test_passed,
+        "last_test_total": inv.last_test_total,
+        "tab_switch_count": inv.tab_switch_count,
+        "paste_event_count": inv.paste_event_count,
+        "ai_turns_count": ai_logs.len(),
+        "total_ai_tokens": total_ai_tokens,
+        "last_submission_summary": last_summary,
+    })
+}
+
+async fn get_candidate_conclusion(
+    State(state): State<ApiState>,
+    Extension(limiter): Extension<Arc<FixedWindowRateLimiter>>,
+    headers: HeaderMap,
+    Json(body): Json<CandidateLoginBody>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let normalized_email = body.email.trim().to_ascii_lowercase();
+    let rate_key = client_rate_key(&headers, "cand_conclusion", Some(&normalized_email));
+    if let Err(retry_secs) = limiter.check(&rate_key, 20, Duration::from_secs(60)) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            &format!("Too many requests; retry in {retry_secs}s"),
+            true,
+            &req_id,
+        );
+    }
+    let Some(inv_repo) = &state.invites else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "INVITES_DISABLED",
+            "invite persistence store not configured",
+            false,
+            &req_id,
+        );
+    };
+    let Ok(Some(inv)) = inv_repo.find_invite_by_code(&body.invite_code).await else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_INVITE",
+            "Invalid assessment invite code",
+            false,
+            &req_id,
+        );
+    };
+    if normalized_email.is_empty() || normalized_email != inv.candidate_email {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "EMAIL_NOT_AUTHORIZED",
+            "Email does not match the invited candidate",
+            false,
+            &req_id,
+        );
+    }
+    if inv.status != "SUBMITTED" && inv.status != "LOCKED" {
+        return error_response(
+            StatusCode::CONFLICT,
+            "ASSESSMENT_NOT_FINISHED",
+            "Assessment is still active",
+            false,
+            &req_id,
+        );
+    }
+    let conclusion = build_conclusion_summary(inv_repo.as_ref(), &inv, None).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "conclusion": conclusion })),
+    )
+        .into_response()
+}
+
 async fn candidate_login(
     State(state): State<ApiState>,
     Extension(limiter): Extension<Arc<FixedWindowRateLimiter>>,
@@ -2481,15 +2936,6 @@ async fn candidate_login(
             StatusCode::NOT_IMPLEMENTED,
             "INVITES_DISABLED",
             "invite persistence store not configured",
-            false,
-            &req_id,
-        );
-    };
-    let Some(rt) = &state.runtime else {
-        return error_response(
-            StatusCode::NOT_IMPLEMENTED,
-            "RUNTIME_DISABLED",
-            "interactive runtime port not configured",
             false,
             &req_id,
         );
@@ -2520,24 +2966,38 @@ async fn candidate_login(
     }
 
     if invite.status == "LOCKED" {
-        return error_response(
+        let conclusion = build_conclusion_summary(inv_repo.as_ref(), &invite, None).await;
+        return error_response_with_details(
             StatusCode::FORBIDDEN,
             "ASSESSMENT_LOCKED",
             "This test has been locked due to proctoring policy limits. Contact your recruiter.",
             false,
             &req_id,
+            Some(serde_json::json!({ "conclusion": conclusion })),
         );
     }
 
     if invite.status == "SUBMITTED" {
-        return error_response(
+        let conclusion = build_conclusion_summary(inv_repo.as_ref(), &invite, None).await;
+        return error_response_with_details(
             StatusCode::FORBIDDEN,
             "ASSESSMENT_SUBMITTED",
-            "This test has already been submitted. Contact your recruiter to reset the session if needed.",
+            "This test has already been submitted and the assessment window is locked.",
+            false,
+            &req_id,
+            Some(serde_json::json!({ "conclusion": conclusion })),
+        );
+    }
+
+    let Some(rt) = &state.runtime else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "RUNTIME_DISABLED",
+            "interactive runtime port not configured",
             false,
             &req_id,
         );
-    }
+    };
 
     let cand_auth = AuthContext {
         actor_id: invite.candidate_id.as_uuid(),
@@ -3960,5 +4420,103 @@ mod tests {
         let verified = SignedTokenCodec::from_env().verify(rec_token).unwrap();
         assert_eq!(verified.role, platform_security::ActorRole::Recruiter);
         assert_eq!(verified.organization_id, org_id);
+    }
+
+    #[tokio::test]
+    async fn submitted_invite_blocks_relogin_and_returns_conclusion_receipt() {
+        let (mut state, _repo) = make_state();
+        let inv_repo = Arc::new(MockInviteRepo::default());
+        state.invites = Some(inv_repo.clone());
+        let router = build_router(state, Duration::from_secs(5), 1024 * 1024);
+
+        let org_id = OrganizationId::new_v4();
+        let cand_id = CandidateId::new_v4();
+        let ws_id = WorkspaceId::new_v4();
+        let inv_id = Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+        let policy = MonitoringPolicy {
+            enforce_timer_expiry: false,
+            ..MonitoringPolicy::default()
+        };
+
+        inv_repo
+            .create_invite(&CandidateInvite {
+                invite_id: inv_id,
+                invite_code: "HR-DONE1234".to_string(),
+                organization_id: org_id,
+                assessment_id: AssessmentId::new_v4(),
+                assessment_version_id: AssessmentVersionId::new_v4(),
+                assessment_title: "ShopSphere Test".to_string(),
+                duration_minutes: 90,
+                candidate_id: cand_id,
+                candidate_email: "done@example.com".to_string(),
+                candidate_name: "Done Candidate".to_string(),
+                status: "SUBMITTED".to_string(),
+                session_id: Some(SessionId::new_v4()),
+                workspace_id: Some(ws_id),
+                monitoring_policy: policy,
+                tab_switch_count: 1,
+                paste_event_count: 2,
+                reset_count: 0,
+                last_test_passed: 10,
+                last_test_total: 10,
+                submission_score: Some("9/10".to_string()),
+                last_heartbeat_at: None,
+                started_at: Some(chrono::Utc::now()),
+                submitted_at: Some(chrono::Utc::now()),
+                created_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        let relogin = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/candidate/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "invite_code": "HR-DONE1234",
+                            "email": "done@example.com"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(relogin.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(relogin.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "ASSESSMENT_SUBMITTED");
+        assert!(body.get("bearer_token").is_none());
+        assert_eq!(body["details"]["conclusion"]["submission_score"], "9/10");
+        assert_eq!(
+            body["details"]["conclusion"]["candidate_email"],
+            "done@example.com"
+        );
+
+        let conc_resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/candidate/conclusion")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "invite_code": "HR-DONE1234",
+                            "email": "done@example.com"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conc_resp.status(), StatusCode::OK);
+        let conc_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(conc_resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(conc_body["conclusion"]["status"], "SUBMITTED");
     }
 }
