@@ -326,6 +326,7 @@ pub fn build_docker_plan(
         )
     } else if uses_mongo {
         let base = cfg.qualify_image(custom_base.unwrap_or(&cfg.node_mongo_base_image));
+        let mongo_bin_img = cfg.qualify_image("mongo:7-jammy");
         let mut deps = BTreeMap::new();
         if let Some(pkg) = get_file("package.json") {
             deps.insert("package.json".to_string(), pkg);
@@ -339,17 +340,20 @@ pub fn build_docker_plan(
             "COPY package.json /opt/deps/"
         };
         let df = format!(
-            "FROM {base}\n\
-             ENV NODE_PATH=/opt/deps/node_modules MONGOMS_DOWNLOAD_DIR=/opt/mongo-cache PATH=/opt/deps/node_modules/.bin:$PATH\n\
+            "FROM {mongo_bin_img} AS mongobin\n\
+             FROM {base}\n\
+             COPY --from=mongobin /usr/bin/mongod /usr/local/bin/mongod\n\
+             ENV NODE_PATH=/opt/deps/node_modules MONGOMS_SYSTEM_BINARY=/usr/local/bin/mongod MONGOMS_DOWNLOAD_DIR=/opt/mongo-cache PATH=/opt/deps/node_modules/.bin:$PATH\n\
              RUN apt-get update \\\n\
-                 && apt-get install -y --no-install-recommends libcurl4 ca-certificates \\\n\
+                 && apt-get install -y --no-install-recommends libcurl4 libssl3 ca-certificates \\\n\
                  && rm -rf /var/lib/apt/lists/* \\\n\
                  && mkdir -p /opt/deps /opt/mongo-cache\n\
              WORKDIR /opt/deps\n\
              {copy_lock}\n\
              RUN npm install --no-audit --no-fund \\\n\
-                 && node -e \"const {{MongoMemoryServer}}=require('/opt/deps/node_modules/mongodb-memory-server'); MongoMemoryServer.create({{binary:{{downloadDir:'/opt/mongo-cache'}}}}).then(m=>m.stop())\" \\\n\
-                 && chmod -R a+rX /opt/deps /opt/mongo-cache\n\
+                 && /usr/local/bin/mongod --version \\\n\
+                 && node -e \"const {{MongoMemoryServer}}=require('/opt/deps/node_modules/mongodb-memory-server'); MongoMemoryServer.create({{binary:{{systemBinary:'/usr/local/bin/mongod'}}}}).then(m=>m.stop())\" \\\n\
+                 && chmod -R a+rX /opt/deps /opt/mongo-cache /usr/local/bin/mongod\n\
              WORKDIR /workspace\n"
         );
         (
@@ -585,6 +589,16 @@ impl BuildSandbox for DockerBuildSandbox {
             ));
             id
         } else {
+            if plan.stack == DockerStackKind::NodeMongoJest {
+                let mongo_img = self.config.qualify_image("mongo:7-jammy");
+                ensure_base_image_pulled(
+                    &docker_bin,
+                    &mongo_img,
+                    self.config.pull_policy,
+                    &mut logs,
+                )
+                .await?;
+            }
             ensure_base_image_pulled(
                 &docker_bin,
                 &plan.base_image,

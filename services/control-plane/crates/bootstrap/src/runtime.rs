@@ -2087,7 +2087,7 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
                 if pkg_raw.contains("\"mongodb-memory-server\"") {
                     wait_budget = Duration::from_secs(25);
                     format!(
-                        "export HOST=0.0.0.0 PORT={app_port} PREVIEW_ENTRY={entry_file}; exec node --no-warnings -e 'const {{MongoMemoryServer}}=require(\"/opt/deps/node_modules/mongodb-memory-server\");(async()=>{{const m=await MongoMemoryServer.create({{binary:{{downloadDir:process.env.MONGOMS_DOWNLOAD_DIR||\"/opt/mongo-cache\"}}}});process.env.MONGODB_URI=m.getUri();require(\"./\"+process.env.PREVIEW_ENTRY);const c=async()=>{{try{{await m.stop()}}catch{{}}process.exit(0)}};process.on(\"SIGTERM\",c);process.on(\"SIGINT\",c);}})();'"
+                        "export HOST=0.0.0.0 PORT={app_port} PREVIEW_ENTRY={entry_file}; exec node --no-warnings -e 'const {{MongoMemoryServer}}=require(\"/opt/deps/node_modules/mongodb-memory-server\");(async()=>{{const bin=process.env.MONGOMS_SYSTEM_BINARY?{{systemBinary:process.env.MONGOMS_SYSTEM_BINARY}}:{{downloadDir:process.env.MONGOMS_DOWNLOAD_DIR||\"/opt/mongo-cache\"}};const m=await MongoMemoryServer.create({{binary:bin}});process.env.MONGODB_URI=m.getUri();require(\"./\"+process.env.PREVIEW_ENTRY);const c=async()=>{{try{{await m.stop()}}catch{{}}process.exit(0)}};process.on(\"SIGTERM\",c);process.on(\"SIGINT\",c);}})();'"
                     )
                 } else {
                     format!(
