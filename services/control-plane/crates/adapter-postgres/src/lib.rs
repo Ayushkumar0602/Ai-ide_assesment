@@ -7,9 +7,9 @@ use control_plane_domain::{
     SessionLifecycleState, WorkspaceLifecycleState, WorkspaceMetadata,
 };
 use control_plane_ports::{
-    AssessmentRepository, CandidateInvite, IdempotentResult, InviteMonitoringRepository,
-    MonitoringEvent, MonitoringPolicy, PortError, ReadinessProbe, SessionRepository,
-    WorkspaceMetadataRepository,
+    AiAuditLogRecord, AssessmentRepository, CandidateInvite, IdempotentResult,
+    InviteMonitoringRepository, MonitoringEvent, MonitoringPolicy, PortError, ReadinessProbe,
+    SessionRepository, SubmissionDossierRecord, WorkspaceMetadataRepository,
 };
 use platform_types::{
     AssessmentId, AssessmentVersionId, CandidateId, CellId, IdempotencyKey, OrganizationId,
@@ -1047,6 +1047,161 @@ impl InviteMonitoringRepository for PostgresControlPlaneStore {
         let updated = map_invite_row(&row)?;
         Ok((updated, prev_ws.map(WorkspaceId::from_uuid)))
     }
+
+    async fn record_submission_report(
+        &self,
+        record: &SubmissionDossierRecord,
+    ) -> Result<(), PortError> {
+        sqlx::query(
+            "INSERT INTO assessment_submissions (
+                submission_id, invite_id, organization_id, workspace_id, session_id, candidate_id,
+                content_digest, passed_tests, total_tests, duration_ms, candidate_visible_summary,
+                hidden_report_json, code_diff_json, submitted_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            ON CONFLICT (submission_id) DO NOTHING",
+        )
+        .bind(record.submission_id)
+        .bind(record.invite_id)
+        .bind(record.organization_id.as_uuid())
+        .bind(record.workspace_id.as_uuid())
+        .bind(record.session_id.as_uuid())
+        .bind(record.candidate_id.as_uuid())
+        .bind(&record.content_digest)
+        .bind(i32::try_from(record.passed_tests).unwrap_or(0))
+        .bind(i32::try_from(record.total_tests).unwrap_or(0))
+        .bind(i64::try_from(record.duration_ms).unwrap_or(0))
+        .bind(&record.candidate_visible_summary)
+        .bind(&record.hidden_report_json)
+        .bind(&record.code_diff_json)
+        .bind(record.submitted_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn list_submissions_for_invite(
+        &self,
+        invite_id: Uuid,
+        organization_id: OrganizationId,
+    ) -> Result<Vec<SubmissionDossierRecord>, PortError> {
+        let rows = sqlx::query(
+            "SELECT * FROM assessment_submissions
+             WHERE invite_id = $1 AND organization_id = $2
+             ORDER BY submitted_at DESC
+             LIMIT 25",
+        )
+        .bind(invite_id)
+        .bind(organization_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter()
+            .map(|r| {
+                let passed_i32: i32 = r.try_get("passed_tests").map_err(map_sqlx_err)?;
+                let total_i32: i32 = r.try_get("total_tests").map_err(map_sqlx_err)?;
+                let dur_i64: i64 = r.try_get("duration_ms").map_err(map_sqlx_err)?;
+                Ok(SubmissionDossierRecord {
+                    submission_id: r.try_get("submission_id").map_err(map_sqlx_err)?,
+                    invite_id: r.try_get("invite_id").map_err(map_sqlx_err)?,
+                    organization_id: OrganizationId::from_uuid(
+                        r.try_get::<Uuid, _>("organization_id")
+                            .map_err(map_sqlx_err)?,
+                    ),
+                    workspace_id: WorkspaceId::from_uuid(
+                        r.try_get::<Uuid, _>("workspace_id").map_err(map_sqlx_err)?,
+                    ),
+                    session_id: SessionId::from_uuid(
+                        r.try_get::<Uuid, _>("session_id").map_err(map_sqlx_err)?,
+                    ),
+                    candidate_id: CandidateId::from_uuid(
+                        r.try_get::<Uuid, _>("candidate_id").map_err(map_sqlx_err)?,
+                    ),
+                    content_digest: r.try_get("content_digest").map_err(map_sqlx_err)?,
+                    passed_tests: u32::try_from(passed_i32).unwrap_or(0),
+                    total_tests: u32::try_from(total_i32).unwrap_or(0),
+                    duration_ms: u64::try_from(dur_i64).unwrap_or(0),
+                    candidate_visible_summary: r
+                        .try_get("candidate_visible_summary")
+                        .map_err(map_sqlx_err)?,
+                    hidden_report_json: r.try_get("hidden_report_json").map_err(map_sqlx_err)?,
+                    code_diff_json: r.try_get("code_diff_json").map_err(map_sqlx_err)?,
+                    submitted_at: r.try_get("submitted_at").map_err(map_sqlx_err)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn record_ai_audit_log(&self, entry: &AiAuditLogRecord) -> Result<(), PortError> {
+        sqlx::query(
+            "INSERT INTO ai_audit_logs (
+                audit_id, invite_id, organization_id, workspace_id, candidate_id,
+                policy_mode, model, question, answer, proposed_edits_json, total_tokens, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        )
+        .bind(entry.audit_id)
+        .bind(entry.invite_id)
+        .bind(entry.organization_id.as_uuid())
+        .bind(entry.workspace_id.as_uuid())
+        .bind(entry.candidate_id.as_uuid())
+        .bind(&entry.policy_mode)
+        .bind(&entry.model)
+        .bind(&entry.question)
+        .bind(&entry.answer)
+        .bind(&entry.proposed_edits_json)
+        .bind(i32::try_from(entry.total_tokens).unwrap_or(0))
+        .bind(entry.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn list_ai_audits_for_invite(
+        &self,
+        invite_id: Uuid,
+        organization_id: OrganizationId,
+    ) -> Result<Vec<AiAuditLogRecord>, PortError> {
+        let rows = sqlx::query(
+            "SELECT * FROM ai_audit_logs
+             WHERE invite_id = $1 AND organization_id = $2
+             ORDER BY created_at DESC
+             LIMIT 100",
+        )
+        .bind(invite_id)
+        .bind(organization_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter()
+            .map(|r| {
+                let tok_i32: i32 = r.try_get("total_tokens").map_err(map_sqlx_err)?;
+                Ok(AiAuditLogRecord {
+                    audit_id: r.try_get("audit_id").map_err(map_sqlx_err)?,
+                    invite_id: r.try_get("invite_id").map_err(map_sqlx_err)?,
+                    organization_id: OrganizationId::from_uuid(
+                        r.try_get::<Uuid, _>("organization_id")
+                            .map_err(map_sqlx_err)?,
+                    ),
+                    workspace_id: WorkspaceId::from_uuid(
+                        r.try_get::<Uuid, _>("workspace_id").map_err(map_sqlx_err)?,
+                    ),
+                    candidate_id: CandidateId::from_uuid(
+                        r.try_get::<Uuid, _>("candidate_id").map_err(map_sqlx_err)?,
+                    ),
+                    policy_mode: r.try_get("policy_mode").map_err(map_sqlx_err)?,
+                    model: r.try_get("model").map_err(map_sqlx_err)?,
+                    question: r.try_get("question").map_err(map_sqlx_err)?,
+                    answer: r.try_get("answer").map_err(map_sqlx_err)?,
+                    proposed_edits_json: r.try_get("proposed_edits_json").map_err(map_sqlx_err)?,
+                    total_tokens: u32::try_from(tok_i32).unwrap_or(0),
+                    created_at: r.try_get("created_at").map_err(map_sqlx_err)?,
+                })
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -1200,5 +1355,60 @@ mod integration_tests {
         assert_eq!(reset_inv.tab_switch_count, 0);
         assert_eq!(reset_inv.reset_count, 1);
         assert_eq!(prev_ws, Some(ws_id));
+
+        // Submission dossier & AI audit persistence
+        store
+            .record_ai_audit_log(&AiAuditLogRecord {
+                audit_id: Uuid::new_v4(),
+                invite_id: Some(invite_id),
+                organization_id: org,
+                workspace_id: ws_id,
+                candidate_id: cand,
+                policy_mode: "write_code".to_string(),
+                model: "write-code-agent-v2".to_string(),
+                question: "Fix health bug".to_string(),
+                answer: "Updated server.js".to_string(),
+                proposed_edits_json: serde_json::json!([{"relative_path": "server.js", "applied": true}]),
+                total_tokens: 150,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_ai_audits_for_invite(invite_id, org)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        store
+            .record_submission_report(&SubmissionDossierRecord {
+                submission_id: Uuid::new_v4(),
+                invite_id: Some(invite_id),
+                organization_id: org,
+                workspace_id: ws_id,
+                session_id: sess1.session_id,
+                candidate_id: cand,
+                content_digest: digest.as_str().to_string(),
+                passed_tests: 8,
+                total_tests: 10,
+                duration_ms: 420,
+                candidate_visible_summary: "8/10 passed".to_string(),
+                hidden_report_json: serde_json::json!({"passed_tests": 8, "total_tests": 10}),
+                code_diff_json: serde_json::json!({"modified_files": []}),
+                submitted_at: now,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_submissions_for_invite(invite_id, org)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

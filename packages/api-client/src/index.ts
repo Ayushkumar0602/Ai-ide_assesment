@@ -199,6 +199,59 @@ export interface MonitoringEvent {
   created_at: string;
 }
 
+export interface SubmissionDossierRecord {
+  submission_id: string;
+  invite_id: string | null;
+  organization_id: string;
+  workspace_id: string;
+  session_id: string;
+  candidate_id: string;
+  content_digest: string;
+  passed_tests: number;
+  total_tests: number;
+  duration_ms: number;
+  candidate_visible_summary: string;
+  hidden_report_json: Record<string, unknown>;
+  code_diff_json: {
+    modified_files?: ModifiedFileDiff[];
+    unchanged_count?: number;
+  };
+  submitted_at: string;
+}
+
+export interface AiAuditLogRecord {
+  audit_id: string;
+  invite_id: string | null;
+  organization_id: string;
+  workspace_id: string;
+  candidate_id: string;
+  policy_mode: string;
+  model: string;
+  question: string;
+  answer: string;
+  proposed_edits_json: AiProposedEditDto[];
+  total_tokens: number;
+  created_at: string;
+}
+
+export interface ModifiedFileDiff {
+  relative_path: string;
+  status: "modified" | "added" | "deleted" | string;
+  starter_content: string;
+  current_content: string;
+}
+
+export interface CandidateDossierResponse {
+  invite: CandidateInvite;
+  events: MonitoringEvent[];
+  ai_logs: AiAuditLogRecord[];
+  submissions: SubmissionDossierRecord[];
+  live_code_diff: {
+    modified_files?: ModifiedFileDiff[];
+    unchanged_count?: number;
+  } | null;
+}
+
 export interface WorkspaceView {
   workspace_id: string;
   session_id: string;

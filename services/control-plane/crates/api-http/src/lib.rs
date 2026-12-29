@@ -25,8 +25,8 @@ use control_plane_domain::{
     ServiceHealthState, WorkspaceMetadata,
 };
 use control_plane_ports::{
-    CandidateInvite, IdempotentResult, InviteMonitoringRepository, MonitoringEvent,
-    MonitoringPolicy,
+    AiAuditLogRecord, CandidateInvite, IdempotentResult, InviteMonitoringRepository,
+    MonitoringEvent, MonitoringPolicy, SubmissionDossierRecord,
 };
 use platform_security::{AuthContext, SecurityError};
 use platform_types::{
@@ -307,6 +307,12 @@ pub trait InteractiveRuntimePort: Send + Sync {
         workspace_id: WorkspaceId,
         version: &AssessmentVersion,
     ) -> Result<WorkspaceRuntimeInfo, ApplicationError>;
+
+    async fn compute_workspace_code_diff(
+        &self,
+        workspace_id: WorkspaceId,
+        version: &AssessmentVersion,
+    ) -> Result<serde_json::Value, ApplicationError>;
 }
 
 #[derive(Clone)]
@@ -653,6 +659,7 @@ pub fn build_router(state: ApiState, request_timeout: Duration, max_body_bytes: 
             put(update_invite_monitoring),
         )
         .route("/v1/invites/{invite_id}/events", get(list_invite_events))
+        .route("/v1/invites/{invite_id}/dossier", get(get_invite_dossier))
         .route("/v1/invites/{invite_id}/reset", post(reset_invite_session))
         .route("/v1/candidate/invite-info", get(get_candidate_invite_info))
         .route("/v1/candidate/login", post(candidate_login))
@@ -1753,8 +1760,39 @@ async fn ask_workspace_ai(
             Ok(m) => m,
             Err(resp) => return resp,
         };
-    match rt.ask_ai(&auth, ws.workspace_id, &ai_mode, body).await {
-        Ok(ans) => (StatusCode::OK, Json(ans)).into_response(),
+    match rt
+        .ask_ai(&auth, ws.workspace_id, &ai_mode, body.clone())
+        .await
+    {
+        Ok(ans) => {
+            if let Some(inv_repo) = &state.invites {
+                let inv_id = inv_repo
+                    .find_invite_by_workspace(ws.workspace_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|i| i.invite_id);
+                let edits_json = serde_json::to_value(&ans.proposed_edits)
+                    .unwrap_or_else(|_| serde_json::json!([]));
+                let _ = inv_repo
+                    .record_ai_audit_log(&AiAuditLogRecord {
+                        audit_id: Uuid::new_v4(),
+                        invite_id: inv_id,
+                        organization_id: ws.organization_id,
+                        workspace_id: ws.workspace_id,
+                        candidate_id: ws.candidate_id,
+                        policy_mode: ai_mode,
+                        model: ans.model.clone(),
+                        question: body.question,
+                        answer: ans.answer.clone(),
+                        proposed_edits_json: edits_json,
+                        total_tokens: ans.total_tokens,
+                        created_at: chrono::Utc::now(),
+                    })
+                    .await;
+            }
+            (StatusCode::OK, Json(ans)).into_response()
+        }
         Err(e) => map_app_error(e, &req_id),
     }
 }
@@ -1807,13 +1845,49 @@ async fn finalize_workspace(
     match rt.finalize_and_grade(&auth, &ws, &ver, idem).await {
         Ok(res) => {
             if let Some(inv_repo) = &state.invites {
-                let p = res["evaluation"]["passed_tests"].as_u64().unwrap_or(0);
-                let t = res["evaluation"]["total_tests"].as_u64().unwrap_or(0);
+                let p = u32::try_from(res["evaluation"]["passed_tests"].as_u64().unwrap_or(0))
+                    .unwrap_or(0);
+                let t = u32::try_from(res["evaluation"]["total_tests"].as_u64().unwrap_or(0))
+                    .unwrap_or(0);
+                let dur = res["evaluation"]["duration_ms"].as_u64().unwrap_or(0);
+                let sub_id = res["submission"]["submission_id"]
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .unwrap_or_else(Uuid::new_v4);
+                let content_digest = res["submission"]["content_digest"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let summary = res["evaluation"]["candidate_visible_summary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let code_diff = rt
+                    .compute_workspace_code_diff(ws.workspace_id, &ver)
+                    .await
+                    .unwrap_or_else(|_| serde_json::json!({ "modified_files": [] }));
                 let score = format!("{p}/{t}");
-                let _ = inv_repo
-                    .mark_submitted(ws.workspace_id, &score, chrono::Utc::now())
-                    .await;
+                let now = chrono::Utc::now();
+                let _ = inv_repo.mark_submitted(ws.workspace_id, &score, now).await;
                 if let Ok(Some(inv)) = inv_repo.find_invite_by_workspace(ws.workspace_id).await {
+                    let _ = inv_repo
+                        .record_submission_report(&SubmissionDossierRecord {
+                            submission_id: sub_id,
+                            invite_id: Some(inv.invite_id),
+                            organization_id: inv.organization_id,
+                            workspace_id: ws.workspace_id,
+                            session_id: ws.session_id,
+                            candidate_id: ws.candidate_id,
+                            content_digest,
+                            passed_tests: p,
+                            total_tests: t,
+                            duration_ms: dur,
+                            candidate_visible_summary: summary,
+                            hidden_report_json: res["evaluation"].clone(),
+                            code_diff_json: code_diff,
+                            submitted_at: now,
+                        })
+                        .await;
                     let _ = inv_repo
                         .record_monitoring_event(&MonitoringEvent {
                             event_id: Uuid::new_v4(),
@@ -1822,7 +1896,7 @@ async fn finalize_workspace(
                             workspace_id: Some(ws.workspace_id),
                             event_type: "submit".to_string(),
                             detail: format!("Assessment submitted ({score} hidden tests passed)"),
-                            created_at: chrono::Utc::now(),
+                            created_at: now,
                         })
                         .await;
                 }
@@ -2069,6 +2143,76 @@ async fn list_invite_events(
         Ok(list) => (StatusCode::OK, Json(list)).into_response(),
         Err(e) => map_app_error(e.into(), &req_id),
     }
+}
+
+async fn get_invite_dossier(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(invite_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    if let Err(e) = auth.require_recruiter(auth.organization_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    let Some(inv_repo) = &state.invites else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "INVITES_DISABLED",
+            "invite persistence store not configured",
+            false,
+            &req_id,
+        );
+    };
+    let invite = match inv_repo.get_invite(invite_id).await {
+        Ok(Some(i)) if i.organization_id == auth.organization_id => i,
+        Ok(Some(_)) | Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "invite not found",
+                false,
+                &req_id,
+            );
+        }
+        Err(e) => return map_app_error(e.into(), &req_id),
+    };
+
+    let events = inv_repo
+        .list_monitoring_events(invite_id, auth.organization_id)
+        .await
+        .unwrap_or_default();
+    let ai_logs = inv_repo
+        .list_ai_audits_for_invite(invite_id, auth.organization_id)
+        .await
+        .unwrap_or_default();
+    let submissions = inv_repo
+        .list_submissions_for_invite(invite_id, auth.organization_id)
+        .await
+        .unwrap_or_default();
+
+    let mut live_code_diff = None;
+    if let (Some(ws_id), Some(rt)) = (invite.workspace_id, &state.runtime)
+        && let Ok(ver) = state
+            .control_plane
+            .get_assessment_version(&auth, auth.organization_id, invite.assessment_version_id)
+            .await
+        && let Ok(diff) = rt.compute_workspace_code_diff(ws_id, &ver).await
+    {
+        live_code_diff = Some(diff);
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "invite": invite,
+            "events": events,
+            "ai_logs": ai_logs,
+            "submissions": submissions,
+            "live_code_diff": live_code_diff,
+        })),
+    )
+        .into_response()
 }
 
 async fn reset_invite_session(
@@ -3385,6 +3529,29 @@ mod tests {
             let map = self.invites.lock().unwrap();
             let inv = map.get(&invite_id).unwrap().clone();
             Ok((inv, None))
+        }
+        async fn record_submission_report(
+            &self,
+            _record: &SubmissionDossierRecord,
+        ) -> Result<(), PortError> {
+            Ok(())
+        }
+        async fn list_submissions_for_invite(
+            &self,
+            _invite_id: Uuid,
+            _organization_id: OrganizationId,
+        ) -> Result<Vec<SubmissionDossierRecord>, PortError> {
+            Ok(Vec::new())
+        }
+        async fn record_ai_audit_log(&self, _entry: &AiAuditLogRecord) -> Result<(), PortError> {
+            Ok(())
+        }
+        async fn list_ai_audits_for_invite(
+            &self,
+            _invite_id: Uuid,
+            _organization_id: OrganizationId,
+        ) -> Result<Vec<AiAuditLogRecord>, PortError> {
+            Ok(Vec::new())
         }
     }
 

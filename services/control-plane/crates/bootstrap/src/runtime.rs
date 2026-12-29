@@ -1518,6 +1518,92 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         )?;
         Ok(self.build_runtime_info(&fresh_entry))
     }
+
+    async fn compute_workspace_code_diff(
+        &self,
+        workspace_id: WorkspaceId,
+        ver: &AssessmentVersion,
+    ) -> Result<serde_json::Value, ApplicationError> {
+        let safe_name = sanitize_digest(ver.repository_digest.as_str());
+        let base_dir = self.data_root.join("base-repos").join(&safe_name);
+        let ws_dir = self
+            .data_root
+            .join("workspaces")
+            .join(workspace_id.to_string());
+
+        let base_files: HashMap<String, String> = if base_dir.exists() {
+            list_relative_files(&base_dir)
+                .into_iter()
+                .filter(|p| {
+                    p != ".ws_meta.json" && !p.starts_with("data/") && !p.ends_with(".sqlite")
+                })
+                .filter_map(|p| fs::read_to_string(base_dir.join(&p)).ok().map(|c| (p, c)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let curr_files: HashMap<String, String> = if ws_dir.exists() {
+            list_relative_files(&ws_dir)
+                .into_iter()
+                .filter(|p| {
+                    p != ".ws_meta.json" && !p.starts_with("data/") && !p.ends_with(".sqlite")
+                })
+                .filter_map(|p| fs::read_to_string(ws_dir.join(&p)).ok().map(|c| (p, c)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let mut all_paths: Vec<String> = base_files
+            .keys()
+            .chain(curr_files.keys())
+            .cloned()
+            .collect();
+        all_paths.sort();
+        all_paths.dedup();
+
+        let mut modified_files = Vec::new();
+        let mut unchanged_count = 0usize;
+
+        for rel in all_paths {
+            match (base_files.get(&rel), curr_files.get(&rel)) {
+                (Some(starter), Some(current)) if starter == current => {
+                    unchanged_count += 1;
+                }
+                (Some(starter), Some(current)) => {
+                    modified_files.push(serde_json::json!({
+                        "relative_path": rel,
+                        "status": "modified",
+                        "starter_content": starter,
+                        "current_content": current,
+                    }));
+                }
+                (None, Some(current)) => {
+                    modified_files.push(serde_json::json!({
+                        "relative_path": rel,
+                        "status": "added",
+                        "starter_content": "",
+                        "current_content": current,
+                    }));
+                }
+                (Some(starter), None) => {
+                    modified_files.push(serde_json::json!({
+                        "relative_path": rel,
+                        "status": "deleted",
+                        "starter_content": starter,
+                        "current_content": "",
+                    }));
+                }
+                (None, None) => {}
+            }
+        }
+
+        Ok(serde_json::json!({
+            "modified_files": modified_files,
+            "unchanged_count": unchanged_count,
+        }))
+    }
 }
 
 fn sanitize_digest(digest: &str) -> String {

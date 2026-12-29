@@ -4,6 +4,7 @@ import {
   type AssessmentDto,
   type AssessmentLifecycleState,
   type AssessmentVersionDto,
+  type CandidateDossierResponse,
   type CandidateInvite,
   type DemoBootstrapResponse,
   type MonitoringEvent,
@@ -83,6 +84,8 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     invite: CandidateInvite;
     events: MonitoringEvent[];
   } | null>(null);
+  const [selectedDossier, setSelectedDossier] = useState<CandidateDossierResponse | null>(null);
+  const [dossierTab, setDossierTab] = useState<"overview" | "diff" | "ai" | "events">("overview");
 
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -398,6 +401,24 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
       setSelectedInviteEvents({ invite, events });
     } catch (e) {
       setErrorMsg((e as Error).message);
+    }
+  };
+
+  const handleViewDossier = async (invite: CandidateInvite) => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const dossier = await client.request<CandidateDossierResponse>(
+        `/v1/invites/${invite.invite_id}/dossier`,
+        { token: RECRUITER_TOKEN },
+      );
+      setSelectedDossier(dossier);
+      setDossierTab("overview");
+      setSelectedInviteEvents(null);
+    } catch (e) {
+      setErrorMsg((e as Error).message);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -1136,6 +1157,14 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                             <div style={{ display: "flex", gap: "6px" }}>
                               <button
                                 type="button"
+                                className="rc-btn rc-btn-blue"
+                                style={{ padding: "4px 9px", fontSize: "11.5px" }}
+                                onClick={() => void handleViewDossier(inv)}
+                              >
+                                Dossier
+                              </button>
+                              <button
+                                type="button"
                                 className="rc-btn"
                                 style={{ padding: "4px 9px", fontSize: "11.5px" }}
                                 onClick={() => void handleViewEvents(inv)}
@@ -1166,6 +1195,266 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
               </div>
             )}
           </section>
+
+          {selectedDossier && (
+            <section className="rc-card">
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  marginBottom: "12px",
+                  flexWrap: "wrap",
+                  gap: "10px",
+                }}
+              >
+                <div>
+                  <h3 style={{ margin: 0, fontSize: "15px" }}>
+                    Candidate Dossier — {selectedDossier.invite.candidate_name} (
+                    {selectedDossier.invite.candidate_email})
+                  </h3>
+                  <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "3px" }}>
+                    Code: <code>{selectedDossier.invite.invite_code}</code> • Status:{" "}
+                    <strong>{selectedDossier.invite.status}</strong> • Score:{" "}
+                    <strong>{selectedDossier.invite.submission_score ?? "Pending"}</strong>
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                  {(
+                    [
+                      ["overview", "Overview & Grading"],
+                      [
+                        "diff",
+                        `Code Diff (${(selectedDossier.submissions[0]?.code_diff_json?.modified_files ?? selectedDossier.live_code_diff?.modified_files ?? []).length})`,
+                      ],
+                      ["ai", `AI Audit (${selectedDossier.ai_logs.length})`],
+                      ["events", `Events (${selectedDossier.events.length})`],
+                    ] as const
+                  ).map(([tabId, label]) => (
+                    <button
+                      key={tabId}
+                      type="button"
+                      className={`rc-btn ${dossierTab === tabId ? "rc-btn-blue" : ""}`}
+                      style={{ padding: "4px 10px", fontSize: "11.5px" }}
+                      onClick={() => setDossierTab(tabId)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="rc-btn"
+                    style={{ padding: "4px 10px", fontSize: "11.5px" }}
+                    onClick={() => setSelectedDossier(null)}
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+
+              {dossierTab === "overview" && (
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
+                  <div
+                    style={{
+                      background: "#0b0f18",
+                      border: "1px solid var(--border)",
+                      borderRadius: "8px",
+                      padding: "12px",
+                      fontSize: "12.5px",
+                      lineHeight: 1.7,
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, marginBottom: "6px" }}>Proctoring & Policy</div>
+                    <div>
+                      AI Mode:{" "}
+                      <strong>{effectivePolicyAiMode(selectedDossier.invite.monitoring_policy)}</strong>
+                    </div>
+                    <div>
+                      Tab Switches: <strong>{selectedDossier.invite.tab_switch_count}</strong> /{" "}
+                      {selectedDossier.invite.monitoring_policy.max_tab_switches} (auto-lock:{" "}
+                      {(selectedDossier.invite.monitoring_policy.auto_lock_on_tab_limit ?? true)
+                        ? "on"
+                        : "off"}
+                      )
+                    </div>
+                    <div>
+                      Paste Events: <strong>{selectedDossier.invite.paste_event_count}</strong> •
+                      Resets: <strong>{selectedDossier.invite.reset_count}</strong>
+                    </div>
+                    <div>
+                      Public Tests:{" "}
+                      <strong>
+                        {selectedDossier.invite.last_test_passed}/
+                        {selectedDossier.invite.last_test_total}
+                      </strong>
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      background: "#0b0f18",
+                      border: "1px solid var(--border)",
+                      borderRadius: "8px",
+                      padding: "12px",
+                      fontSize: "12.5px",
+                      lineHeight: 1.6,
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, marginBottom: "6px" }}>
+                      Persisted Submission Evaluations ({selectedDossier.submissions.length})
+                    </div>
+                    {selectedDossier.submissions.length === 0 ? (
+                      <div style={{ color: "var(--text-muted)" }}>
+                        No finalized submission persisted yet.
+                      </div>
+                    ) : (
+                      selectedDossier.submissions.map((sub) => (
+                        <div
+                          key={sub.submission_id}
+                          style={{
+                            borderTop: "1px solid var(--border)",
+                            paddingTop: "6px",
+                            marginTop: "6px",
+                          }}
+                        >
+                          <div>
+                            <strong>
+                              {sub.passed_tests}/{sub.total_tests} hidden tests passed
+                            </strong>{" "}
+                            ({sub.duration_ms}ms)
+                          </div>
+                          <div style={{ color: "var(--text-muted)", fontSize: "11.5px" }}>
+                            {sub.candidate_visible_summary}
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {dossierTab === "diff" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "10px", maxHeight: "360px", overflowY: "auto" }}>
+                  {(() => {
+                    const mods =
+                      selectedDossier.submissions[0]?.code_diff_json?.modified_files ??
+                      selectedDossier.live_code_diff?.modified_files ??
+                      [];
+                    if (mods.length === 0) {
+                      return (
+                        <div style={{ color: "var(--text-muted)", fontSize: "12.5px" }}>
+                          No code changes detected relative to starter repository yet.
+                        </div>
+                      );
+                    }
+                    return mods.map((diff) => (
+                      <div
+                        key={diff.relative_path}
+                        style={{
+                          background: "#0b0f18",
+                          border: "1px solid var(--border)",
+                          borderRadius: "8px",
+                          padding: "10px",
+                        }}
+                      >
+                        <div style={{ fontWeight: 700, fontSize: "12.5px", marginBottom: "8px" }}>
+                          <code>{diff.relative_path}</code>{" "}
+                          <span style={{ color: "#fbbf24", fontSize: "11px" }}>[{diff.status}]</span>
+                        </div>
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                          <div>
+                            <div style={{ fontSize: "11px", color: "var(--text-muted)", marginBottom: "4px" }}>
+                              Starter
+                            </div>
+                            <pre style={{ margin: 0, maxHeight: "180px", overflow: "auto", fontSize: "11px", background: "#070a10", padding: "8px", borderRadius: "6px" }}>
+                              {diff.starter_content}
+                            </pre>
+                          </div>
+                          <div>
+                            <div style={{ fontSize: "11px", color: "#3fb950", marginBottom: "4px" }}>
+                              Candidate Code
+                            </div>
+                            <pre style={{ margin: 0, maxHeight: "180px", overflow: "auto", fontSize: "11px", background: "#070a10", padding: "8px", borderRadius: "6px" }}>
+                              {diff.current_content}
+                            </pre>
+                          </div>
+                        </div>
+                      </div>
+                    ));
+                  })()}
+                </div>
+              )}
+
+              {dossierTab === "ai" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "8px", maxHeight: "340px", overflowY: "auto" }}>
+                  {selectedDossier.ai_logs.length === 0 ? (
+                    <div style={{ color: "var(--text-muted)", fontSize: "12.5px" }}>
+                      No AI queries recorded for this invite.
+                    </div>
+                  ) : (
+                    selectedDossier.ai_logs.map((item) => (
+                      <div
+                        key={item.audit_id}
+                        style={{
+                          background: "#0b0f18",
+                          border: "1px solid var(--border)",
+                          borderRadius: "8px",
+                          padding: "10px",
+                          fontSize: "12px",
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", color: "var(--text-muted)", marginBottom: "6px", fontSize: "11px" }}>
+                          <span>
+                            Mode: <strong>{item.policy_mode}</strong> • Model: <code>{item.model}</code> •{" "}
+                            {item.total_tokens} tokens
+                          </span>
+                          <span>{new Date(item.created_at).toLocaleString()}</span>
+                        </div>
+                        <div style={{ marginBottom: "6px" }}>
+                          <strong>Q:</strong> {item.question}
+                        </div>
+                        <div style={{ color: "#c9d1d9", whiteSpace: "pre-wrap" }}>
+                          <strong>A:</strong> {item.answer}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {dossierTab === "events" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "5px", maxHeight: "300px", overflowY: "auto" }}>
+                  {selectedDossier.events.length === 0 ? (
+                    <div style={{ color: "var(--text-muted)", fontSize: "12px" }}>No events recorded yet.</div>
+                  ) : (
+                    selectedDossier.events.map((ev) => (
+                      <div
+                        key={ev.event_id}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          padding: "6px 10px",
+                          background: "#0b0f18",
+                          border: "1px solid var(--border)",
+                          borderRadius: "6px",
+                          fontSize: "12px",
+                        }}
+                      >
+                        <span>
+                          <strong style={{ color: ev.event_type === "tab_blur" ? "#f45d5d" : "#60a5fa" }}>
+                            [{ev.event_type}]
+                          </strong>{" "}
+                          {ev.detail}
+                        </span>
+                        <span style={{ color: "var(--text-muted)", fontFamily: "monospace", fontSize: "11px" }}>
+                          {new Date(ev.created_at).toLocaleTimeString()}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </section>
+          )}
 
           {selectedInviteEvents && (
             <section className="rc-card">

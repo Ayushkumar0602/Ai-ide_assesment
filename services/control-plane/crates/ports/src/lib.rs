@@ -230,6 +230,40 @@ pub struct MonitoringEvent {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmissionDossierRecord {
+    pub submission_id: Uuid,
+    pub invite_id: Option<Uuid>,
+    pub organization_id: OrganizationId,
+    pub workspace_id: WorkspaceId,
+    pub session_id: SessionId,
+    pub candidate_id: CandidateId,
+    pub content_digest: String,
+    pub passed_tests: u32,
+    pub total_tests: u32,
+    pub duration_ms: u64,
+    pub candidate_visible_summary: String,
+    pub hidden_report_json: serde_json::Value,
+    pub code_diff_json: serde_json::Value,
+    pub submitted_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiAuditLogRecord {
+    pub audit_id: Uuid,
+    pub invite_id: Option<Uuid>,
+    pub organization_id: OrganizationId,
+    pub workspace_id: WorkspaceId,
+    pub candidate_id: CandidateId,
+    pub policy_mode: String,
+    pub model: String,
+    pub question: String,
+    pub answer: String,
+    pub proposed_edits_json: serde_json::Value,
+    pub total_tokens: u32,
+    pub created_at: DateTime<Utc>,
+}
+
 #[async_trait]
 pub trait InviteMonitoringRepository: Send + Sync {
     async fn create_invite(&self, invite: &CandidateInvite) -> Result<(), PortError>;
@@ -289,4 +323,19 @@ pub trait InviteMonitoringRepository: Send + Sync {
         organization_id: OrganizationId,
         now: DateTime<Utc>,
     ) -> Result<(CandidateInvite, Option<WorkspaceId>), PortError>;
+    async fn record_submission_report(
+        &self,
+        record: &SubmissionDossierRecord,
+    ) -> Result<(), PortError>;
+    async fn list_submissions_for_invite(
+        &self,
+        invite_id: Uuid,
+        organization_id: OrganizationId,
+    ) -> Result<Vec<SubmissionDossierRecord>, PortError>;
+    async fn record_ai_audit_log(&self, entry: &AiAuditLogRecord) -> Result<(), PortError>;
+    async fn list_ai_audits_for_invite(
+        &self,
+        invite_id: Uuid,
+        organization_id: OrganizationId,
+    ) -> Result<Vec<AiAuditLogRecord>, PortError>;
 }
