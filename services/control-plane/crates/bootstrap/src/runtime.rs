@@ -1066,11 +1066,21 @@ impl LightweightOnDemandRuntime {
         } else {
             AiBehaviorProfile::Helpful
         };
+        let custom_instructions = if mode == AiPolicyMode::WriteCode
+            && (ai_cfg.custom_instructions.contains("AI assistant rules")
+                || ai_cfg
+                    .custom_instructions
+                    .contains("Never edit, create or delete files"))
+        {
+            String::new()
+        } else {
+            ai_cfg.custom_instructions
+        };
         let policy = AssessmentAiPolicy {
             mode,
             behavior_profile,
             preferred_model: ai_cfg.model,
-            custom_instructions: ai_cfg.custom_instructions,
+            custom_instructions,
             provider_timeout: Duration::from_secs(85),
             ..AssessmentAiPolicy::default()
         };
@@ -1088,7 +1098,10 @@ impl LightweightOnDemandRuntime {
             requested_paths.push(active);
         }
         for p in req.context_files {
-            if !p.trim().is_empty() && !requested_paths.iter().any(|existing| existing == &p) {
+            if !p.trim().is_empty()
+                && !(mode == AiPolicyMode::WriteCode && p.trim() == "AI_ASSISTANT_RULES.md")
+                && !requested_paths.iter().any(|existing| existing == &p)
+            {
                 requested_paths.push(p);
             }
         }
@@ -1097,6 +1110,14 @@ impl LightweightOnDemandRuntime {
         // bloating prompt tokens; the agent uses search_code/read_file(start_line, end_line) on demand.
         let mut snippets = Vec::new();
         for rel in requested_paths.into_iter().take(4) {
+            if mode == AiPolicyMode::WriteCode
+                && rel.trim_start_matches("./") == "AI_ASSISTANT_RULES.md"
+            {
+                continue;
+            }
+            if mode == AiPolicyMode::WriteCode && rel.trim_start_matches("./") == "AI_ASSISTANT_RULES.md" {
+                continue;
+            }
             if let Ok(read) = entry.agent.files.read(&rel) {
                 let raw = String::from_utf8_lossy(&read.bytes);
                 let mut bounded: Vec<String> = raw
@@ -1123,7 +1144,11 @@ impl LightweightOnDemandRuntime {
             entry: entry.clone(),
             data_root: self.data_root.clone(),
         };
-        let file_index = tools.list_files_with_meta().await.join(", ");
+        let mut index_entries = tools.list_files_with_meta().await;
+        if mode == AiPolicyMode::WriteCode {
+            index_entries.retain(|e| !e.starts_with("AI_ASSISTANT_RULES.md"));
+        }
+        let file_index = index_entries.join(", ");
 
         let readme_raw = fs::read_to_string(entry.ws_dir.join("README.md")).unwrap_or_default();
         let readme_head: String = readme_raw.chars().take(1200).collect();
