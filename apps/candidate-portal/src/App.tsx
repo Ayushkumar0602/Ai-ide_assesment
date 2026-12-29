@@ -11,12 +11,14 @@ import {
   type AiQuestionResponse,
   type CandidateInvite,
   type DemoBootstrapResponse,
+  type HiddenEvaluationResponse,
   type MonitoringPolicy,
   type TestRunOutput,
   type WorkspaceFileContent,
   type WorkspaceFileEntry,
   type WorkspaceLifecycleState,
   type WorkspaceRuntimeInfo,
+  type WorkspaceSearchMatch,
   type WorkspaceTestCaseView,
   type WorkspaceTestCasesResponse,
 } from "@platform/api-client";
@@ -426,6 +428,16 @@ function resolveAiMode(policy: MonitoringPolicy): "disabled" | "read_only" | "wr
   return "read_only";
 }
 
+function computeRemainingSeconds(inv: CandidateInvite | null): number {
+  if (!inv) return 3600;
+  const total = Math.max(1, inv.duration_minutes || 60) * 60;
+  if (!inv.started_at) return total;
+  const startedMs = new Date(inv.started_at).getTime();
+  if (Number.isNaN(startedMs)) return total;
+  const elapsed = Math.floor((Date.now() - startedMs) / 1000);
+  return Math.max(0, total - Math.max(0, elapsed));
+}
+
 export function CandidateShell(_props: CandidateShellProps) {
   const [stage, setStage] = useState<PortalStage>("login");
   const [inviteCodeInput, setInviteCodeInput] = useState("");
@@ -491,19 +503,35 @@ export function CandidateShell(_props: CandidateShellProps) {
   ]);
 
   const [submission, setSubmission] = useState<SubmissionResult | null>(null);
+  const [hiddenCheck, setHiddenCheck] = useState<HiddenEvaluationResponse["evaluation"] | null>(
+    null,
+  );
+  const [remoteSearchMatches, setRemoteSearchMatches] = useState<WorkspaceSearchMatch[]>([]);
   const buffersRef = useRef(buffers);
   buffersRef.current = buffers;
   const lastBlurAtRef = useRef<number>(0);
+  const autoSaveTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const tokenRef = useRef<string | null>(token);
+  tokenRef.current = token;
+  const workspaceIdRef = useRef<string | null>(workspaceId);
+  workspaceIdRef.current = workspaceId;
 
   const policy = invite?.monitoring_policy ?? DEFAULT_POLICY;
 
   useEffect(() => {
     if (stage !== "ide") return;
+    if (invite?.started_at) {
+      setSecondsLeft(computeRemainingSeconds(invite));
+      const timer = setInterval(() => {
+        setSecondsLeft(computeRemainingSeconds(invite));
+      }, 1000);
+      return () => clearInterval(timer);
+    }
     const timer = setInterval(() => {
       setSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
     }, 1000);
     return () => clearInterval(timer);
-  }, [stage]);
+  }, [stage, invite]);
 
   // Monitoring & Proctoring Hooks while test IDE session is active
   const sendMonitoringEvent = useCallback(
@@ -716,6 +744,32 @@ export function CandidateShell(_props: CandidateShellProps) {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const qInvite = params.get("invite");
+
+    const saved = sessionStorage.getItem("candidate_session");
+    if (saved) {
+      try {
+        const parsed = JSON.parse(saved) as {
+          bearer_token: string;
+          invite: CandidateInvite;
+        };
+        const matchesQuery =
+          !qInvite ||
+          parsed.invite.invite_code.toUpperCase() === qInvite.trim().toUpperCase();
+        if (matchesQuery && parsed.invite.workspace_id) {
+          setInvite(parsed.invite);
+          setSecondsLeft(computeRemainingSeconds(parsed.invite));
+          setStage(parsed.invite.status === "STARTED" ? "ide" : "lobby");
+          void loadWorkspaceData(parsed.invite.workspace_id, parsed.bearer_token).catch(() => {
+            sessionStorage.removeItem("candidate_session");
+            setStage("login");
+          });
+          return;
+        }
+      } catch {
+        sessionStorage.removeItem("candidate_session");
+      }
+    }
+
     if (qInvite) {
       setInviteCodeInput(qInvite.toUpperCase());
       void client
@@ -732,25 +786,6 @@ export function CandidateShell(_props: CandidateShellProps) {
     if (qWs && qTok) {
       setStage("ide");
       void loadWorkspaceData(qWs, qTok);
-      return;
-    }
-
-    const saved = sessionStorage.getItem("candidate_session");
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved) as {
-          bearer_token: string;
-          invite: CandidateInvite;
-        };
-        if (parsed.invite.workspace_id) {
-          setInvite(parsed.invite);
-          setSecondsLeft((parsed.invite.duration_minutes || 60) * 60);
-          setStage(parsed.invite.status === "STARTED" ? "ide" : "lobby");
-          void loadWorkspaceData(parsed.invite.workspace_id, parsed.bearer_token);
-        }
-      } catch {
-        sessionStorage.removeItem("candidate_session");
-      }
     }
   }, [loadWorkspaceData]);
 
@@ -763,6 +798,7 @@ export function CandidateShell(_props: CandidateShellProps) {
     setLoading(true);
     setError(null);
     setSubmission(null);
+    setHiddenCheck(null);
     setBuffers({});
     try {
       const res = await client.request<{
@@ -777,7 +813,7 @@ export function CandidateShell(_props: CandidateShellProps) {
         }),
       });
       setInvite(res.invite);
-      setSecondsLeft((res.invite.duration_minutes || 60) * 60);
+      setSecondsLeft(computeRemainingSeconds(res.invite));
       sessionStorage.setItem(
         "candidate_session",
         JSON.stringify({ bearer_token: res.bearer_token, invite: res.invite }),
@@ -806,6 +842,7 @@ export function CandidateShell(_props: CandidateShellProps) {
         { method: "POST", token },
       );
       setInvite(updated);
+      setSecondsLeft(computeRemainingSeconds(updated));
       sessionStorage.setItem(
         "candidate_session",
         JSON.stringify({ bearer_token: token, invite: updated }),
@@ -904,6 +941,7 @@ export function CandidateShell(_props: CandidateShellProps) {
           initialContent: prev[relPath]?.initialContent ?? updated.content,
           revision: updated.revision,
           sha256: updated.sha256,
+          readonly: prev[relPath]?.readonly ?? updated.readonly,
         },
       }));
       setFiles((prev) =>
@@ -918,6 +956,69 @@ export function CandidateShell(_props: CandidateShellProps) {
     },
     [token, workspaceId],
   );
+
+  const scheduleAutoSave = useCallback(
+    (relPath: string) => {
+      const existingTimer = autoSaveTimersRef.current[relPath];
+      if (existingTimer) clearTimeout(existingTimer);
+      setSaveNotice("Saving...");
+      autoSaveTimersRef.current[relPath] = setTimeout(() => {
+        void saveFileBuffer(relPath).catch((e) => setError((e as Error).message));
+      }, 700);
+    },
+    [saveFileBuffer],
+  );
+
+  // Flush dirty buffers reliably on tab refresh or navigation away
+  useEffect(() => {
+    const flushKeepalive = () => {
+      const ws = workspaceIdRef.current;
+      const tok = tokenRef.current;
+      if (!ws || !tok) return;
+      for (const [relPath, buf] of Object.entries(buffersRef.current)) {
+        if (buf.content !== buf.savedContent && !buf.readonly) {
+          void fetch(`${API_BASE}/v1/workspaces/${ws}/files/write`, {
+            method: "PUT",
+            keepalive: true,
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${tok}`,
+            },
+            body: JSON.stringify({
+              relative_path: relPath,
+              content: buf.content,
+              expected_revision: buf.revision,
+            }),
+          });
+        }
+      }
+    };
+    window.addEventListener("pagehide", flushKeepalive);
+    window.addEventListener("beforeunload", flushKeepalive);
+    return () => {
+      window.removeEventListener("pagehide", flushKeepalive);
+      window.removeEventListener("beforeunload", flushKeepalive);
+    };
+  }, []);
+
+  // Backend workspace search for large repositories
+  useEffect(() => {
+    const q = contentSearchQuery.trim();
+    if (!q || !workspaceId || !token || leftTab !== "search") {
+      setRemoteSearchMatches([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void client
+        .request<WorkspaceSearchMatch[]>(
+          `/v1/workspaces/${workspaceId}/search?q=${encodeURIComponent(q)}`,
+          { token },
+        )
+        .then(setRemoteSearchMatches)
+        .catch(() => {});
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [contentSearchQuery, leftTab, token, workspaceId]);
 
   const flushAllDirtyFiles = useCallback(async () => {
     const entries = Object.entries(buffersRef.current);
@@ -1095,9 +1196,35 @@ export function CandidateShell(_props: CandidateShellProps) {
     }
   };
 
-  const handleSubmit = async () => {
+  const handleCheckHiddenTests = async () => {
     if (!workspaceId || !token) return;
-    setBusyAction("Evaluating submission...");
+    setBusyAction("Running hidden test cases...");
+    setError(null);
+    try {
+      await flushAllDirtyFiles();
+      const res = await client.request<HiddenEvaluationResponse>(
+        `/v1/workspaces/${workspaceId}/evaluate`,
+        { method: "POST", token },
+      );
+      setHiddenCheck(res.evaluation);
+      setRightTab("tests");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleFinalSubmit = async () => {
+    if (!workspaceId || !token) return;
+    if (
+      !window.confirm(
+        "Final Submit will close your assessment, lock all editing/terminal access, and record your final grade. Continue?",
+      )
+    ) {
+      return;
+    }
+    setBusyAction("Closing & evaluating final submission...");
     setError(null);
     try {
       await flushAllDirtyFiles();
@@ -1112,6 +1239,14 @@ export function CandidateShell(_props: CandidateShellProps) {
       );
       setSubmission(res);
       setWorkspaceState("FROZEN");
+      if (invite) {
+        const closedInvite = { ...invite, status: "SUBMITTED" };
+        setInvite(closedInvite);
+        sessionStorage.setItem(
+          "candidate_session",
+          JSON.stringify({ bearer_token: token, invite: closedInvite }),
+        );
+      }
       setRuntime((prev) =>
         prev
           ? {
@@ -1160,16 +1295,27 @@ export function CandidateShell(_props: CandidateShellProps) {
     const q = contentSearchQuery.trim().toLowerCase();
     if (!q) return [];
     const results: Array<{ path: string; line: number; text: string }> = [];
+    const seen = new Set<string>();
     for (const [path, buf] of Object.entries(buffers)) {
       const lines = buf.content.split("\n");
       lines.forEach((ln, idx) => {
-        if (ln.toLowerCase().includes(q) && results.length < 40) {
+        if (ln.toLowerCase().includes(q) && results.length < 60) {
+          const k = `${path}:${idx + 1}`;
+          seen.add(k);
           results.push({ path, line: idx + 1, text: ln.trim() });
         }
       });
     }
+    for (const r of remoteSearchMatches) {
+      if (results.length >= 60) break;
+      const k = `${r.path}:${r.line}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        results.push(r);
+      }
+    }
     return results;
-  }, [buffers, contentSearchQuery]);
+  }, [buffers, contentSearchQuery, remoteSearchMatches]);
 
   const changedFiles = useMemo(() => {
     return Object.entries(buffers)
@@ -1709,9 +1855,26 @@ export function CandidateShell(_props: CandidateShellProps) {
             className="ide-btn ide-btn-blue"
             style={{ height: "26px", padding: "0 11px" }}
             disabled={Boolean(busyAction) || workspaceState === "FROZEN"}
-            onClick={handleSubmit}
+            onClick={() => void handleCheckHiddenTests()}
+            title="Test your code against all hidden test cases without closing the test"
           >
             Submit
+          </button>
+
+          <button
+            type="button"
+            className="ide-btn"
+            style={{
+              height: "26px",
+              padding: "0 10px",
+              borderColor: "rgba(30,169,82,0.55)",
+              color: "#3fb950",
+            }}
+            disabled={Boolean(busyAction) || workspaceState === "FROZEN"}
+            onClick={() => void handleFinalSubmit()}
+            title="Permanently finalize and close your assessment"
+          >
+            Finish Test
           </button>
 
           <span
@@ -1760,6 +1923,39 @@ export function CandidateShell(_props: CandidateShellProps) {
             type="button"
             onClick={() => setError(null)}
             style={{ background: "none", border: "none", color: "#ffb4a9", cursor: "pointer" }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {hiddenCheck && !submission && (
+        <div
+          style={{
+            padding: "7px 14px",
+            background:
+              hiddenCheck.passed_tests === hiddenCheck.total_tests
+                ? "rgba(30,169,82,0.16)"
+                : "rgba(79,156,249,0.14)",
+            borderBottom: "1px solid var(--border)",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            fontSize: "12px",
+          }}
+        >
+          <span>
+            <strong>Hidden Test Check:</strong>{" "}
+            {hiddenCheck.passed_tests}/{hiddenCheck.total_tests} hidden tests passed (
+            {hiddenCheck.duration_ms}ms) — {hiddenCheck.candidate_visible_summary}{" "}
+            <span style={{ color: "#9aa4b2" }}>
+              Assessment remains open; click <strong>Finish Test</strong> when ready to close.
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setHiddenCheck(null)}
+            style={{ background: "none", border: "none", color: "#9aa4b2", cursor: "pointer" }}
           >
             Dismiss
           </button>
@@ -1928,6 +2124,22 @@ export function CandidateShell(_props: CandidateShellProps) {
                         ? "SEARCH"
                         : "CHANGES"}
                 </span>
+                {leftTab === "files" && workspaceId && token && (
+                  <button
+                    type="button"
+                    onClick={() => void loadWorkspaceData(workspaceId, token)}
+                    title="Sync files with workspace disk"
+                    style={{
+                      background: "none",
+                      border: "none",
+                      color: "#8b949e",
+                      cursor: "pointer",
+                      fontSize: "12px",
+                    }}
+                  >
+                    ↻
+                  </button>
+                )}
               </div>
 
               {leftTab === "description" && (
@@ -2257,6 +2469,7 @@ export function CandidateShell(_props: CandidateShellProps) {
                     if (!curr) return prev;
                     return { ...prev, [activeFile]: { ...curr, content: next } };
                   });
+                  scheduleAutoSave(activeFile);
                 }}
                 onMount={(editor) => {
                   editor.onDidChangeCursorPosition((e) => {
@@ -3009,12 +3222,34 @@ export function CandidateShell(_props: CandidateShellProps) {
                   padding: "9px 11px",
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
                   <span style={{ fontSize: "12px", fontWeight: 600, color: "#d2a8ff" }}>
                     🔒 Hidden Test Cases ({hiddenTestCount})
                   </span>
-                  <span style={{ fontSize: "10.5px", color: "#8b949e" }}>Evaluated on Submit</span>
+                  <button
+                    type="button"
+                    className="ide-btn ide-btn-blue"
+                    style={{ padding: "2px 8px", fontSize: "11px" }}
+                    disabled={Boolean(busyAction) || workspaceState === "FROZEN"}
+                    onClick={() => void handleCheckHiddenTests()}
+                  >
+                    Test Hidden Cases
+                  </button>
                 </div>
+                {hiddenCheck && (
+                  <div
+                    style={{
+                      marginTop: "6px",
+                      fontSize: "11.5px",
+                      color:
+                        hiddenCheck.passed_tests === hiddenCheck.total_tests
+                          ? "#27d96b"
+                          : "#fbbf24",
+                    }}
+                  >
+                    Last check: {hiddenCheck.passed_tests}/{hiddenCheck.total_tests} hidden tests passed ({hiddenCheck.duration_ms}ms)
+                  </div>
+                )}
               </div>
 
               {lastRunOutput && (

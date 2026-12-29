@@ -67,6 +67,26 @@ export interface AssessmentVersionDto {
   immutable: boolean;
 }
 
+export interface WorkspaceSearchMatch {
+  path: string;
+  line: number;
+  text: string;
+}
+
+export interface HiddenEvaluationResponse {
+  closed: boolean;
+  evaluation: {
+    submission_id: string;
+    state: string;
+    exit_code: number | null;
+    passed_tests: number;
+    total_tests: number;
+    duration_ms: number;
+    grader_version: string;
+    candidate_visible_summary: string;
+  };
+}
+
 export interface WorkspaceRuntimeInfo {
   workspace_id: string;
   ide_gateway_url: string;

@@ -19,8 +19,8 @@ use chrono::{Duration as ChronoDuration, Utc};
 use control_plane_api_http::{
     AiProposedEditDto, AiQuestionRequest, AiQuestionResponse, AnalyzeRepoRequest,
     InteractiveRuntimePort, TestRunOutput, WorkspaceFileContent, WorkspaceFileEntry,
-    WorkspacePtySession, WorkspaceRuntimeInfo, WorkspaceTestCaseView, WorkspaceTestCasesResponse,
-    WriteWorkspaceFileRequest,
+    WorkspacePtySession, WorkspaceRuntimeInfo, WorkspaceSearchMatch, WorkspaceTestCaseView,
+    WorkspaceTestCasesResponse, WriteWorkspaceFileRequest,
 };
 use control_plane_application::ApplicationError;
 use control_plane_domain::{AssessmentVersion, DomainError, WorkspaceMetadata};
@@ -377,6 +377,9 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
                 output.status.code()
             )
         };
+
+        restore_writable_permissions(&grading_dir);
+        let _ = fs::remove_dir_all(&grading_dir);
 
         Ok(EvaluationRun {
             submission_id: submission.submission_id,
@@ -1648,6 +1651,81 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             "modified_files": modified_files,
             "unchanged_count": unchanged_count,
         }))
+    }
+
+    async fn evaluate_hidden(
+        &self,
+        _auth: &AuthContext,
+        ws: &WorkspaceMetadata,
+        ver: &AssessmentVersion,
+    ) -> Result<serde_json::Value, ApplicationError> {
+        let entry = self.ensure_workspace_entry(
+            ws.workspace_id,
+            Some(ws.organization_id),
+            Some(ws.candidate_id),
+            None,
+            None,
+        )?;
+        let temp_sub = SubmissionRecord {
+            submission_id: platform_types::SubmissionId::new_v4(),
+            organization_id: ws.organization_id,
+            candidate_id: ws.candidate_id,
+            session_id: ws.session_id,
+            workspace_id: ws.workspace_id,
+            assessment_version_id: ws.assessment_version_id,
+            repository_digest: ver.repository_digest.clone(),
+            final_high_water_mark: entry.op_seq.load(Ordering::SeqCst),
+            content_digest: ver.repository_digest.clone(),
+            idempotency_key: IdempotencyKey::parse(format!("check-{}", Uuid::new_v4()))
+                .unwrap_or_else(|_| unreachable!()),
+            immutable: false,
+            created_at: Utc::now(),
+        };
+        let grader = IsolatedHiddenGrader {
+            data_root: self.data_root.clone(),
+        };
+        let eval = grader
+            .run_hidden_tests(&temp_sub, &ver.repository_digest, Duration::from_secs(30))
+            .await
+            .map_err(ApplicationError::Infrastructure)?;
+
+        Ok(serde_json::json!({
+            "closed": false,
+            "evaluation": eval,
+        }))
+    }
+
+    async fn search_workspace_files(
+        &self,
+        workspace_id: WorkspaceId,
+        query: &str,
+    ) -> Result<Vec<WorkspaceSearchMatch>, ApplicationError> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
+        let mut hits = Vec::new();
+        for rel in list_relative_files(&entry.ws_dir) {
+            if hits.len() >= 60 {
+                break;
+            }
+            if let Ok(text) = fs::read_to_string(entry.ws_dir.join(&rel)) {
+                for (idx, line) in text.lines().enumerate() {
+                    if line.to_ascii_lowercase().contains(&q) {
+                        hits.push(WorkspaceSearchMatch {
+                            path: rel.clone(),
+                            line: idx + 1,
+                            text: line.trim().to_string(),
+                        });
+                        if hits.len() >= 60 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(hits)
     }
 }
 

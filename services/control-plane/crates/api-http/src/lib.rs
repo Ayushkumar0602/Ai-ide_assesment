@@ -146,6 +146,18 @@ pub struct ReadWorkspaceFileQuery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceSearchMatch {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SearchWorkspaceQuery {
+    pub q: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WriteWorkspaceFileRequest {
     pub relative_path: String,
     pub content: String,
@@ -301,6 +313,19 @@ pub trait InteractiveRuntimePort: Send + Sync {
         version: &AssessmentVersion,
         idempotency_key: IdempotencyKey,
     ) -> Result<serde_json::Value, ApplicationError>;
+
+    async fn evaluate_hidden(
+        &self,
+        auth: &AuthContext,
+        workspace: &WorkspaceMetadata,
+        version: &AssessmentVersion,
+    ) -> Result<serde_json::Value, ApplicationError>;
+
+    async fn search_workspace_files(
+        &self,
+        workspace_id: WorkspaceId,
+        query: &str,
+    ) -> Result<Vec<WorkspaceSearchMatch>, ApplicationError>;
 
     async fn reset_workspace(&self, workspace_id: WorkspaceId) -> Result<(), ApplicationError>;
 
@@ -650,6 +675,14 @@ pub fn build_router(state: ApiState, request_timeout: Duration, max_body_bytes: 
         .route(
             "/v1/workspaces/{workspace_id}/reset-code",
             post(reset_workspace_code_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/search",
+            get(search_workspace),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/evaluate",
+            post(evaluate_workspace_hidden),
         )
         .route(
             "/v1/workspaces/{workspace_id}/finalize",
@@ -1795,6 +1828,75 @@ async fn ask_workspace_ai(
                     .await;
             }
             (StatusCode::OK, Json(ans)).into_response()
+        }
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn search_workspace(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    Query(query): Query<SearchWorkspaceQuery>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let (ws, rt) = match authorize_workspace_runtime(&state, &auth, workspace_id, &req_id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    match rt.search_workspace_files(ws.workspace_id, &query.q).await {
+        Ok(hits) => (StatusCode::OK, Json(hits)).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn evaluate_workspace_hidden(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let (ws, rt) = match authorize_workspace_runtime(&state, &auth, workspace_id, &req_id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) =
+        enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::RunTests, &req_id).await
+    {
+        return resp;
+    }
+    let ver = match state
+        .control_plane
+        .get_assessment_version(&auth, auth.organization_id, ws.assessment_version_id)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+    match rt.evaluate_hidden(&auth, &ws, &ver).await {
+        Ok(res) => {
+            if let Some(inv_repo) = &state.invites
+                && let Ok(Some(inv)) = inv_repo.find_invite_by_workspace(ws.workspace_id).await
+            {
+                let p = res["evaluation"]["passed_tests"].as_u64().unwrap_or(0);
+                let t = res["evaluation"]["total_tests"].as_u64().unwrap_or(0);
+                let _ = inv_repo
+                    .record_monitoring_event(&MonitoringEvent {
+                        event_id: Uuid::new_v4(),
+                        invite_id: inv.invite_id,
+                        organization_id: inv.organization_id,
+                        workspace_id: Some(ws.workspace_id),
+                        event_type: "hidden_check".to_string(),
+                        detail: format!(
+                            "Hidden test check: {p}/{t} passed (assessment still active)"
+                        ),
+                        created_at: chrono::Utc::now(),
+                    })
+                    .await;
+            }
+            (StatusCode::OK, Json(res)).into_response()
         }
         Err(e) => map_app_error(e, &req_id),
     }
