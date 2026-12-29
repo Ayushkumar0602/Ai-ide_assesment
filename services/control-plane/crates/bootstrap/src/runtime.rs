@@ -1441,7 +1441,7 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             behavior_profile,
             preferred_model: ai_cfg.model,
             custom_instructions: ai_cfg.custom_instructions,
-            provider_timeout: Duration::from_secs(60),
+            provider_timeout: Duration::from_secs(85),
             ..AssessmentAiPolicy::default()
         };
         let entry = self.ensure_workspace_entry(

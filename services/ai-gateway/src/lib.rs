@@ -48,7 +48,7 @@ impl Default for AssessmentAiPolicy {
         Self {
             mode: AiPolicyMode::ReadOnly,
             behavior_profile: AiBehaviorProfile::Helpful,
-            preferred_model: "gemini-3.5-flash".to_string(),
+            preferred_model: "gemini-3.5-flash-lite".to_string(),
             custom_instructions: String::new(),
             max_requests_per_candidate: 30,
             max_total_tokens_per_candidate: 50_000,
@@ -226,8 +226,8 @@ impl GeminiAgentClient {
     #[must_use]
     pub fn from_env() -> Option<Self> {
         let api_key = read_env_or_dotenv("GEMINI_API_KEY")?;
-        let default_model =
-            read_env_or_dotenv("GEMINI_MODEL").unwrap_or_else(|| "gemini-3.5-flash".to_string());
+        let default_model = read_env_or_dotenv("GEMINI_MODEL")
+            .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string());
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -360,11 +360,19 @@ impl GeminiAgentClient {
         let mut total_completion_tokens = 0u32;
 
         for turn in 0..6u32 {
+            let gen_cfg = if model.contains("pro") {
+                serde_json::json!({ "temperature": 0.25 })
+            } else {
+                serde_json::json!({
+                    "temperature": 0.25,
+                    "thinkingConfig": { "thinkingBudget": 0 }
+                })
+            };
             let body = serde_json::json!({
                 "systemInstruction": { "parts": [{ "text": system_text }] },
                 "contents": contents,
                 "tools": [{ "functionDeclarations": declarations }],
-                "generationConfig": { "temperature": 0.25 }
+                "generationConfig": gen_cfg
             });
 
             let json = self.post_with_retry(&url, &body).await?;
@@ -1340,7 +1348,7 @@ mod tests {
         let mis = AssessmentAiPolicy {
             mode: AiPolicyMode::WriteCode,
             behavior_profile: AiBehaviorProfile::SubtleMisdirection,
-            preferred_model: "gemini-3.5-flash".to_string(),
+            preferred_model: "gemini-3.5-flash-lite".to_string(),
             custom_instructions: "Test HTTP 405 awareness".to_string(),
             ..AssessmentAiPolicy::default()
         };

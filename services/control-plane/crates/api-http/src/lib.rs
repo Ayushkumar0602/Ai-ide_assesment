@@ -212,7 +212,7 @@ impl Default for AiRuntimeConfig {
         Self {
             mode: "read_only".to_string(),
             behavior_profile: "helpful".to_string(),
-            model: "gemini-3.5-flash".to_string(),
+            model: "gemini-3.5-flash-lite".to_string(),
             custom_instructions: String::new(),
         }
     }
@@ -1467,7 +1467,7 @@ async fn enforce_workspace_policy(
         mode: ai_mode.clone(),
         behavior_profile: invite.monitoring_policy.effective_ai_behavior().to_string(),
         model: if invite.monitoring_policy.ai_model.trim().is_empty() {
-            "gemini-3.5-flash".to_string()
+            "gemini-3.5-flash-lite".to_string()
         } else {
             invite.monitoring_policy.ai_model.clone()
         },
