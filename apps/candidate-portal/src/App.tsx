@@ -3052,18 +3052,21 @@ export function CandidateShell(_props: CandidateShellProps) {
                 theme="vs-dark"
                 value={activeBuffer.content}
                 onChange={(val) => {
+                  const targetPath = activeFile;
+                  const existing = buffersRef.current[targetPath];
                   const locked = Boolean(
-                    buffersRef.current[activeFile]?.readonly ||
-                      files.find((f) => f.relative_path === activeFile)?.readonly,
+                    existing?.readonly ||
+                      files.find((f) => f.relative_path === targetPath)?.readonly,
                   );
                   if (locked) return;
                   const next = val ?? "";
+                  if (existing && existing.content === next) return;
                   setBuffers((prev) => {
-                    const curr = prev[activeFile];
-                    if (!curr) return prev;
-                    return { ...prev, [activeFile]: { ...curr, content: next } };
+                    const curr = prev[targetPath];
+                    if (!curr || curr.content === next) return prev;
+                    return { ...prev, [targetPath]: { ...curr, content: next } };
                   });
-                  scheduleAutoSave(activeFile);
+                  scheduleAutoSave(targetPath);
                 }}
                 onMount={(editor) => {
                   editor.onDidChangeCursorPosition((e) => {

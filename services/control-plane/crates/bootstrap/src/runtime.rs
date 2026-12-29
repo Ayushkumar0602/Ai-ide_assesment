@@ -923,8 +923,9 @@ impl LightweightOnDemandRuntime {
             .await;
     }
 
-    async fn wait_for_tcp(port: u16) -> Result<(), ApplicationError> {
-        for _ in 0..30 {
+    async fn wait_for_tcp(port: u16, max_wait: Duration) -> Result<(), ApplicationError> {
+        let attempts = (max_wait.as_millis() / 100).max(1);
+        for _ in 0..attempts {
             if tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
                 .is_ok()
@@ -1535,6 +1536,13 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             return Ok(self.build_runtime_info(&entry));
         }
 
+        if entry.ws_dir.join("test.sh").exists() {
+            return Err(ApplicationError::Infrastructure(
+                "This C++ CLI challenge has no web server — use Run Tests or Terminal to compile and run the test suite."
+                    .to_string(),
+            ));
+        }
+
         let listener = std::net::TcpListener::bind("127.0.0.1:0")
             .map_err(|e| ApplicationError::Infrastructure(format!("ephemeral port failed: {e}")))?;
         let app_port = listener
@@ -1542,14 +1550,6 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?
             .port();
         drop(listener);
-
-        let entry_file = if entry.ws_dir.join("server.js").exists() {
-            "server.js"
-        } else if entry.ws_dir.join("src/server.js").exists() {
-            "src/server.js"
-        } else {
-            "server.js"
-        };
 
         let log_path = entry.ws_dir.join(".preview.log");
         let stdout_log = fs::OpenOptions::new()
@@ -1566,14 +1566,121 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             .ok()
             .map(std::process::Stdio::from);
 
-        let mut cmd = Command::new("node");
-        cmd.arg("--no-warnings")
-            .arg(entry_file)
-            .current_dir(&entry.ws_dir)
+        let mut wait_budget = Duration::from_secs(6);
+        let mut cmd = if entry.ws_dir.join("backend/manage.py").exists() {
+            let req_path = entry.ws_dir.join("requirements.txt");
+            let pytest_bin = ensure_python_pytest(&self.data_root, &req_path)
+                .await
+                .map_err(ApplicationError::Infrastructure)?;
+            let python_bin = pytest_bin
+                .parent()
+                .map(|p| p.join("python"))
+                .unwrap_or_else(|| PathBuf::from("python3"));
+            let _ = Command::new(&python_bin)
+                .args(["backend/manage.py", "migrate", "--run-syncdb", "--noinput"])
+                .current_dir(&entry.ws_dir)
+                .env_clear()
+                .env("PATH", safe_node_path())
+                .output()
+                .await;
+            wait_budget = Duration::from_secs(10);
+            let mut c = Command::new(python_bin);
+            c.args([
+                "backend/manage.py",
+                "runserver",
+                &format!("127.0.0.1:{app_port}"),
+                "--noreload",
+            ])
             .env_clear()
-            .env("PATH", safe_node_path())
-            .env("PORT", app_port.to_string())
-            .kill_on_drop(true);
+            .env("PATH", safe_node_path());
+            c
+        } else if entry.ws_dir.join("mvnw").exists() || entry.ws_dir.join("pom.xml").exists() {
+            wait_budget = Duration::from_secs(45);
+            let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            let mut c = if entry.ws_dir.join("mvnw").exists() {
+                let mut m = Command::new("sh");
+                m.args([
+                    "mvnw",
+                    "spring-boot:run",
+                    &format!("-Dspring-boot.run.arguments=--server.port={app_port}"),
+                ]);
+                m
+            } else {
+                let mut m = Command::new("mvn");
+                m.args([
+                    "spring-boot:run",
+                    &format!("-Dspring-boot.run.arguments=--server.port={app_port}"),
+                ]);
+                m
+            };
+            c.env_clear()
+                .env("PATH", safe_node_path())
+                .env("HOME", home_dir);
+            c
+        } else {
+            let entry_file = if entry.ws_dir.join("server.js").exists() {
+                "server.js"
+            } else if entry.ws_dir.join("src/server.js").exists() {
+                "src/server.js"
+            } else {
+                return Err(ApplicationError::Infrastructure(
+                    "No web server entrypoint detected for this project (expected server.js, src/server.js, backend/manage.py, or pom.xml)."
+                        .to_string(),
+                ));
+            };
+
+            let pkg_raw = fs::read_to_string(entry.ws_dir.join("package.json")).unwrap_or_default();
+            let uses_mongo_mem =
+                pkg_raw.contains("\"mongodb-memory-server\"") || pkg_raw.contains("\"mongoose\"");
+            if uses_mongo_mem {
+                ensure_node_jest_modules(&entry.ws_dir, &self.data_root)
+                    .await
+                    .map_err(ApplicationError::Infrastructure)?;
+            }
+
+            let abs_root = abs_data_root(&self.data_root);
+            let mongo_cache = abs_root.join("toolchains").join("mongodb-cache");
+            let _ = fs::create_dir_all(&mongo_cache);
+            let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+
+            if pkg_raw.contains("\"mongodb-memory-server\"") {
+                wait_budget = Duration::from_secs(20);
+                let mut c = Command::new("node");
+                c.args([
+                    "--no-warnings",
+                    "-e",
+                    r#"
+const { MongoMemoryServer } = require("mongodb-memory-server");
+(async () => {
+  const mongod = await MongoMemoryServer.create();
+  process.env.MONGODB_URI = mongod.getUri();
+  require("./" + process.env.PREVIEW_ENTRY);
+  const cleanup = async () => { try { await mongod.stop(); } catch {} process.exit(0); };
+  process.on("SIGTERM", cleanup);
+  process.on("SIGINT", cleanup);
+})();
+"#,
+                ])
+                .env_clear()
+                .env("PATH", safe_node_path())
+                .env("HOME", home_dir)
+                .env("MONGOMS_DOWNLOAD_DIR", mongo_cache)
+                .env("PREVIEW_ENTRY", entry_file)
+                .env("PORT", app_port.to_string());
+                c
+            } else {
+                let mut c = Command::new("node");
+                c.arg("--no-warnings")
+                    .arg(entry_file)
+                    .env_clear()
+                    .env("PATH", safe_node_path())
+                    .env("HOME", home_dir)
+                    .env("PORT", app_port.to_string());
+                c
+            }
+        };
+
+        cmd.current_dir(&entry.ws_dir).kill_on_drop(true);
         if let Some(s) = stdout_log {
             cmd.stdout(s);
         }
@@ -1585,7 +1692,7 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             ApplicationError::Infrastructure(format!("failed starting preview: {e}"))
         })?;
 
-        if let Err(err) = Self::wait_for_tcp(app_port).await {
+        if let Err(err) = Self::wait_for_tcp(app_port, wait_budget).await {
             let _ = child.kill().await;
             let _ = child.wait().await;
             if let Some(trace) = read_preview_log_tail(&entry.ws_dir) {
@@ -2286,13 +2393,26 @@ fn parse_multi_stack_test_counts(
     (passed, total)
 }
 
+fn abs_data_root(data_root: &Path) -> PathBuf {
+    if data_root.is_absolute() {
+        return data_root.to_path_buf();
+    }
+    if let Ok(canon) = fs::canonicalize(data_root) {
+        return canon;
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(data_root))
+        .unwrap_or_else(|_| data_root.to_path_buf())
+}
+
 async fn ensure_python_pytest(data_root: &Path, req_file: &Path) -> Result<PathBuf, String> {
-    let venv_dir = data_root.join("toolchains").join("django-venv");
+    let abs_root = abs_data_root(data_root);
+    let venv_dir = abs_root.join("toolchains").join("django-venv");
     let pytest_bin = venv_dir.join("bin").join("pytest");
     if pytest_bin.exists() {
         return Ok(pytest_bin);
     }
-    fs::create_dir_all(data_root.join("toolchains")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(abs_root.join("toolchains")).map_err(|e| e.to_string())?;
     let mut venv_cmd = Command::new("python3");
     venv_cmd
         .args(["-m", "venv"])
@@ -2322,10 +2442,15 @@ async fn ensure_python_pytest(data_root: &Path, req_file: &Path) -> Result<PathB
 }
 
 async fn ensure_node_jest_modules(ws_dir: &Path, data_root: &Path) -> Result<(), String> {
-    if ws_dir.join("node_modules").exists() {
+    let target_link = ws_dir.join("node_modules");
+    if target_link.exists() {
         return Ok(());
     }
-    let toolchain_dir = data_root.join("toolchains").join("node-jest");
+    if target_link.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(&target_link);
+    }
+    let abs_root = abs_data_root(data_root);
+    let toolchain_dir = abs_root.join("toolchains").join("node-jest");
     let cached_modules = toolchain_dir.join("node_modules");
     if !cached_modules.exists() {
         fs::create_dir_all(&toolchain_dir).map_err(|e| e.to_string())?;
@@ -2360,7 +2485,8 @@ async fn ensure_node_jest_modules(ws_dir: &Path, data_root: &Path) -> Result<(),
     }
     #[cfg(unix)]
     {
-        let _ = std::os::unix::fs::symlink(&cached_modules, ws_dir.join("node_modules"));
+        std::os::unix::fs::symlink(&cached_modules, &target_link)
+            .map_err(|e| format!("failed symlinking cached node_modules: {e}"))?;
     }
     Ok(())
 }
@@ -2404,7 +2530,9 @@ async fn run_workspace_test_command(
                 .unwrap_or(false);
         if is_jest {
             ensure_node_jest_modules(ws_dir, data_root).await?;
-            let mongo_cache = data_root.join("toolchains").join("mongodb-cache");
+            let mongo_cache = abs_data_root(data_root)
+                .join("toolchains")
+                .join("mongodb-cache");
             let _ = fs::create_dir_all(&mongo_cache);
             let mut c = Command::new("npm");
             c.args(["test"]);
@@ -2568,6 +2696,9 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
         let name_str = name.to_string_lossy();
         if name_str == "node_modules"
             || name_str == ".git"
+            || name_str == "__pycache__"
+            || name_str == ".pytest_cache"
+            || name_str == "target"
             || name_str.starts_with(".tmp-")
             || name_str == ".ws_meta.json"
             || name_str == ".preview.log"
@@ -2607,9 +2738,16 @@ fn is_locked_workspace_file(relative_path: &str) -> bool {
 
 fn is_binary_runtime_artifact(name: &str) -> bool {
     name.ends_with(".sqlite")
+        || name.ends_with(".sqlite3")
         || name.ends_with(".sqlite-wal")
+        || name.ends_with(".sqlite3-wal")
         || name.ends_with(".sqlite-shm")
+        || name.ends_with(".sqlite3-shm")
         || name.ends_with(".sqlite-journal")
+        || name.ends_with(".sqlite3-journal")
+        || name.ends_with(".pyc")
+        || name.ends_with(".class")
+        || name.ends_with(".o")
         || name.ends_with(".db")
         || name.ends_with(".db-wal")
         || name.ends_with(".db-shm")
@@ -2988,5 +3126,6 @@ mod tests {
         assert!(is_locked_workspace_file("src/test/java/AppTest.java"));
         assert!(is_locked_workspace_file("test.sh"));
         assert!(!is_locked_workspace_file("backend/returns/service.py"));
+        assert!(abs_data_root(Path::new(".platform-data")).is_absolute());
     }
 }
