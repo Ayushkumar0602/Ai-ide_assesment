@@ -255,7 +255,7 @@ pub fn build_preview_router(state: GatewayState) -> Router {
 async fn register_ide_route_handler(
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    Json(route): Json<IdeRoute>,
+    body: axum::body::Bytes,
 ) -> Response {
     if !check_internal_secret(&state, &headers) {
         return (
@@ -264,6 +264,12 @@ async fn register_ide_route_handler(
         )
             .into_response();
     }
+    let route: IdeRoute = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, format!("invalid route json: {e}")).into_response();
+        }
+    };
     match state.registry.register_ide_route(route) {
         Ok(()) => StatusCode::CREATED.into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -273,7 +279,7 @@ async fn register_ide_route_handler(
 async fn register_preview_route_handler(
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    Json(route): Json<PreviewRoute>,
+    body: axum::body::Bytes,
 ) -> Response {
     if !check_internal_secret(&state, &headers) {
         return (
@@ -282,6 +288,12 @@ async fn register_preview_route_handler(
         )
             .into_response();
     }
+    let route: PreviewRoute = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, format!("invalid route json: {e}")).into_response();
+        }
+    };
     match state.registry.register_route(route) {
         Ok(origin) => (
             StatusCode::CREATED,
