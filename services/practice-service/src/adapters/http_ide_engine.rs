@@ -486,12 +486,19 @@ impl AssessmentIdeEnginePort for HttpControlPlaneAdapter {
             .unwrap_or_default();
         let mut ai_transcript = Vec::with_capacity(ai_logs.len());
         for log in ai_logs {
-            let proposed = log
-                .get("proposed_edits_json")
-                .and_then(|v| v.as_array())
+            let raw_pj = log.get("proposed_edits_json");
+            let edits_arr = raw_pj
+                .and_then(|v| {
+                    v.as_array()
+                        .or_else(|| v.get("edits").and_then(|e| e.as_array()))
+                })
                 .cloned()
                 .unwrap_or_default();
-            let applied_edits_count = proposed
+            let steps_arr = raw_pj
+                .and_then(|v| v.get("agent_steps").and_then(|s| s.as_array()))
+                .cloned()
+                .unwrap_or_else(|| edits_arr.clone());
+            let applied_edits_count = edits_arr
                 .iter()
                 .filter(|e| e.get("applied").and_then(|v| v.as_bool()).unwrap_or(false))
                 .count() as u32;
@@ -521,7 +528,7 @@ impl AssessmentIdeEnginePort for HttpControlPlaneAdapter {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as u32,
                 applied_edits_count,
-                tool_steps: proposed,
+                tool_steps: steps_arr,
                 created_at: log
                     .get("created_at")
                     .and_then(|v| v.as_str())

@@ -615,6 +615,7 @@ struct WorkspaceEntry {
     assessment_title: Option<String>,
     preview: Mutex<Option<PreviewProcess>>,
     last_test_run: Mutex<Option<TestRunOutput>>,
+    recent_ai_turns: Mutex<Vec<String>>,
 }
 
 struct WorkspaceEntryPtySession {
@@ -893,6 +894,7 @@ impl LightweightOnDemandRuntime {
             assessment_title,
             preview: Mutex::new(prev_preview),
             last_test_run: Mutex::new(prev_tests),
+            recent_ai_turns: Mutex::new(Vec::new()),
         });
 
         let inserted = guard.entry(workspace_id).or_insert_with(|| entry.clone());
@@ -1157,10 +1159,25 @@ impl LightweightOnDemandRuntime {
         let active_line = active_tab_note
             .map(|p| format!("\nActive Tab: {p}"))
             .unwrap_or_default();
+        let history_note = entry
+            .recent_ai_turns
+            .lock()
+            .ok()
+            .map(|g| {
+                if g.is_empty() {
+                    String::new()
+                } else {
+                    let tail = &g[g.len().saturating_sub(3)..];
+                    format!("\nRecent Chat:\n{}", tail.join("\n"))
+                }
+            })
+            .unwrap_or_default();
         let instructions = if readme_raw.chars().count() > 650 {
-            format!("Files: [{file_index}]{active_line}\nREADME Preview: {readme_head}...")
+            format!(
+                "Files: [{file_index}]{active_line}{history_note}\nREADME Preview: {readme_head}..."
+            )
         } else {
-            format!("Files: [{file_index}]{active_line}\nREADME: {readme_head}")
+            format!("Files: [{file_index}]{active_line}{history_note}\nREADME: {readme_head}")
         };
 
         let allowed_test_logs = entry
@@ -1238,6 +1255,7 @@ impl LightweightOnDemandRuntime {
             (None, None)
         };
 
+        let question_for_hist = req.question.clone();
         let res = self
             .ai_gateway
             .run_agent_with_progress(
@@ -1321,6 +1339,21 @@ impl LightweightOnDemandRuntime {
             AiPolicyMode::ReadOnly => "read_only",
             AiPolicyMode::WriteCode => "write_code",
         };
+
+        if let Ok(mut turns) = entry.recent_ai_turns.lock() {
+            let short_q: String = question_for_hist.chars().take(120).collect();
+            let short_a: String = res.answer.chars().take(280).collect();
+            let edited: Vec<&str> = applied_edits
+                .iter()
+                .filter(|e| e.applied)
+                .map(|e| e.relative_path.as_str())
+                .collect();
+            turns.push(format!("U: {short_q}\nA (edited={edited:?}): {short_a}"));
+            if turns.len() > 6 {
+                let drop_n = turns.len() - 6;
+                turns.drain(0..drop_n);
+            }
+        }
 
         Ok(AiQuestionResponse {
             answer: res.answer,
