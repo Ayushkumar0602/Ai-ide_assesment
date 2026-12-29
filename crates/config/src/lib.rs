@@ -81,7 +81,7 @@ impl ControlPlaneConfig {
             cell_id,
             http: HttpServerConfig {
                 bind_addr,
-                request_timeout_ms: parse_u64("HTTP_REQUEST_TIMEOUT_MS", 15_000)?,
+                request_timeout_ms: parse_u64("HTTP_REQUEST_TIMEOUT_MS", 60_000)?,
                 max_body_bytes: parse_usize("HTTP_MAX_BODY_BYTES", 1_048_576)?,
                 shutdown_grace_ms: parse_u64("HTTP_SHUTDOWN_GRACE_MS", 10_000)?,
             },
