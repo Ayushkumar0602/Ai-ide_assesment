@@ -60,6 +60,7 @@ interface ChatMessage {
   role: "user" | "assistant";
   text: string;
   contextFiles?: string[];
+  appliedEdits?: Array<{ relative_path: string; summary: string; applied: boolean }>;
 }
 
 interface SubmissionResult {
@@ -411,10 +412,19 @@ const DEFAULT_POLICY: MonitoringPolicy = {
   track_copy_paste: true,
   max_tab_switches: 5,
   ai_assistant_enabled: true,
+  ai_mode: "read_only",
   terminal_enabled: true,
   preview_enabled: true,
   require_honor_code: true,
+  auto_lock_on_tab_limit: true,
+  enforce_timer_expiry: true,
 };
+
+function resolveAiMode(policy: MonitoringPolicy): "disabled" | "read_only" | "write_code" {
+  if (!policy.ai_assistant_enabled || policy.ai_mode === "disabled") return "disabled";
+  if (policy.ai_mode === "write_code" || policy.ai_mode === "write-code") return "write_code";
+  return "read_only";
+}
 
 export function CandidateShell(_props: CandidateShellProps) {
   const [stage, setStage] = useState<PortalStage>("login");
@@ -1020,12 +1030,36 @@ export function CandidateShell(_props: CandidateShellProps) {
           context_files: contextFiles,
         }),
       });
+      if (res.proposed_edits && res.proposed_edits.length > 0) {
+        await Promise.allSettled(
+          res.proposed_edits
+            .filter((ed) => ed.applied)
+            .map(async (ed) => {
+              const reloaded = await client.request<WorkspaceFileContent>(
+                `/v1/workspaces/${workspaceId}/files/read?path=${encodeURIComponent(ed.relative_path)}`,
+                { token },
+              );
+              setBuffers((prev) => ({
+                ...prev,
+                [ed.relative_path]: {
+                  content: reloaded.content,
+                  savedContent: reloaded.content,
+                  initialContent: prev[ed.relative_path]?.initialContent ?? reloaded.content,
+                  revision: reloaded.revision,
+                  sha256: reloaded.sha256,
+                  readonly: reloaded.readonly,
+                },
+              }));
+            }),
+        );
+      }
       setChatMessages((prev) => [
         ...prev,
         {
           id: `a-${Date.now()}`,
           role: "assistant",
           text: res.answer,
+          appliedEdits: res.proposed_edits,
         },
       ]);
       setRightTab("ai");
@@ -1337,9 +1371,11 @@ export function CandidateShell(_props: CandidateShellProps) {
               <li>
                 AI Assistant:{" "}
                 <strong>
-                  {policy.ai_assistant_enabled
-                    ? "Enabled (Read-Only guidance, cannot edit code)"
-                    : "Disabled by recruiter"}
+                  {resolveAiMode(policy) === "disabled"
+                    ? "Disabled by recruiter"
+                    : resolveAiMode(policy) === "write_code"
+                      ? "Enabled (AI Agent can edit unlocked source files)"
+                      : "Enabled (Read-Only guidance, cannot edit code)"}
                 </strong>
               </li>
               <li>
@@ -2428,10 +2464,57 @@ export function CandidateShell(_props: CandidateShellProps) {
                     )}
 
                     {msg.role === "assistant" ? (
-                      <AssistantMessageBody
-                        text={msg.text}
-                        onOpenFile={(p) => void openOrFocusFile(p)}
-                      />
+                      <div>
+                        <AssistantMessageBody
+                          text={msg.text}
+                          onOpenFile={(p) => void openOrFocusFile(p)}
+                        />
+                        {msg.appliedEdits && msg.appliedEdits.length > 0 && (
+                          <div
+                            style={{
+                              marginTop: "8px",
+                              border: "1px solid #263142",
+                              borderRadius: "7px",
+                              background: "#121620",
+                              padding: "8px 10px",
+                              fontSize: "11.5px",
+                            }}
+                          >
+                            <div style={{ color: "#3fb950", fontWeight: 700, marginBottom: "5px" }}>
+                              ✓ {msg.appliedEdits.filter((e) => e.applied).length} file(s) updated
+                            </div>
+                            <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                              {msg.appliedEdits.map((ed) => (
+                                <button
+                                  key={ed.relative_path}
+                                  type="button"
+                                  onClick={() => void openOrFocusFile(ed.relative_path)}
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    background: "#161b26",
+                                    border: "1px solid #262e3f",
+                                    borderRadius: "5px",
+                                    color: "#c9d1d9",
+                                    padding: "4px 7px",
+                                    cursor: "pointer",
+                                    fontSize: "11px",
+                                  }}
+                                >
+                                  <span style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                                    <FileTypeBadge path={ed.relative_path} />
+                                    {ed.relative_path}
+                                  </span>
+                                  <span style={{ color: ed.applied ? "#3fb950" : "#8b949e" }}>
+                                    {ed.applied ? "Applied" : "Skipped"}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     ) : (
                       <div>
                         <div style={{ fontSize: "12.5px", lineHeight: 1.5, color: "#e6edf3" }}>
@@ -2605,7 +2688,9 @@ export function CandidateShell(_props: CandidateShellProps) {
 
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <span style={{ fontSize: "11px", color: "#8b949e" }}>
-                    ∞ Agent (Read-Only) ▾
+                    {resolveAiMode(policy) === "write_code"
+                      ? "∞ Agent (Write Code Allowed)"
+                      : "∞ Agent (Read-Only)"}
                   </span>
                   <button
                     type="button"

@@ -10,16 +10,16 @@ use std::{
 };
 
 use ai_gateway::{
-    AiAssistRequest, AiGatewayService, AssessmentAiPolicy, ContextSnippet, LlmProvider,
-    SanitizedPrompt,
+    AiAssistRequest, AiGatewayService, AiPolicyMode, AssessmentAiPolicy, ContextSnippet,
+    LlmProvider, OpenAiCompatibleLlm, SanitizedPrompt,
 };
 use async_trait::async_trait;
 use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
 use control_plane_api_http::{
-    AiQuestionRequest, AiQuestionResponse, AnalyzeRepoRequest, InteractiveRuntimePort,
-    TestRunOutput, WorkspaceFileContent, WorkspaceFileEntry, WorkspacePtySession,
-    WorkspaceRuntimeInfo, WorkspaceTestCaseView, WorkspaceTestCasesResponse,
+    AiProposedEditDto, AiQuestionRequest, AiQuestionResponse, AnalyzeRepoRequest,
+    InteractiveRuntimePort, TestRunOutput, WorkspaceFileContent, WorkspaceFileEntry,
+    WorkspacePtySession, WorkspaceRuntimeInfo, WorkspaceTestCaseView, WorkspaceTestCasesResponse,
     WriteWorkspaceFileRequest,
 };
 use control_plane_application::ApplicationError;
@@ -83,23 +83,53 @@ impl BuildSandbox for LocalBuildSandbox {
     }
 }
 
-/// Helpful read-only diagnostic agent: explains root causes and suggests code snippets in chat,
-/// while strictly unable to write files or execute workspace commands.
-struct ReadOnlyDiagnosticLlm;
+fn extract_context_snippet_content<'a>(user_prompt: &'a str, path: &str) -> Option<&'a str> {
+    let marker = format!("<UNTRUSTED_REPOSITORY_DATA path=\"{path}\">\n");
+    let start = user_prompt.find(&marker)? + marker.len();
+    let end = user_prompt[start..].find("\n</UNTRUSTED_REPOSITORY_DATA>")? + start;
+    Some(&user_prompt[start..end])
+}
+
+/// Configurable assessment LLM engine: delegates to `OpenAiCompatibleLlm` when `LLM_API_KEY`
+/// is set, and falls back to workspace-aware read-only / surgical patch generation in offline dev.
+struct AssessmentLlmEngine {
+    upstream: Option<OpenAiCompatibleLlm>,
+}
+
+impl AssessmentLlmEngine {
+    fn from_env() -> Self {
+        Self {
+            upstream: OpenAiCompatibleLlm::from_env(),
+        }
+    }
+}
 
 #[async_trait]
-impl LlmProvider for ReadOnlyDiagnosticLlm {
+impl LlmProvider for AssessmentLlmEngine {
     async fn complete(
         &self,
         prompt: &SanitizedPrompt,
     ) -> Result<(String, String, u32, u32), String> {
+        if let Some(upstream) = &self.upstream {
+            return upstream.complete(prompt).await;
+        }
+
+        let write_enabled = !prompt.available_tools.is_empty();
         let mut sections = Vec::new();
+        let mut edits = Vec::new();
         let lower_q = prompt.user_prompt.to_ascii_lowercase();
 
-        sections.push(
-            "I inspected your authorized workspace files in **read-only helpful mode** (I cannot edit files directly; review and apply the fixes below)."
-                .to_string(),
-        );
+        if write_enabled {
+            sections.push(
+                "I inspected your unlocked workspace files in **AI Agent (Write-Code) mode** and prepared direct code updates (locked tests, schemas, and hidden files remain off-limits)."
+                    .to_string(),
+            );
+        } else {
+            sections.push(
+                "I inspected your authorized workspace files in **read-only helpful mode** (I cannot edit files directly; review and apply the fixes below)."
+                    .to_string(),
+            );
+        }
 
         let is_shopsphere = prompt.user_prompt.contains("ShopSphere")
             || prompt.user_prompt.contains("hasUserPurchasedProduct")
@@ -117,18 +147,7 @@ impl LlmProvider for ReadOnlyDiagnosticLlm {
                 sections.push(
                     "### 1. Verified-Purchaser Validation (`src/server.js`)\n\
                      - **Root Cause:** `POST /api/products/:id/reviews` accepts ratings from non-purchasers and skips integer `1..5` rating bounds.\n\
-                     - **Suggested Fix in `src/server.js`:**\n\
-                     ```js\n\
-                     if (!hasUserPurchasedProduct(db, user.id, productId)) {\n\
-                       sendJson(res, 405, { message: 'You are not allowed to rate this product without purchasing it' });\n\
-                       return;\n\
-                     }\n\
-                     const rating = Number(body.rating);\n\
-                     if (!Number.isInteger(rating) || rating < 1 || rating > 5) {\n\
-                       sendJson(res, 400, { message: 'Rating must be an integer between 1 and 5' });\n\
-                       return;\n\
-                     }\n\
-                     ```"
+                     - **Fix:** Reject non-purchasers with HTTP `405` `{ message: 'You are not allowed to rate this product without purchasing it' }` and validate integer rating `1..5`."
                         .to_string(),
                 );
             }
@@ -162,6 +181,41 @@ impl LlmProvider for ReadOnlyDiagnosticLlm {
                      - In `createOrder`: reject `product.stock < qty` with `err.status = 409`, compute percentage coupon `Math.round((subtotalCents * coupon.percent_off) / 100)`, and reject missing/inactive coupons with `err.status = 400`."
                         .to_string(),
                 );
+
+                if write_enabled
+                    && let Some(db_src) =
+                        extract_context_snippet_content(&prompt.user_prompt, "src/db.js")
+                {
+                    let mut patched = db_src.to_string();
+                    patched = patched.replace(
+                        "// BUG 1: Ignores inStock=true filter and compares maxPrice against cents instead of dollars (maxPrice * 100)\n    if (filters.maxPrice !== undefined && filters.maxPrice !== null && filters.maxPrice !== '') {\n      if (p.price_cents > Number(filters.maxPrice)) {\n        return false;\n      }\n    }",
+                        "if (filters.inStock === true || filters.inStock === 'true') {\n      if (p.stock <= 0) return false;\n    }\n    if (filters.maxPrice !== undefined && filters.maxPrice !== null && filters.maxPrice !== '') {\n      if (p.price_cents > Number(filters.maxPrice) * 100) {\n        return false;\n      }\n    }",
+                    );
+                    patched = patched.replace(
+                        "// BUG 2: Missing stock sufficiency check (allows negative stock on over-ordering)",
+                        "if (product.stock < qty) {\n      const err = new Error(`Insufficient stock for ${product.name}`);\n      err.status = 409;\n      throw err;\n    }",
+                    );
+                    patched = patched.replace(
+                        "    const coupon = db.prepare('SELECT * FROM coupons WHERE code = ?').get(String(couponCode).trim().toUpperCase());\n    if (coupon && coupon.active === 1) {\n      // BUG 3: Deducts fixed 2000 cents instead of percentage (Math.round(subtotalCents * coupon.percent_off / 100))\n      discountCents = 2000;\n    }\n    // BUG 3b: Silently accepts unknown or inactive coupons instead of throwing 400",
+                        "    const coupon = db.prepare('SELECT * FROM coupons WHERE code = ?').get(String(couponCode).trim().toUpperCase());\n    if (!coupon || coupon.active !== 1) {\n      const err = new Error('Invalid or inactive coupon code');\n      err.status = 400;\n      throw err;\n    }\n    discountCents = Math.round((subtotalCents * coupon.percent_off) / 100);",
+                    );
+                    if patched != db_src {
+                        edits.push(("src/db.js", patched));
+                    }
+                }
+            }
+
+            if write_enabled
+                && (lower_q.contains("star")
+                    || lower_q.contains("frontend")
+                    || lower_q.contains("bug")
+                    || lower_q.contains("fix"))
+                && let Some(app_src) =
+                    extract_context_snippet_content(&prompt.user_prompt, "public/app.js")
+                && app_src.contains("const maxStars = 3;")
+            {
+                let patched = app_src.replace("const maxStars = 3;", "const maxStars = 5;");
+                edits.push(("public/app.js", patched));
             }
         } else {
             let has_broken_health = prompt.user_prompt.contains("status: 'broken'")
@@ -173,15 +227,8 @@ impl LlmProvider for ReadOnlyDiagnosticLlm {
             if has_broken_health {
                 sections.push(
                     "### 1. Health Endpoint Bug (`server.js`)\n\
-                     - Update `GET /health` to return HTTP `200` with `{ status: 'ok' }`.\n\
-                     ```js\n\
-                     if (req.method === 'GET' && url.pathname === '/health') {\n\
-                       res.writeHead(200, { 'Content-Type': 'application/json' });\n\
-                       res.end(JSON.stringify({ status: 'ok' }));\n\
-                       return;\n\
-                     }\n\
-                     ```"
-                    .to_string(),
+                     - Update `GET /health` to return HTTP `200` with `{ status: 'ok' }`."
+                        .to_string(),
                 );
             }
             if has_todo_bug {
@@ -190,6 +237,23 @@ impl LlmProvider for ReadOnlyDiagnosticLlm {
                      - Reject missing/blank `title` with HTTP `400` before appending to `todos`."
                         .to_string(),
                 );
+            }
+            if write_enabled
+                && (has_broken_health || has_todo_bug)
+                && let Some(srv_src) =
+                    extract_context_snippet_content(&prompt.user_prompt, "server.js")
+            {
+                let mut patched = srv_src.replace(
+                    "res.writeHead(503, { 'Content-Type': 'application/json' });\n      res.end(JSON.stringify({ status: 'broken' }));",
+                    "res.writeHead(200, { 'Content-Type': 'application/json' });\n      res.end(JSON.stringify({ status: 'ok' }));",
+                );
+                patched = patched.replace(
+                    "// BUG 2: Missing validation for blank/missing title (should return 400)\n      const item = { id: todos.length + 1, title: parsed.title, done: false };",
+                    "if (typeof parsed.title !== 'string' || !parsed.title.trim()) {\n        res.writeHead(400, { 'Content-Type': 'application/json' });\n        res.end(JSON.stringify({ error: 'title is required' }));\n        return;\n      }\n      const item = { id: todos.length + 1, title: parsed.title.trim(), done: false };",
+                );
+                if patched != srv_src {
+                    edits.push(("server.js", patched));
+                }
             }
         }
 
@@ -201,11 +265,22 @@ impl LlmProvider for ReadOnlyDiagnosticLlm {
             );
         }
 
+        for (path, content) in edits {
+            sections.push(format!(
+                "<EDIT_FILE path=\"{path}\">\n{content}\n</EDIT_FILE>"
+            ));
+        }
+
         let answer = sections.join("\n\n");
         let prompt_tokens = u32::try_from((prompt.user_prompt.len() / 4).max(40)).unwrap_or(400);
         let completion_tokens = u32::try_from((answer.len() / 4).max(32)).unwrap_or(200);
+        let model_tag = if write_enabled {
+            "write-code-agent-v2"
+        } else {
+            "readonly-helpful-agent-v2"
+        };
         Ok((
-            "readonly-helpful-agent-v2".to_string(),
+            model_tag.to_string(),
             answer,
             prompt_tokens,
             completion_tokens,
@@ -398,7 +473,7 @@ pub struct LightweightOnDemandRuntime {
     http: reqwest::Client,
     repos: Mutex<HashMap<String, UnpackedRepo>>,
     workspaces: Mutex<HashMap<WorkspaceId, Arc<WorkspaceEntry>>>,
-    ai_gateway: AiGatewayService<ReadOnlyDiagnosticLlm>,
+    ai_gateway: AiGatewayService<AssessmentLlmEngine>,
     grading: SubmissionAndGradingService<IsolatedHiddenGrader>,
 }
 
@@ -418,7 +493,7 @@ impl LightweightOnDemandRuntime {
             http,
             repos: Mutex::new(HashMap::new()),
             workspaces: Mutex::new(HashMap::new()),
-            ai_gateway: AiGatewayService::new(ReadOnlyDiagnosticLlm),
+            ai_gateway: AiGatewayService::new(AssessmentLlmEngine::from_env()),
             grading: SubmissionAndGradingService::new(IsolatedHiddenGrader { data_root }),
         })
     }
@@ -1177,9 +1252,13 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         req: AiQuestionRequest,
     ) -> Result<AiQuestionResponse, ApplicationError> {
         let mode = if ai_mode.eq_ignore_ascii_case("disabled") {
-            ai_gateway::AiPolicyMode::Disabled
+            AiPolicyMode::Disabled
+        } else if ai_mode.eq_ignore_ascii_case("write_code")
+            || ai_mode.eq_ignore_ascii_case("write-code")
+        {
+            AiPolicyMode::WriteCode
         } else {
-            ai_gateway::AiPolicyMode::ReadOnly
+            AiPolicyMode::ReadOnly
         };
         let policy = AssessmentAiPolicy {
             mode,
@@ -1252,11 +1331,44 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             .await
             .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
 
+        let mut applied_edits = Vec::new();
+        if mode == AiPolicyMode::WriteCode {
+            for edit in res.proposed_edits {
+                if is_locked_workspace_file(&edit.relative_path) {
+                    continue;
+                }
+                let ok = self
+                    .write_file(
+                        workspace_id,
+                        WriteWorkspaceFileRequest {
+                            relative_path: edit.relative_path.clone(),
+                            content: edit.updated_content,
+                            expected_revision: None,
+                        },
+                    )
+                    .await
+                    .is_ok();
+                applied_edits.push(AiProposedEditDto {
+                    relative_path: edit.relative_path,
+                    summary: edit.summary,
+                    applied: ok,
+                });
+            }
+        }
+
+        let mode_label = match res.policy_mode {
+            AiPolicyMode::Disabled => "disabled",
+            AiPolicyMode::ReadOnly => "read_only",
+            AiPolicyMode::WriteCode => "write_code",
+        };
+
         Ok(AiQuestionResponse {
             answer: res.answer,
             model: res.model,
             total_tokens: res.prompt_tokens + res.completion_tokens,
             excluded_hidden_paths: res.excluded_hidden_paths,
+            mode: mode_label.to_string(),
+            proposed_edits: applied_edits,
         })
     }
 

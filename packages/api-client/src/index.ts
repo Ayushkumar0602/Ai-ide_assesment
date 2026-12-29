@@ -121,11 +121,19 @@ export interface WorkspaceTestCasesResponse {
   last_run_stderr: string;
 }
 
+export interface AiProposedEditDto {
+  relative_path: string;
+  summary: string;
+  applied: boolean;
+}
+
 export interface AiQuestionResponse {
   answer: string;
   model: string;
   total_tokens: number;
   excluded_hidden_paths: string[];
+  mode?: "disabled" | "read_only" | "write_code" | string;
+  proposed_edits?: AiProposedEditDto[];
 }
 
 export interface DemoBootstrapResponse {

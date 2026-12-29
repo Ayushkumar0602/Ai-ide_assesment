@@ -13,6 +13,8 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 platform-security = { path = "../../crates/security" }
 platform-types = { path = "../../crates/platform-types" }
+reqwest = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

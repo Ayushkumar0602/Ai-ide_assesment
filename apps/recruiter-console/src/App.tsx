@@ -37,10 +37,19 @@ const DEFAULT_MONITORING_POLICY: MonitoringPolicy = {
   track_copy_paste: true,
   max_tab_switches: 5,
   ai_assistant_enabled: true,
+  ai_mode: "read_only",
   terminal_enabled: true,
   preview_enabled: true,
   require_honor_code: true,
+  auto_lock_on_tab_limit: true,
+  enforce_timer_expiry: true,
 };
+
+function effectivePolicyAiMode(policy: MonitoringPolicy): "disabled" | "read_only" | "write_code" {
+  if (!policy.ai_assistant_enabled || policy.ai_mode === "disabled") return "disabled";
+  if (policy.ai_mode === "write_code" || policy.ai_mode === "write-code") return "write_code";
+  return "read_only";
+}
 
 export interface RecruiterConsoleProps {
   assessmentState?: AssessmentLifecycleState;
@@ -839,15 +848,46 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                   onChange={(v) => setPolicy((p) => ({ ...p, track_tab_switches: v }))}
                 />
                 <PolicyToggle
+                  label="Auto-Lock on Tab Limit Exceeded"
+                  checked={policy.auto_lock_on_tab_limit ?? true}
+                  onChange={(v) => setPolicy((p) => ({ ...p, auto_lock_on_tab_limit: v }))}
+                />
+                <PolicyToggle
                   label="Copy / Paste Audit Logging"
                   checked={policy.track_copy_paste}
                   onChange={(v) => setPolicy((p) => ({ ...p, track_copy_paste: v }))}
                 />
-                <PolicyToggle
-                  label="Read-Only AI Assistant"
-                  checked={policy.ai_assistant_enabled}
-                  onChange={(v) => setPolicy((p) => ({ ...p, ai_assistant_enabled: v }))}
-                />
+                <div
+                  style={{
+                    gridColumn: "1 / -1",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "10px",
+                    padding: "4px 6px",
+                    background: "rgba(255,255,255,0.03)",
+                    borderRadius: "6px",
+                  }}
+                >
+                  <span>Candidate AI Mode</span>
+                  <select
+                    className="rc-input"
+                    style={{ width: "220px", padding: "4px 8px", fontSize: "12px" }}
+                    value={effectivePolicyAiMode(policy)}
+                    onChange={(e) => {
+                      const mode = e.target.value as "disabled" | "read_only" | "write_code";
+                      setPolicy((p) => ({
+                        ...p,
+                        ai_mode: mode,
+                        ai_assistant_enabled: mode !== "disabled",
+                      }));
+                    }}
+                  >
+                    <option value="disabled">No AI (Disabled)</option>
+                    <option value="read_only">Read-Only AI (No Edits)</option>
+                    <option value="write_code">AI Agent (Write Code Allowed)</option>
+                  </select>
+                </div>
                 <PolicyToggle
                   label="On-Demand Terminal Access"
                   checked={policy.terminal_enabled}
@@ -862,6 +902,11 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                   label="Require Honor Code Check"
                   checked={policy.require_honor_code}
                   onChange={(v) => setPolicy((p) => ({ ...p, require_honor_code: v }))}
+                />
+                <PolicyToggle
+                  label="Enforce Server Timer Expiry"
+                  checked={policy.enforce_timer_expiry ?? true}
+                  onChange={(v) => setPolicy((p) => ({ ...p, enforce_timer_expiry: v }))}
                 />
               </div>
 
@@ -1050,16 +1095,31 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                                   })
                                 }
                               />
-                              <MiniToggle
-                                label="AI"
-                                active={inv.monitoring_policy.ai_assistant_enabled}
-                                onClick={() =>
+                              <select
+                                className="rc-input"
+                                style={{
+                                  padding: "2px 6px",
+                                  fontSize: "10.5px",
+                                  width: "auto",
+                                  borderRadius: "4px",
+                                }}
+                                value={effectivePolicyAiMode(inv.monitoring_policy)}
+                                onChange={(e) => {
+                                  const nextMode = e.target.value as
+                                    | "disabled"
+                                    | "read_only"
+                                    | "write_code";
                                   void handleUpdateInvitePolicy(inv, {
                                     ...inv.monitoring_policy,
-                                    ai_assistant_enabled: !inv.monitoring_policy.ai_assistant_enabled,
-                                  })
-                                }
-                              />
+                                    ai_mode: nextMode,
+                                    ai_assistant_enabled: nextMode !== "disabled",
+                                  });
+                                }}
+                              >
+                                <option value="disabled">No AI</option>
+                                <option value="read_only">AI: Read</option>
+                                <option value="write_code">AI: Write</option>
+                              </select>
                               <MiniToggle
                                 label="Term"
                                 active={inv.monitoring_policy.terminal_enabled}

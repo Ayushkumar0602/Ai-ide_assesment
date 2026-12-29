@@ -169,12 +169,23 @@ pub struct AiQuestionRequest {
     pub context_files: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AiProposedEditDto {
+    pub relative_path: String,
+    pub summary: String,
+    pub applied: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiQuestionResponse {
     pub answer: String,
     pub model: String,
     pub total_tokens: u32,
     pub excluded_hidden_paths: Vec<String>,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub proposed_edits: Vec<AiProposedEditDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
