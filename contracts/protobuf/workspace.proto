@@ -1,0 +1,264 @@
+syntax = "proto3";
+
+package platform.workspace.v1;
+
+// Internal service contracts between workspace-controller, host-agent (ExecutionProvider),
+// and workspace-agent. Logical workspace_id is independent of physical runtime_id / host_id.
+
+enum WorkspaceLifecycleState {
+  WORKSPACE_LIFECYCLE_STATE_UNSPECIFIED = 0;
+  WORKSPACE_LIFECYCLE_STATE_REQUESTED = 1;
+  WORKSPACE_LIFECYCLE_STATE_RESERVED = 2;
+  WORKSPACE_LIFECYCLE_STATE_PROVISIONING = 3;
+  WORKSPACE_LIFECYCLE_STATE_READY = 4;
+  WORKSPACE_LIFECYCLE_STATE_ACTIVE = 5;
+  WORKSPACE_LIFECYCLE_STATE_DISCONNECTED = 6;
+  WORKSPACE_LIFECYCLE_STATE_DEGRADED = 7;
+  WORKSPACE_LIFECYCLE_STATE_RECOVERING = 8;
+  WORKSPACE_LIFECYCLE_STATE_FINALIZING = 9;
+  WORKSPACE_LIFECYCLE_STATE_FROZEN = 10;
+  WORKSPACE_LIFECYCLE_STATE_TERMINATING = 11;
+  WORKSPACE_LIFECYCLE_STATE_TERMINATED = 12;
+  WORKSPACE_LIFECYCLE_STATE_FAILED = 13;
+}
+
+enum RuntimeHealthStatus {
+  RUNTIME_HEALTH_STATUS_UNSPECIFIED = 0;
+  RUNTIME_HEALTH_STATUS_STARTING = 1;
+  RUNTIME_HEALTH_STATUS_READY = 2;
+  RUNTIME_HEALTH_STATUS_DEGRADED = 3;
+  RUNTIME_HEALTH_STATUS_STOPPING = 4;
+  RUNTIME_HEALTH_STATUS_TERMINATED = 5;
+}
+
+message ResourceLimits {
+  uint32 cpu_millicores_request = 1;
+  uint32 cpu_millicores_limit = 2;
+  uint64 memory_bytes_request = 3;
+  uint64 memory_bytes_limit = 4;
+  uint64 storage_bytes_limit = 5;
+  uint32 max_pids = 6;
+}
+
+message NetworkPolicySpec {
+  bool default_deny_egress = 1;
+  bool package_proxy_enabled = 2;
+  repeated uint32 allowed_preview_ports = 3;
+  repeated string allowed_egress_hosts = 4;
+}
+
+message WorkspaceIdentity {
+  string organization_id = 1;
+  string assessment_id = 2;
+  string assessment_version_id = 3;
+  string candidate_id = 4;
+  string session_id = 5;
+  string workspace_id = 6;
+  string cell_id = 7;
+}
+
+// ExecutionProvider contract implemented by host-agent / k8s-adapter / microVM-adapter.
+service ExecutionProviderService {
+  rpc CreateRuntime(CreateRuntimeRequest) returns (CreateRuntimeResponse);
+  rpc ExecuteCommand(ExecuteCommandRequest) returns (ExecuteCommandResponse);
+  rpc CheckpointRuntime(CheckpointRuntimeRequest) returns (CheckpointRuntimeResponse);
+  rpc TerminateRuntime(TerminateRuntimeRequest) returns (TerminateRuntimeResponse);
+  rpc GetRuntimeStatus(GetRuntimeStatusRequest) returns (GetRuntimeStatusResponse);
+}
+
+message CreateRuntimeRequest {
+  string idempotency_key = 1;
+  WorkspaceIdentity identity = 2;
+  string environment_image_digest = 3;
+  string ide_provider = 4;
+  string extensions_profile = 5;
+  ResourceLimits resources = 6;
+  NetworkPolicySpec network_policy = 7;
+  // Optional checkpoint snapshot URI to rehydrate on recovery.
+  string restore_snapshot_ref = 8;
+  uint64 deadline_ms = 9;
+}
+
+message CreateRuntimeResponse {
+  // Provider-internal handle; never exposed as logical WorkspaceId.
+  string runtime_id = 1;
+  string host_id = 2;
+  RuntimeHealthStatus status = 3;
+  string ide_internal_endpoint = 4;
+  string agent_internal_endpoint = 5;
+}
+
+message ExecuteCommandRequest {
+  string idempotency_key = 1;
+  string workspace_id = 2;
+  string runtime_id = 3;
+  repeated string argv = 4;
+  string working_directory = 5;
+  uint32 timeout_seconds = 6;
+}
+
+message ExecuteCommandResponse {
+  string process_id = 1;
+  int32 exit_code = 2;
+  bool timed_out = 3;
+}
+
+message CheckpointRuntimeRequest {
+  string idempotency_key = 1;
+  string workspace_id = 2;
+  string runtime_id = 3;
+  bool freeze_writes = 4;
+}
+
+message CheckpointRuntimeResponse {
+  string checkpoint_ref = 1;
+  string content_digest = 2;
+  uint64 high_water_seq = 3;
+}
+
+message TerminateRuntimeRequest {
+  string idempotency_key = 1;
+  string workspace_id = 2;
+  string runtime_id = 3;
+  bool force = 4;
+}
+
+message TerminateRuntimeResponse {
+  bool terminated = 1;
+}
+
+message GetRuntimeStatusRequest {
+  string workspace_id = 1;
+  string runtime_id = 2;
+}
+
+message GetRuntimeStatusResponse {
+  string runtime_id = 1;
+  string host_id = 2;
+  RuntimeHealthStatus status = 3;
+  uint64 memory_rss_bytes = 4;
+  uint64 cpu_usage_millis = 5;
+  uint32 active_pids = 6;
+  uint64 disk_used_bytes = 7;
+}
+
+// Narrow workspace-agent API inside the candidate runtime boundary.
+service WorkspaceAgentService {
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc ListFiles(ListFilesRequest) returns (ListFilesResponse);
+  rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
+  rpc WriteFile(WriteFileRequest) returns (WriteFileResponse);
+  rpc DeleteFile(DeleteFileRequest) returns (DeleteFileResponse);
+  rpc StartProcess(StartProcessRequest) returns (StartProcessResponse);
+  rpc StopProcess(StopProcessRequest) returns (StopProcessResponse);
+  rpc RegisterPort(RegisterPortRequest) returns (RegisterPortResponse);
+  rpc FreezeAndCheckpoint(FreezeAndCheckpointRequest) returns (CheckpointRuntimeResponse);
+}
+
+message HeartbeatRequest {
+  string workspace_id = 1;
+  string runtime_id = 2;
+  uint64 high_water_seq = 3;
+  uint32 active_processes = 4;
+  uint32 active_ptys = 5;
+  bool ide_ready = 6;
+}
+
+message HeartbeatResponse {
+  bool lease_valid = 1;
+  uint64 lease_ttl_ms = 2;
+}
+
+message ListFilesRequest {
+  string workspace_id = 1;
+  string relative_dir = 2;
+}
+
+message FileEntry {
+  string relative_path = 1;
+  bool is_dir = 2;
+  uint64 size_bytes = 3;
+  uint64 revision = 4;
+}
+
+message ListFilesResponse {
+  repeated FileEntry entries = 1;
+}
+
+message ReadFileRequest {
+  string workspace_id = 1;
+  string relative_path = 2;
+}
+
+message ReadFileResponse {
+  bytes content = 1;
+  uint64 revision = 2;
+  string sha256 = 3;
+}
+
+message WriteFileRequest {
+  string workspace_id = 1;
+  string relative_path = 2;
+  uint64 op_seq = 3;
+  uint64 expected_revision = 4;
+  bytes content = 5;
+  string sha256 = 6;
+}
+
+message WriteFileResponse {
+  bool conflict = 1;
+  uint64 current_revision = 2;
+  uint64 high_water_seq = 3;
+}
+
+message DeleteFileRequest {
+  string workspace_id = 1;
+  string relative_path = 2;
+  uint64 op_seq = 3;
+  uint64 expected_revision = 4;
+}
+
+message DeleteFileResponse {
+  bool conflict = 1;
+  uint64 high_water_seq = 2;
+}
+
+message StartProcessRequest {
+  string idempotency_key = 1;
+  string workspace_id = 2;
+  repeated string argv = 3;
+  string working_directory = 4;
+  uint32 timeout_seconds = 5;
+}
+
+message StartProcessResponse {
+  // Logical process ID; never raw host OS PID.
+  string process_id = 1;
+}
+
+message StopProcessRequest {
+  string workspace_id = 1;
+  string process_id = 2;
+}
+
+message StopProcessResponse {
+  bool stopped = 1;
+}
+
+message RegisterPortRequest {
+  string workspace_id = 1;
+  string service_name = 2;
+  uint32 internal_port = 3;
+  bool preview_enabled = 4;
+  bool healthy = 5;
+}
+
+message RegisterPortResponse {
+  bool registered = 1;
+}
+
+message FreezeAndCheckpointRequest {
+  string idempotency_key = 1;
+  string workspace_id = 2;
+  uint64 expected_min_seq = 3;
+}

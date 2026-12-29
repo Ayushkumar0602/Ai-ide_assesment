@@ -1,0 +1,404 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://platform.example/schemas/environment-definition/v1/environment-definition.schema.json",
+  "title": "EnvironmentDefinition",
+  "description": "Authoritative, versioned environment specification for Cloud IDE Assessment workspaces (ADR-011).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "source",
+    "ide",
+    "runtimes",
+    "resources",
+    "network",
+    "persistence",
+    "execution"
+  ],
+  "properties": {
+    "apiVersion": {
+      "type": "string",
+      "const": "platform.example/v1"
+    },
+    "kind": {
+      "type": "string",
+      "const": "EnvironmentDefinition"
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 128
+          }
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "revision"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["repository", "starter-template", "candidate-selected"]
+        },
+        "revision": {
+          "type": "string",
+          "pattern": "^sha256:([a-f0-9]{64}|REPLACE_WITH_IMMUTABLE_REPOSITORY_DIGEST)$",
+          "description": "Immutable SHA-256 digest of unpacked repository artifact (placeholder allowed in non-published examples only)."
+        }
+      }
+    },
+    "ide": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "extensionsProfile"],
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": ["vscode-web"]
+        },
+        "extensionsProfile": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+          "description": "Allowlisted pre-packaged extension profile identifier."
+        },
+        "allowCandidateExtensions": {
+          "type": "boolean",
+          "const": false,
+          "default": false
+        }
+      }
+    },
+    "runtimes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "version"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["node", "python", "java", "cpp", "go", "rust"]
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+){0,2}$"
+          },
+          "baseImageDigest": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          }
+        }
+      }
+    },
+    "services": {
+      "type": "array",
+      "default": [],
+      "maxItems": 8,
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/processService" },
+          { "$ref": "#/$defs/managedDatabaseService" },
+          { "$ref": "#/$defs/fixtureService" }
+        ]
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cpuRequest",
+        "cpuLimit",
+        "memoryRequest",
+        "memoryLimit",
+        "workspaceStorage"
+      ],
+      "properties": {
+        "cpuRequest": {
+          "type": "string",
+          "pattern": "^[0-9]+m?$"
+        },
+        "cpuLimit": {
+          "type": "string",
+          "pattern": "^[0-9]+m?$"
+        },
+        "memoryRequest": {
+          "type": "string",
+          "pattern": "^[0-9]+(Mi|Gi)$"
+        },
+        "memoryLimit": {
+          "type": "string",
+          "pattern": "^[0-9]+(Mi|Gi)$"
+        },
+        "workspaceStorage": {
+          "type": "string",
+          "pattern": "^[0-9]+(Mi|Gi)$"
+        },
+        "maxPids": {
+          "type": "integer",
+          "minimum": 32,
+          "maximum": 4096,
+          "default": 512
+        }
+      }
+    },
+    "network": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["defaultEgress", "packageProxy", "workspaceLateralTraffic"],
+      "properties": {
+        "defaultEgress": {
+          "type": "string",
+          "enum": ["deny", "allowlisted"]
+        },
+        "packageProxy": {
+          "type": "string",
+          "enum": ["enabled", "disabled"]
+        },
+        "workspaceLateralTraffic": {
+          "type": "string",
+          "enum": ["deny-all", "deny-except-declared-services"]
+        },
+        "previewPorts": {
+          "type": "array",
+          "default": [],
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1024,
+            "maximum": 65535
+          }
+        },
+        "allowedEgressHosts": {
+          "type": "array",
+          "default": [],
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "maxLength": 253
+          }
+        }
+      }
+    },
+    "persistence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workspaceFiles",
+        "checkpointIntervalSeconds",
+        "finalSubmissionSnapshot"
+      ],
+      "properties": {
+        "workspaceFiles": {
+          "type": "string",
+          "enum": ["durable"]
+        },
+        "checkpointIntervalSeconds": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 300
+        },
+        "finalSubmissionSnapshot": {
+          "type": "string",
+          "enum": ["required"]
+        }
+      }
+    },
+    "execution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["terminal"],
+      "properties": {
+        "terminal": {
+          "type": "boolean"
+        },
+        "buildCommands": {
+          "type": "array",
+          "default": [],
+          "maxItems": 10,
+          "items": { "$ref": "#/$defs/argvCommand" }
+        },
+        "testCommands": {
+          "type": "array",
+          "default": [],
+          "maxItems": 10,
+          "items": { "$ref": "#/$defs/argvCommand" }
+        },
+        "commandTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 1800,
+          "default": 300
+        }
+      }
+    },
+    "aiPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["disabled", "read-only"],
+          "default": "read-only"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "argvCommand": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      }
+    },
+    "healthCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["http", "tcp", "command"]
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/.*"
+        },
+        "intervalSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60,
+          "default": 5
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30,
+          "default": 3
+        }
+      }
+    },
+    "processService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type", "command"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "type": {
+          "type": "string",
+          "const": "process"
+        },
+        "command": { "$ref": "#/$defs/argvCommand" },
+        "workingDirectory": {
+          "type": "string",
+          "pattern": "^/workspace(/.*)?$"
+        },
+        "internalPort": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        },
+        "preview": {
+          "type": "boolean",
+          "default": false
+        },
+        "healthCheck": { "$ref": "#/$defs/healthCheck" },
+        "dependsOn": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        }
+      }
+    },
+    "managedDatabaseService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type", "engine"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "type": {
+          "type": "string",
+          "const": "managed-database"
+        },
+        "engine": {
+          "type": "string",
+          "enum": ["mongodb", "postgres", "mysql", "redis", "sqlite"]
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+){0,2}$"
+        },
+        "optional": {
+          "type": "boolean",
+          "default": false
+        },
+        "isolationClass": {
+          "type": "string",
+          "enum": ["shared-shard", "dedicated", "local-file"],
+          "default": "shared-shard"
+        }
+      }
+    },
+    "fixtureService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type", "artifactDigest", "mountPath"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "type": {
+          "type": "string",
+          "const": "fixture"
+        },
+        "artifactDigest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "mountPath": {
+          "type": "string",
+          "pattern": "^/workspace/fixtures/[a-zA-Z0-9._-]+$"
+        },
+        "readOnly": {
+          "type": "boolean",
+          "const": true,
+          "default": true
+        }
+      }
+    }
+  }
+}

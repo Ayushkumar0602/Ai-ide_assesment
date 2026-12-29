@@ -1,0 +1,2956 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    Json, Router,
+    extract::{
+        DefaultBodyLimit, FromRequestParts, Path, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, HeaderValue, Request, StatusCode, request::Parts},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+};
+use control_plane_application::{
+    ApplicationError, ControlPlaneService, CreateAssessmentCmd, CreateAssessmentVersionCmd,
+    HealthService, RequestWorkspaceRefCmd, StartSessionCmd, TransitionVersionCmd,
+};
+use control_plane_domain::{
+    Assessment, AssessmentLifecycleState, AssessmentVersion, CandidateSession, DomainError,
+    ServiceHealthState, WorkspaceMetadata,
+};
+use control_plane_ports::{
+    CandidateInvite, IdempotentResult, InviteMonitoringRepository, MonitoringEvent,
+    MonitoringPolicy,
+};
+use platform_security::{AuthContext, SecurityError};
+use platform_types::{
+    AssessmentId, AssessmentVersionId, CandidateId, IdempotencyKey, OrganizationId, SessionId,
+    Sha256Digest, StateVersion, WorkspaceId,
+};
+use serde::{Deserialize, Serialize};
+use tower_http::{
+    cors::CorsLayer,
+    request_id::{MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer},
+    timeout::TimeoutLayer,
+    trace::TraceLayer,
+};
+use uuid::Uuid;
+
+#[async_trait::async_trait]
+pub trait RequestAuthenticator: Send + Sync {
+    async fn authenticate(&self, headers: &HeaderMap) -> Result<AuthContext, AuthError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthError(pub String);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalyzeRepoRequest {
+    pub name: String,
+    pub archive_base64: Option<String>,
+    pub use_sample_repo: Option<bool>,
+    #[serde(default)]
+    pub github_url: Option<String>,
+    #[serde(default)]
+    pub template_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DemoBootstrapRequest {
+    #[serde(default)]
+    pub template_id: Option<String>,
+    #[serde(default)]
+    pub github_url: Option<String>,
+    #[serde(default)]
+    pub organization_id: Option<Uuid>,
+    #[serde(default)]
+    pub candidate_email: Option<String>,
+    #[serde(default)]
+    pub candidate_name: Option<String>,
+    #[serde(default)]
+    pub monitoring_policy: Option<MonitoringPolicy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceRuntimeInfo {
+    pub workspace_id: Uuid,
+    pub ide_gateway_url: String,
+    pub preview_url: Option<String>,
+    pub files: Vec<String>,
+    pub instructions: String,
+    pub container_running: bool,
+    #[serde(default)]
+    pub terminal_active: bool,
+    #[serde(default)]
+    pub preview_active: bool,
+    #[serde(default)]
+    pub hidden_test_count: usize,
+    #[serde(default)]
+    pub architecture_mode: String,
+    #[serde(default)]
+    pub assessment_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceTestCaseView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub status: String,
+    #[serde(default)]
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestRunOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    #[serde(default)]
+    pub cases: Vec<WorkspaceTestCaseView>,
+    #[serde(default)]
+    pub hidden_test_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFileEntry {
+    pub relative_path: String,
+    pub revision: u64,
+    pub size_bytes: usize,
+    pub sha256: String,
+    #[serde(default)]
+    pub readonly: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFileContent {
+    pub relative_path: String,
+    pub content: String,
+    pub revision: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub readonly: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReadWorkspaceFileQuery {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteWorkspaceFileRequest {
+    pub relative_path: String,
+    pub content: String,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceTestCasesResponse {
+    pub public_cases: Vec<WorkspaceTestCaseView>,
+    pub hidden_test_count: usize,
+    pub last_run_exit_code: Option<i32>,
+    pub last_run_stdout: String,
+    pub last_run_stderr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiQuestionRequest {
+    pub question: String,
+    #[serde(default)]
+    pub active_file: Option<String>,
+    #[serde(default)]
+    pub context_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiQuestionResponse {
+    pub answer: String,
+    pub model: String,
+    pub total_tokens: u32,
+    pub excluded_hidden_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DemoBootstrapResponse {
+    pub organization_id: Uuid,
+    pub assessment_id: Uuid,
+    pub assessment_version_id: Uuid,
+    pub candidate_id: Uuid,
+    pub session_id: Uuid,
+    pub workspace_id: Uuid,
+    pub bearer_token: String,
+    pub runtime: WorkspaceRuntimeInfo,
+    #[serde(default)]
+    pub invite_code: Option<String>,
+    #[serde(default)]
+    pub invite_email: Option<String>,
+}
+
+/// Interactive on-demand PTY session attached to a workspace.
+#[async_trait::async_trait]
+pub trait WorkspacePtySession: Send + Sync {
+    async fn write_input(&self, bytes: &[u8]) -> Result<(), ApplicationError>;
+    async fn resize(&self, rows: u16, cols: u16) -> Result<(), ApplicationError>;
+    async fn poll_output(&self, cursor: u64) -> Result<(u64, Vec<u8>), ApplicationError>;
+    async fn close(&self) -> Result<(), ApplicationError>;
+}
+
+#[async_trait::async_trait]
+pub trait InteractiveRuntimePort: Send + Sync {
+    async fn analyze_repository(
+        &self,
+        req: AnalyzeRepoRequest,
+    ) -> Result<serde_json::Value, ApplicationError>;
+
+    async fn build_and_validate(
+        &self,
+        repository_digest: &str,
+        environment_definition: &serde_json::Value,
+    ) -> Result<Sha256Digest, ApplicationError>;
+
+    async fn provision_workspace(
+        &self,
+        workspace: &WorkspaceMetadata,
+        version: &AssessmentVersion,
+    ) -> Result<WorkspaceRuntimeInfo, ApplicationError>;
+
+    async fn get_workspace_runtime(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceRuntimeInfo, ApplicationError>;
+
+    async fn reconnect_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceRuntimeInfo, ApplicationError>;
+
+    async fn list_files(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<WorkspaceFileEntry>, ApplicationError>;
+
+    async fn read_file(
+        &self,
+        workspace_id: WorkspaceId,
+        relative_path: &str,
+    ) -> Result<WorkspaceFileContent, ApplicationError>;
+
+    async fn write_file(
+        &self,
+        workspace_id: WorkspaceId,
+        req: WriteWorkspaceFileRequest,
+    ) -> Result<WorkspaceFileContent, ApplicationError>;
+
+    async fn get_test_cases(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceTestCasesResponse, ApplicationError>;
+
+    async fn run_tests(&self, workspace_id: WorkspaceId)
+    -> Result<TestRunOutput, ApplicationError>;
+
+    async fn start_preview(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceRuntimeInfo, ApplicationError>;
+
+    async fn stop_preview(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceRuntimeInfo, ApplicationError>;
+
+    async fn open_terminal(
+        &self,
+        workspace_id: WorkspaceId,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Box<dyn WorkspacePtySession>, ApplicationError>;
+
+    async fn ask_ai(
+        &self,
+        auth: &AuthContext,
+        workspace_id: WorkspaceId,
+        req: AiQuestionRequest,
+    ) -> Result<AiQuestionResponse, ApplicationError>;
+
+    async fn finalize_and_grade(
+        &self,
+        auth: &AuthContext,
+        workspace: &WorkspaceMetadata,
+        version: &AssessmentVersion,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<serde_json::Value, ApplicationError>;
+
+    async fn reset_workspace(&self, workspace_id: WorkspaceId) -> Result<(), ApplicationError>;
+
+    async fn reset_workspace_code(
+        &self,
+        workspace_id: WorkspaceId,
+        version: &AssessmentVersion,
+    ) -> Result<WorkspaceRuntimeInfo, ApplicationError>;
+}
+
+#[derive(Clone)]
+pub struct ApiState {
+    pub health: Arc<HealthService>,
+    pub control_plane: Arc<ControlPlaneService>,
+    pub authenticator: Arc<dyn RequestAuthenticator>,
+    pub runtime: Option<Arc<dyn InteractiveRuntimePort>>,
+    pub invites: Option<Arc<dyn InviteMonitoringRepository>>,
+}
+
+#[derive(Clone, Default)]
+struct UuidRequestId;
+
+impl MakeRequestId for UuidRequestId {
+    fn make_request_id<B>(&mut self, _request: &Request<B>) -> Option<RequestId> {
+        let id = Uuid::new_v4().to_string();
+        HeaderValue::from_str(&id).ok().map(RequestId::new)
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct HealthStatusDto {
+    status: &'static str,
+    service: String,
+    version: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorResponseDto {
+    code: &'static str,
+    message: String,
+    retryable: bool,
+    request_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateAssessmentBody {
+    organization_id: Uuid,
+    title: String,
+    duration_minutes: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateAssessmentVersionBody {
+    repository_digest: String,
+    environment_definition: serde_json::Value,
+    expected_assessment_version: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ValidateAssessmentBody {
+    version_number: u32,
+    expected_state_version: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct PublishAssessmentBody {
+    version_number: u32,
+    expected_state_version: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSessionBody {
+    organization_id: Uuid,
+    assessment_id: Uuid,
+    assessment_version_id: Uuid,
+    candidate_id: Uuid,
+    selected_runtime_profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateWorkspaceBody {
+    session_id: Uuid,
+}
+
+#[derive(Debug, Serialize)]
+struct AssessmentDto {
+    assessment_id: Uuid,
+    organization_id: Uuid,
+    title: String,
+    latest_version_number: Option<u32>,
+    state: AssessmentLifecycleState,
+    version: u64,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<Assessment> for AssessmentDto {
+    fn from(a: Assessment) -> Self {
+        Self {
+            assessment_id: a.assessment_id.as_uuid(),
+            organization_id: a.organization_id.as_uuid(),
+            title: a.title,
+            latest_version_number: a.latest_version_number,
+            state: a.state,
+            version: a.version.value(),
+            created_at: a.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct AssessmentVersionDto {
+    assessment_version_id: Uuid,
+    assessment_id: Uuid,
+    version_number: u32,
+    state: AssessmentLifecycleState,
+    state_version: u64,
+    repository_digest: String,
+    environment_image_digest: Option<String>,
+    immutable: bool,
+}
+
+impl From<AssessmentVersion> for AssessmentVersionDto {
+    fn from(v: AssessmentVersion) -> Self {
+        Self {
+            assessment_version_id: v.assessment_version_id.as_uuid(),
+            assessment_id: v.assessment_id.as_uuid(),
+            version_number: v.version_number,
+            state: v.state,
+            state_version: v.state_version.value(),
+            repository_digest: v.repository_digest.as_str().to_string(),
+            environment_image_digest: v.environment_image_digest.map(|d| d.as_str().to_string()),
+            immutable: v.immutable,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct CandidateSessionDto {
+    session_id: Uuid,
+    organization_id: Uuid,
+    assessment_id: Uuid,
+    assessment_version_id: Uuid,
+    candidate_id: Uuid,
+    workspace_id: Option<Uuid>,
+    state: control_plane_domain::SessionLifecycleState,
+    state_version: u64,
+    started_at: chrono::DateTime<chrono::Utc>,
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<CandidateSession> for CandidateSessionDto {
+    fn from(s: CandidateSession) -> Self {
+        Self {
+            session_id: s.session_id.as_uuid(),
+            organization_id: s.organization_id.as_uuid(),
+            assessment_id: s.assessment_id.as_uuid(),
+            assessment_version_id: s.assessment_version_id.as_uuid(),
+            candidate_id: s.candidate_id.as_uuid(),
+            workspace_id: s.workspace_id.map(|w| w.as_uuid()),
+            state: s.state,
+            state_version: s.state_version.value(),
+            started_at: s.started_at,
+            expires_at: s.expires_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceViewDto {
+    workspace_id: Uuid,
+    session_id: Uuid,
+    assessment_version_id: Uuid,
+    cell_id: String,
+    state: control_plane_domain::WorkspaceLifecycleState,
+    state_version: u64,
+    revision_high_water_mark: u64,
+    last_checkpoint_at: Option<chrono::DateTime<chrono::Utc>>,
+    ide_gateway_url: Option<String>,
+}
+
+impl From<WorkspaceMetadata> for WorkspaceViewDto {
+    fn from(w: WorkspaceMetadata) -> Self {
+        Self {
+            workspace_id: w.workspace_id.as_uuid(),
+            session_id: w.session_id.as_uuid(),
+            assessment_version_id: w.assessment_version_id.as_uuid(),
+            cell_id: w.cell_id.as_str().to_string(),
+            state: w.state,
+            state_version: w.state_version.value(),
+            revision_high_water_mark: w.revision_high_water_mark,
+            last_checkpoint_at: w.last_checkpoint_at,
+            ide_gateway_url: None,
+        }
+    }
+}
+
+pub fn build_router(state: ApiState, request_timeout: Duration, max_body_bytes: usize) -> Router {
+    let x_request_id = http::HeaderName::from_static("x-request-id");
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/v1/demo/bootstrap", post(bootstrap_demo))
+        .route(
+            "/v1/assessments",
+            get(list_assessments).post(create_assessment),
+        )
+        .route("/v1/assessments/analyze", post(analyze_assessment_repo))
+        .route("/v1/assessments/{assessment_id}", get(get_assessment))
+        .route(
+            "/v1/assessments/{assessment_id}/versions",
+            post(create_assessment_version),
+        )
+        .route(
+            "/v1/assessments/{assessment_id}/validate",
+            post(validate_assessment),
+        )
+        .route(
+            "/v1/assessments/{assessment_id}/publish",
+            post(publish_assessment),
+        )
+        .route("/v1/sessions", post(create_session))
+        .route("/v1/sessions/{session_id}", get(get_session))
+        .route("/v1/workspaces", post(create_workspace))
+        .route("/v1/workspaces/{workspace_id}", get(get_workspace))
+        .route(
+            "/v1/workspaces/{workspace_id}/reconnect",
+            post(reconnect_workspace),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/files",
+            get(list_workspace_files),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/files/read",
+            get(read_workspace_file),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/files/write",
+            put(write_workspace_file),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/test-cases",
+            get(get_workspace_test_cases),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/run-tests",
+            post(run_workspace_tests),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/preview/start",
+            post(start_workspace_preview),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/preview/stop",
+            post(stop_workspace_preview),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/terminal/ws",
+            get(workspace_terminal_ws),
+        )
+        .route("/v1/workspaces/{workspace_id}/ai", post(ask_workspace_ai))
+        .route(
+            "/v1/workspaces/{workspace_id}/reset-code",
+            post(reset_workspace_code_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/finalize",
+            post(finalize_workspace),
+        )
+        .route("/v1/invites", get(list_invites).post(create_invite))
+        .route(
+            "/v1/invites/{invite_id}/monitoring",
+            put(update_invite_monitoring),
+        )
+        .route("/v1/invites/{invite_id}/events", get(list_invite_events))
+        .route("/v1/invites/{invite_id}/reset", post(reset_invite_session))
+        .route("/v1/candidate/invite-info", get(get_candidate_invite_info))
+        .route("/v1/candidate/login", post(candidate_login))
+        .route(
+            "/v1/candidate/invites/{invite_id}/start",
+            post(start_candidate_invite),
+        )
+        .route(
+            "/v1/candidate/invites/{invite_id}/event",
+            post(record_candidate_monitoring_event),
+        )
+        .with_state(state)
+        .layer(CorsLayer::permissive())
+        .layer(DefaultBodyLimit::max(max_body_bytes))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            request_timeout,
+        ))
+        .layer(TraceLayer::new_for_http())
+        .layer(PropagateRequestIdLayer::new(x_request_id.clone()))
+        .layer(SetRequestIdLayer::new(x_request_id, UuidRequestId))
+}
+
+fn request_id_from(headers: &HeaderMap) -> String {
+    headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn extract_idempotency_key(headers: &HeaderMap, req_id: &str) -> Result<IdempotencyKey, Response> {
+    let raw = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "MISSING_IDEMPOTENCY_KEY",
+                "Idempotency-Key header is required",
+                false,
+                req_id,
+            )
+        })?;
+    IdempotencyKey::parse(raw).map_err(|e| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_IDEMPOTENCY_KEY",
+            &e.to_string(),
+            false,
+            req_id,
+        )
+    })
+}
+
+fn error_response(
+    status: StatusCode,
+    code: &'static str,
+    message: &str,
+    retryable: bool,
+    request_id: &str,
+) -> Response {
+    (
+        status,
+        Json(ErrorResponseDto {
+            code,
+            message: message.to_string(),
+            retryable,
+            request_id: request_id.to_string(),
+        }),
+    )
+        .into_response()
+}
+
+fn map_app_error(err: ApplicationError, req_id: &str) -> Response {
+    match err {
+        ApplicationError::Security(SecurityError::UnsafePath(m)) => {
+            error_response(StatusCode::BAD_REQUEST, "UNSAFE_PATH", &m, false, req_id)
+        }
+        ApplicationError::Security(e) => error_response(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            &e.to_string(),
+            false,
+            req_id,
+        ),
+        ApplicationError::Domain(DomainError::Validation(m)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "VALIDATION_ERROR",
+            &m,
+            false,
+            req_id,
+        ),
+        ApplicationError::Domain(DomainError::NotFound(m)) => {
+            error_response(StatusCode::NOT_FOUND, "NOT_FOUND", &m, false, req_id)
+        }
+        ApplicationError::Domain(
+            e @ (DomainError::ConcurrencyConflict { .. }
+            | DomainError::InvalidTransition { .. }
+            | DomainError::Immutable(_)
+            | DomainError::IdempotencyConflict(_)),
+        ) => error_response(
+            StatusCode::CONFLICT,
+            "CONFLICT",
+            &e.to_string(),
+            false,
+            req_id,
+        ),
+        ApplicationError::Domain(DomainError::Forbidden(m)) => {
+            error_response(StatusCode::FORBIDDEN, "FORBIDDEN", &m, false, req_id)
+        }
+        ApplicationError::Infrastructure(m) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "INFRASTRUCTURE_UNAVAILABLE",
+            &m,
+            true,
+            req_id,
+        ),
+    }
+}
+
+struct AuthenticatedCaller(AuthContext);
+
+impl FromRequestParts<ApiState> for AuthenticatedCaller {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ApiState,
+    ) -> Result<Self, Self::Rejection> {
+        let req_id = request_id_from(&parts.headers);
+        state
+            .authenticator
+            .authenticate(&parts.headers)
+            .await
+            .map(Self)
+            .map_err(|e| {
+                error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "UNAUTHORIZED",
+                    &e.0,
+                    false,
+                    &req_id,
+                )
+            })
+    }
+}
+
+async fn healthz(State(state): State<ApiState>) -> Response {
+    let report = state.health.liveness();
+    (
+        StatusCode::OK,
+        Json(HealthStatusDto {
+            status: "ok",
+            service: report.service,
+            version: report.version,
+        }),
+    )
+        .into_response()
+}
+
+async fn readyz(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let req_id = request_id_from(&headers);
+    let report = state.health.readiness().await;
+    match report.status {
+        ServiceHealthState::Healthy => (
+            StatusCode::OK,
+            Json(HealthStatusDto {
+                status: "ok",
+                service: report.service,
+                version: report.version,
+            }),
+        )
+            .into_response(),
+        ServiceHealthState::Degraded => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DEPENDENCY_NOT_READY",
+            &format!(
+                "dependencies not ready: {}",
+                report.failed_dependencies.join(", ")
+            ),
+            true,
+            &req_id,
+        ),
+    }
+}
+
+async fn create_assessment(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Json(body): Json<CreateAssessmentBody>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let cmd = CreateAssessmentCmd {
+        organization_id: OrganizationId::from_uuid(body.organization_id),
+        title: body.title,
+        duration_minutes: body.duration_minutes,
+    };
+    match state.control_plane.create_assessment(&auth, cmd).await {
+        Ok(a) => (StatusCode::CREATED, Json(AssessmentDto::from(a))).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn list_assessments(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    match state
+        .control_plane
+        .list_assessments(&auth, auth.organization_id)
+        .await
+    {
+        Ok(list) => {
+            let dtos: Vec<AssessmentDto> = list.into_iter().map(AssessmentDto::from).collect();
+            (StatusCode::OK, Json(dtos)).into_response()
+        }
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn analyze_assessment_repo(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(_auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Json(body): Json<AnalyzeRepoRequest>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let Some(rt) = &state.runtime else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "RUNTIME_DISABLED",
+            "interactive runtime port is not configured",
+            false,
+            &req_id,
+        );
+    };
+    match rt.analyze_repository(body).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn get_assessment(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(assessment_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    match state
+        .control_plane
+        .get_assessment(
+            &auth,
+            auth.organization_id,
+            AssessmentId::from_uuid(assessment_id),
+        )
+        .await
+    {
+        Ok(a) => (StatusCode::OK, Json(AssessmentDto::from(a))).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn create_assessment_version(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(assessment_id): Path<Uuid>,
+    Json(body): Json<CreateAssessmentVersionBody>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let digest = match Sha256Digest::parse(body.repository_digest) {
+        Ok(d) => d,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_DIGEST",
+                &e.to_string(),
+                false,
+                &req_id,
+            );
+        }
+    };
+    let expected_ver = body
+        .expected_assessment_version
+        .and_then(StateVersion::from_u64);
+    let cmd = CreateAssessmentVersionCmd {
+        organization_id: auth.organization_id,
+        assessment_id: AssessmentId::from_uuid(assessment_id),
+        repository_digest: digest,
+        environment_definition: body.environment_definition,
+        expected_assessment_version: expected_ver,
+    };
+    match state
+        .control_plane
+        .create_assessment_version(&auth, cmd)
+        .await
+    {
+        Ok(v) => (StatusCode::CREATED, Json(AssessmentVersionDto::from(v))).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn validate_assessment(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(assessment_id): Path<Uuid>,
+    Json(body): Json<ValidateAssessmentBody>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let Some(expected) = StateVersion::from_u64(body.expected_state_version) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_STATE_VERSION",
+            "expected_state_version must be >= 1",
+            false,
+            &req_id,
+        );
+    };
+    if let Some(rt) = &state.runtime {
+        // Drive full DRAFT -> ANALYZING -> BUILDING -> VALIDATING -> READY lifecycle with real sandbox build.
+        let mut ver = match state
+            .control_plane
+            .transition_assessment_version(
+                &auth,
+                TransitionVersionCmd {
+                    organization_id: auth.organization_id,
+                    assessment_id: AssessmentId::from_uuid(assessment_id),
+                    version_number: body.version_number,
+                    next_state: AssessmentLifecycleState::Analyzing,
+                    expected_state_version: expected,
+                    environment_image_digest: None,
+                },
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return map_app_error(e, &req_id),
+        };
+        let img_digest = match rt
+            .build_and_validate(ver.repository_digest.as_str(), &ver.environment_definition)
+            .await
+        {
+            Ok(d) => d,
+            Err(e) => return map_app_error(e, &req_id),
+        };
+        for (st, img) in [
+            (AssessmentLifecycleState::Building, None),
+            (AssessmentLifecycleState::Validating, None),
+            (AssessmentLifecycleState::Ready, Some(img_digest)),
+        ] {
+            ver = match state
+                .control_plane
+                .transition_assessment_version(
+                    &auth,
+                    TransitionVersionCmd {
+                        organization_id: auth.organization_id,
+                        assessment_id: AssessmentId::from_uuid(assessment_id),
+                        version_number: body.version_number,
+                        next_state: st,
+                        expected_state_version: ver.state_version,
+                        environment_image_digest: img,
+                    },
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => return map_app_error(e, &req_id),
+            };
+        }
+        return (StatusCode::ACCEPTED, Json(AssessmentVersionDto::from(ver))).into_response();
+    }
+    let cmd = TransitionVersionCmd {
+        organization_id: auth.organization_id,
+        assessment_id: AssessmentId::from_uuid(assessment_id),
+        version_number: body.version_number,
+        next_state: AssessmentLifecycleState::Analyzing,
+        expected_state_version: expected,
+        environment_image_digest: None,
+    };
+    match state
+        .control_plane
+        .transition_assessment_version(&auth, cmd)
+        .await
+    {
+        Ok(v) => (StatusCode::ACCEPTED, Json(AssessmentVersionDto::from(v))).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn publish_assessment(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(assessment_id): Path<Uuid>,
+    Json(body): Json<PublishAssessmentBody>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let Some(expected) = StateVersion::from_u64(body.expected_state_version) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_STATE_VERSION",
+            "expected_state_version must be >= 1",
+            false,
+            &req_id,
+        );
+    };
+    let cmd = TransitionVersionCmd {
+        organization_id: auth.organization_id,
+        assessment_id: AssessmentId::from_uuid(assessment_id),
+        version_number: body.version_number,
+        next_state: AssessmentLifecycleState::Published,
+        expected_state_version: expected,
+        environment_image_digest: None,
+    };
+    match state
+        .control_plane
+        .transition_assessment_version(&auth, cmd)
+        .await
+    {
+        Ok(v) => (StatusCode::OK, Json(AssessmentVersionDto::from(v))).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn create_session(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Json(body): Json<CreateSessionBody>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let idem = match extract_idempotency_key(&headers, &req_id) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let cmd = StartSessionCmd {
+        organization_id: OrganizationId::from_uuid(body.organization_id),
+        assessment_id: AssessmentId::from_uuid(body.assessment_id),
+        assessment_version_id: AssessmentVersionId::from_uuid(body.assessment_version_id),
+        candidate_id: CandidateId::from_uuid(body.candidate_id),
+        selected_runtime_profile: body.selected_runtime_profile,
+        idempotency_key: idem,
+    };
+    match state.control_plane.start_session(&auth, cmd).await {
+        Ok(IdempotentResult::Created(s)) => {
+            (StatusCode::CREATED, Json(CandidateSessionDto::from(s))).into_response()
+        }
+        Ok(IdempotentResult::Existing(s)) => {
+            (StatusCode::OK, Json(CandidateSessionDto::from(s))).into_response()
+        }
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn get_session(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(session_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    match state
+        .control_plane
+        .get_session(
+            &auth,
+            auth.organization_id,
+            SessionId::from_uuid(session_id),
+        )
+        .await
+    {
+        Ok(s) => (StatusCode::OK, Json(CandidateSessionDto::from(s))).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn create_workspace(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Json(body): Json<CreateWorkspaceBody>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let idem = match extract_idempotency_key(&headers, &req_id) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let cmd = RequestWorkspaceRefCmd {
+        organization_id: auth.organization_id,
+        session_id: SessionId::from_uuid(body.session_id),
+        idempotency_key: idem,
+    };
+    match state.control_plane.request_workspace_ref(&auth, cmd).await {
+        Ok(IdempotentResult::Created(w)) => {
+            let mut dto = WorkspaceViewDto::from(w.clone());
+            if let Some(rt) = &state.runtime
+                && let Ok(sess) = state
+                    .control_plane
+                    .get_session(&auth, auth.organization_id, w.session_id)
+                    .await
+                && let Ok(ver) = state
+                    .control_plane
+                    .get_assessment_version(&auth, auth.organization_id, sess.assessment_version_id)
+                    .await
+                && let Ok(info) = rt.provision_workspace(&w, &ver).await
+            {
+                dto.ide_gateway_url = Some(info.ide_gateway_url);
+            }
+            (StatusCode::ACCEPTED, Json(dto)).into_response()
+        }
+        Ok(IdempotentResult::Existing(w)) => {
+            let mut dto = WorkspaceViewDto::from(w.clone());
+            if let Some(rt) = &state.runtime
+                && let Ok(info) = rt.get_workspace_runtime(w.workspace_id).await
+            {
+                dto.ide_gateway_url = Some(info.ide_gateway_url);
+            }
+            (StatusCode::OK, Json(dto)).into_response()
+        }
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn get_workspace(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    match state
+        .control_plane
+        .get_workspace_ref(
+            &auth,
+            auth.organization_id,
+            WorkspaceId::from_uuid(workspace_id),
+        )
+        .await
+    {
+        Ok(w) => {
+            if let Some(rt) = &state.runtime
+                && let Ok(info) = rt.get_workspace_runtime(w.workspace_id).await
+            {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "workspace": WorkspaceViewDto::from(w),
+                        "runtime": info,
+                    })),
+                )
+                    .into_response();
+            }
+            (StatusCode::OK, Json(WorkspaceViewDto::from(w))).into_response()
+        }
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn authorize_workspace_runtime(
+    state: &ApiState,
+    auth: &AuthContext,
+    workspace_id: Uuid,
+    req_id: &str,
+) -> Result<(WorkspaceMetadata, Arc<dyn InteractiveRuntimePort>), Response> {
+    let ws = state
+        .control_plane
+        .get_workspace_ref(
+            auth,
+            auth.organization_id,
+            WorkspaceId::from_uuid(workspace_id),
+        )
+        .await
+        .map_err(|e| map_app_error(e, req_id))?;
+    let rt = state.runtime.as_ref().cloned().ok_or_else(|| {
+        error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "RUNTIME_DISABLED",
+            "interactive runtime port not configured",
+            false,
+            req_id,
+        )
+    })?;
+    Ok((ws, rt))
+}
+
+async fn reconnect_workspace(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let (ws, rt) = match authorize_workspace_runtime(&state, &auth, workspace_id, &req_id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    match rt.reconnect_workspace(ws.workspace_id).await {
+        Ok(info) => (StatusCode::OK, Json(info)).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn list_workspace_files(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let (ws, rt) = match authorize_workspace_runtime(&state, &auth, workspace_id, &req_id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    match rt.list_files(ws.workspace_id).await {
+        Ok(files) => (StatusCode::OK, Json(files)).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn read_workspace_file(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    Query(query): Query<ReadWorkspaceFileQuery>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let (ws, rt) = match authorize_workspace_runtime(&state, &auth, workspace_id, &req_id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    match rt.read_file(ws.workspace_id, &query.path).await {
+        Ok(file) => (StatusCode::OK, Json(file)).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn write_workspace_file(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    Json(body): Json<WriteWorkspaceFileRequest>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let (ws, rt) = match authorize_workspace_runtime(&state, &auth, workspace_id, &req_id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    match rt.write_file(ws.workspace_id, body).await {
+        Ok(file) => (StatusCode::OK, Json(file)).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn get_workspace_test_cases(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let (ws, rt) = match authorize_workspace_runtime(&state, &auth, workspace_id, &req_id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    match rt.get_test_cases(ws.workspace_id).await {
+        Ok(cases) => (StatusCode::OK, Json(cases)).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn run_workspace_tests(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let (ws, rt) = match authorize_workspace_runtime(&state, &auth, workspace_id, &req_id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    match rt.run_tests(ws.workspace_id).await {
+        Ok(out) => {
+            if let Some(inv_repo) = &state.invites {
+                let passed = out.cases.iter().filter(|c| c.status == "passed").count();
+                let total = out.cases.len();
+                let _ = inv_repo
+                    .update_test_progress(
+                        ws.workspace_id,
+                        u32::try_from(passed).unwrap_or(0),
+                        u32::try_from(total).unwrap_or(0),
+                        chrono::Utc::now(),
+                    )
+                    .await;
+                if let Ok(Some(inv)) = inv_repo.find_invite_by_workspace(ws.workspace_id).await {
+                    let _ = inv_repo
+                        .record_monitoring_event(&MonitoringEvent {
+                            event_id: Uuid::new_v4(),
+                            invite_id: inv.invite_id,
+                            organization_id: inv.organization_id,
+                            workspace_id: Some(ws.workspace_id),
+                            event_type: "test_run".to_string(),
+                            detail: format!(
+                                "Public tests: {passed}/{total} passed (exit {})",
+                                out.exit_code
+                            ),
+                            created_at: chrono::Utc::now(),
+                        })
+                        .await;
+                }
+            }
+            (StatusCode::OK, Json(out)).into_response()
+        }
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn start_workspace_preview(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let (ws, rt) = match authorize_workspace_runtime(&state, &auth, workspace_id, &req_id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    match rt.start_preview(ws.workspace_id).await {
+        Ok(info) => (StatusCode::OK, Json(info)).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn stop_workspace_preview(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let (ws, rt) = match authorize_workspace_runtime(&state, &auth, workspace_id, &req_id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    match rt.stop_preview(ws.workspace_id).await {
+        Ok(info) => (StatusCode::OK, Json(info)).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TerminalClientMsg {
+    Auth {
+        token: String,
+        rows: Option<u16>,
+        cols: Option<u16>,
+    },
+    Input {
+        data: String,
+    },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+}
+
+async fn workspace_terminal_ws(
+    State(state): State<ApiState>,
+    Path(workspace_id): Path<Uuid>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws.on_upgrade(move |socket| handle_terminal_socket(state, workspace_id, socket))
+}
+
+async fn handle_terminal_socket(state: ApiState, workspace_id: Uuid, mut socket: WebSocket) {
+    let auth_frame = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await;
+    let Ok(Some(Ok(Message::Text(first_text)))) = auth_frame else {
+        let _ = socket
+            .send(Message::Text(
+                serde_json::json!({ "type": "error", "message": "authentication frame required" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        return;
+    };
+
+    let Ok(TerminalClientMsg::Auth { token, rows, cols }) = serde_json::from_str(&first_text)
+    else {
+        let _ = socket
+            .send(Message::Text(
+                serde_json::json!({ "type": "error", "message": "invalid auth frame" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        return;
+    };
+
+    let mut headers = HeaderMap::new();
+    let Ok(header_val) = HeaderValue::from_str(&format!("Bearer {token}")) else {
+        return;
+    };
+    headers.insert(http::header::AUTHORIZATION, header_val);
+
+    let Ok(auth) = state.authenticator.authenticate(&headers).await else {
+        let _ = socket
+            .send(Message::Text(
+                serde_json::json!({ "type": "error", "message": "unauthorized terminal session" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        return;
+    };
+
+    let Ok(ws_meta) = state
+        .control_plane
+        .get_workspace_ref(
+            &auth,
+            auth.organization_id,
+            WorkspaceId::from_uuid(workspace_id),
+        )
+        .await
+    else {
+        let _ = socket
+            .send(Message::Text(
+                serde_json::json!({ "type": "error", "message": "workspace forbidden or missing" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        return;
+    };
+
+    let Some(rt) = state.runtime.as_ref().cloned() else {
+        let _ = socket
+            .send(Message::Text(
+                serde_json::json!({ "type": "error", "message": "runtime disabled" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        return;
+    };
+
+    let pty = match rt
+        .open_terminal(
+            ws_meta.workspace_id,
+            rows.unwrap_or(24).clamp(4, 120),
+            cols.unwrap_or(90).clamp(20, 300),
+        )
+        .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = socket
+                .send(Message::Text(
+                    serde_json::json!({ "type": "error", "message": err.to_string() })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            return;
+        }
+    };
+
+    let _ = socket
+        .send(Message::Text(
+            serde_json::json!({ "type": "ready", "message": "On-demand workspace terminal connected\r\n" })
+                .to_string()
+                .into(),
+        ))
+        .await;
+
+    let mut cursor = 0u64;
+    let mut poll_tick = tokio::time::interval(Duration::from_millis(25));
+    let idle_deadline = tokio::time::sleep(Duration::from_secs(1800));
+    tokio::pin!(idle_deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut idle_deadline => {
+                let _ = socket.send(Message::Text(
+                    serde_json::json!({ "type": "output", "data": "\r\n[terminal closed due to idle timeout to reclaim compute]\r\n" }).to_string().into()
+                )).await;
+                break;
+            }
+            _ = poll_tick.tick() => {
+                match pty.poll_output(cursor).await {
+                    Ok((next_cursor, bytes)) if !bytes.is_empty() => {
+                        cursor = next_cursor;
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        if socket.send(Message::Text(
+                            serde_json::json!({ "type": "output", "data": text }).to_string().into()
+                        )).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok((next_cursor, _)) => {
+                        cursor = next_cursor;
+                    }
+                    Err(_) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(txt))) => {
+                        if let Ok(msg) = serde_json::from_str::<TerminalClientMsg>(&txt) {
+                            match msg {
+                                TerminalClientMsg::Input { data } => {
+                                    if pty.write_input(data.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                TerminalClientMsg::Resize { rows, cols } => {
+                                    let _ = pty.resize(rows.clamp(4, 120), cols.clamp(20, 300)).await;
+                                }
+                                TerminalClientMsg::Auth { .. } => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+
+    let _ = pty.close().await;
+}
+
+async fn ask_workspace_ai(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    Json(body): Json<AiQuestionRequest>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let (ws, rt) = match authorize_workspace_runtime(&state, &auth, workspace_id, &req_id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    match rt.ask_ai(&auth, ws.workspace_id, body).await {
+        Ok(ans) => (StatusCode::OK, Json(ans)).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn finalize_workspace(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let idem = match extract_idempotency_key(&headers, &req_id) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let ws = match state
+        .control_plane
+        .get_workspace_ref(
+            &auth,
+            auth.organization_id,
+            WorkspaceId::from_uuid(workspace_id),
+        )
+        .await
+    {
+        Ok(w) => w,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+    let Some(rt) = &state.runtime else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "RUNTIME_DISABLED",
+            "interactive runtime port not configured",
+            false,
+            &req_id,
+        );
+    };
+    let ver = match state
+        .control_plane
+        .get_assessment_version(&auth, auth.organization_id, ws.assessment_version_id)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+    match rt.finalize_and_grade(&auth, &ws, &ver, idem).await {
+        Ok(res) => {
+            if let Some(inv_repo) = &state.invites {
+                let p = res["evaluation"]["passed_tests"].as_u64().unwrap_or(0);
+                let t = res["evaluation"]["total_tests"].as_u64().unwrap_or(0);
+                let score = format!("{p}/{t}");
+                let _ = inv_repo
+                    .mark_submitted(ws.workspace_id, &score, chrono::Utc::now())
+                    .await;
+                if let Ok(Some(inv)) = inv_repo.find_invite_by_workspace(ws.workspace_id).await {
+                    let _ = inv_repo
+                        .record_monitoring_event(&MonitoringEvent {
+                            event_id: Uuid::new_v4(),
+                            invite_id: inv.invite_id,
+                            organization_id: inv.organization_id,
+                            workspace_id: Some(ws.workspace_id),
+                            event_type: "submit".to_string(),
+                            detail: format!("Assessment submitted ({score} hidden tests passed)"),
+                            created_at: chrono::Utc::now(),
+                        })
+                        .await;
+                }
+            }
+            (StatusCode::ACCEPTED, Json(res)).into_response()
+        }
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn reset_workspace_code_handler(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let (ws, rt) = match authorize_workspace_runtime(&state, &auth, workspace_id, &req_id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    let ver = match state
+        .control_plane
+        .get_assessment_version(&auth, auth.organization_id, ws.assessment_version_id)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+    match rt.reset_workspace_code(ws.workspace_id, &ver).await {
+        Ok(info) => {
+            if let Some(inv_repo) = &state.invites
+                && let Ok(Some(inv)) = inv_repo.find_invite_by_workspace(ws.workspace_id).await
+            {
+                let _ = inv_repo
+                    .record_monitoring_event(&MonitoringEvent {
+                        event_id: Uuid::new_v4(),
+                        invite_id: inv.invite_id,
+                        organization_id: inv.organization_id,
+                        workspace_id: Some(ws.workspace_id),
+                        event_type: "code_reset".to_string(),
+                        detail: "Candidate reset starter code".to_string(),
+                        created_at: chrono::Utc::now(),
+                    })
+                    .await;
+            }
+            (StatusCode::OK, Json(info)).into_response()
+        }
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateInviteBody {
+    assessment_id: Uuid,
+    assessment_version_id: Uuid,
+    candidate_email: String,
+    candidate_name: String,
+    #[serde(default)]
+    monitoring_policy: Option<MonitoringPolicy>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CandidateLoginBody {
+    invite_code: String,
+    email: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InviteInfoQuery {
+    invite: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordEventBody {
+    event_type: String,
+    detail: String,
+}
+
+async fn create_invite(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Json(body): Json<CreateInviteBody>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    if let Err(e) = auth.require_recruiter(auth.organization_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    let Some(inv_repo) = &state.invites else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "INVITES_DISABLED",
+            "invite persistence store not configured",
+            false,
+            &req_id,
+        );
+    };
+    let email = body.candidate_email.trim().to_ascii_lowercase();
+    if !email.contains('@') {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_EMAIL",
+            "Valid candidate email is required",
+            false,
+            &req_id,
+        );
+    }
+
+    let assessment = match state
+        .control_plane
+        .get_assessment(
+            &auth,
+            auth.organization_id,
+            AssessmentId::from_uuid(body.assessment_id),
+        )
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+    let ver = match state
+        .control_plane
+        .get_assessment_version(
+            &auth,
+            auth.organization_id,
+            AssessmentVersionId::from_uuid(body.assessment_version_id),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+
+    let invite_id = Uuid::new_v4();
+    let invite_code = format!("HR-{}", invite_id.to_string()[..8].to_ascii_uppercase());
+    let invite = CandidateInvite {
+        invite_id,
+        invite_code,
+        organization_id: auth.organization_id,
+        assessment_id: assessment.assessment_id,
+        assessment_version_id: ver.assessment_version_id,
+        assessment_title: assessment.title,
+        duration_minutes: assessment.duration_minutes,
+        candidate_id: CandidateId::new_v4(),
+        candidate_email: email,
+        candidate_name: if body.candidate_name.trim().is_empty() {
+            "Candidate".to_string()
+        } else {
+            body.candidate_name.trim().to_string()
+        },
+        status: "INVITED".to_string(),
+        session_id: None,
+        workspace_id: None,
+        monitoring_policy: body.monitoring_policy.unwrap_or_default(),
+        tab_switch_count: 0,
+        paste_event_count: 0,
+        reset_count: 0,
+        last_test_passed: 0,
+        last_test_total: 0,
+        submission_score: None,
+        last_heartbeat_at: None,
+        started_at: None,
+        submitted_at: None,
+        created_at: chrono::Utc::now(),
+    };
+
+    match inv_repo.create_invite(&invite).await {
+        Ok(()) => (StatusCode::CREATED, Json(invite)).into_response(),
+        Err(e) => map_app_error(e.into(), &req_id),
+    }
+}
+
+async fn list_invites(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    if let Err(e) = auth.require_recruiter(auth.organization_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    let Some(inv_repo) = &state.invites else {
+        return (StatusCode::OK, Json(Vec::<CandidateInvite>::new())).into_response();
+    };
+    match inv_repo.list_invites(auth.organization_id).await {
+        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
+        Err(e) => map_app_error(e.into(), &req_id),
+    }
+}
+
+async fn update_invite_monitoring(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(invite_id): Path<Uuid>,
+    Json(policy): Json<MonitoringPolicy>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    if let Err(e) = auth.require_recruiter(auth.organization_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    let Some(inv_repo) = &state.invites else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "INVITES_DISABLED",
+            "invite persistence store not configured",
+            false,
+            &req_id,
+        );
+    };
+    match inv_repo
+        .update_monitoring_policy(invite_id, auth.organization_id, &policy)
+        .await
+    {
+        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
+        Err(e) => map_app_error(e.into(), &req_id),
+    }
+}
+
+async fn list_invite_events(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(invite_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    if let Err(e) = auth.require_recruiter(auth.organization_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    let Some(inv_repo) = &state.invites else {
+        return (StatusCode::OK, Json(Vec::<MonitoringEvent>::new())).into_response();
+    };
+    match inv_repo
+        .list_monitoring_events(invite_id, auth.organization_id)
+        .await
+    {
+        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
+        Err(e) => map_app_error(e.into(), &req_id),
+    }
+}
+
+async fn reset_invite_session(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(invite_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    if let Err(e) = auth.require_recruiter(auth.organization_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    let Some(inv_repo) = &state.invites else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "INVITES_DISABLED",
+            "invite persistence store not configured",
+            false,
+            &req_id,
+        );
+    };
+    let (updated, prev_ws) = match inv_repo
+        .reset_invite_session(invite_id, auth.organization_id, chrono::Utc::now())
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => return map_app_error(e.into(), &req_id),
+    };
+    if let (Some(ws_id), Some(rt)) = (prev_ws, &state.runtime) {
+        let _ = rt.reset_workspace(ws_id).await;
+    }
+    let _ = inv_repo
+        .record_monitoring_event(&MonitoringEvent {
+            event_id: Uuid::new_v4(),
+            invite_id: updated.invite_id,
+            organization_id: updated.organization_id,
+            workspace_id: None,
+            event_type: "reset".to_string(),
+            detail: format!(
+                "Recruiter reset test session (reset #{})",
+                updated.reset_count
+            ),
+            created_at: chrono::Utc::now(),
+        })
+        .await;
+    (StatusCode::OK, Json(updated)).into_response()
+}
+
+async fn get_candidate_invite_info(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<InviteInfoQuery>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let Some(inv_repo) = &state.invites else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "INVITES_DISABLED",
+            "invite persistence store not configured",
+            false,
+            &req_id,
+        );
+    };
+    match inv_repo.find_invite_by_code(&query.invite).await {
+        Ok(Some(inv)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "invite_code": inv.invite_code,
+                "assessment_title": inv.assessment_title,
+                "duration_minutes": inv.duration_minutes,
+                "status": inv.status,
+                "monitoring_policy": inv.monitoring_policy,
+            })),
+        )
+            .into_response(),
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            "INVITE_NOT_FOUND",
+            "Invitation code not found",
+            false,
+            &req_id,
+        ),
+        Err(e) => map_app_error(e.into(), &req_id),
+    }
+}
+
+async fn candidate_login(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<CandidateLoginBody>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let Some(inv_repo) = &state.invites else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "INVITES_DISABLED",
+            "invite persistence store not configured",
+            false,
+            &req_id,
+        );
+    };
+    let Some(rt) = &state.runtime else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "RUNTIME_DISABLED",
+            "interactive runtime port not configured",
+            false,
+            &req_id,
+        );
+    };
+
+    let invite = match inv_repo.find_invite_by_code(&body.invite_code).await {
+        Ok(Some(inv)) => inv,
+        Ok(None) => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "INVALID_INVITE",
+                "Invalid assessment invite code",
+                false,
+                &req_id,
+            );
+        }
+        Err(e) => return map_app_error(e.into(), &req_id),
+    };
+
+    let normalized_email = body.email.trim().to_ascii_lowercase();
+    if normalized_email.is_empty() || normalized_email != invite.candidate_email {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "EMAIL_NOT_AUTHORIZED",
+            "Login email does not match the recruiter-invited email for this assessment",
+            false,
+            &req_id,
+        );
+    }
+
+    if invite.status == "SUBMITTED" {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "ASSESSMENT_SUBMITTED",
+            "This test has already been submitted. Contact your recruiter to reset the session if needed.",
+            false,
+            &req_id,
+        );
+    }
+
+    let cand_auth = AuthContext {
+        actor_id: invite.candidate_id.as_uuid(),
+        organization_id: invite.organization_id,
+        role: platform_security::ActorRole::Candidate,
+        candidate_id: Some(invite.candidate_id),
+        bound_workspace_id: invite.workspace_id,
+    };
+
+    let (bound_invite, runtime_info) =
+        if let (Some(_sid), Some(ws_id)) = (invite.session_id, invite.workspace_id) {
+            let rt_info = match rt.get_workspace_runtime(ws_id).await {
+                Ok(info) => info,
+                Err(e) => return map_app_error(e, &req_id),
+            };
+            (invite, rt_info)
+        } else {
+            let ver = match state
+                .control_plane
+                .get_assessment_version(
+                    &cand_auth,
+                    invite.organization_id,
+                    invite.assessment_version_id,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => return map_app_error(e, &req_id),
+            };
+
+            let sess = match state
+                .control_plane
+                .start_session(
+                    &cand_auth,
+                    StartSessionCmd {
+                        organization_id: invite.organization_id,
+                        assessment_id: invite.assessment_id,
+                        assessment_version_id: invite.assessment_version_id,
+                        candidate_id: invite.candidate_id,
+                        selected_runtime_profile: None,
+                        idempotency_key: IdempotencyKey::parse(format!(
+                            "inv-{}-r{}",
+                            invite.invite_id, invite.reset_count
+                        ))
+                        .unwrap_or_else(|_| unreachable!()),
+                    },
+                )
+                .await
+            {
+                Ok(IdempotentResult::Created(s)) | Ok(IdempotentResult::Existing(s)) => s,
+                Err(e) => return map_app_error(e, &req_id),
+            };
+
+            let ws = match state
+                .control_plane
+                .request_workspace_ref(
+                    &cand_auth,
+                    RequestWorkspaceRefCmd {
+                        organization_id: invite.organization_id,
+                        session_id: sess.session_id,
+                        idempotency_key: IdempotencyKey::parse(format!(
+                            "ws-{}-r{}",
+                            invite.invite_id, invite.reset_count
+                        ))
+                        .unwrap_or_else(|_| unreachable!()),
+                    },
+                )
+                .await
+            {
+                Ok(IdempotentResult::Created(w)) | Ok(IdempotentResult::Existing(w)) => w,
+                Err(e) => return map_app_error(e, &req_id),
+            };
+
+            let rt_info = match rt.provision_workspace(&ws, &ver).await {
+                Ok(info) => info,
+                Err(e) => return map_app_error(e, &req_id),
+            };
+
+            let updated_inv = match inv_repo
+                .bind_session_workspace(
+                    invite.invite_id,
+                    sess.session_id,
+                    ws.workspace_id,
+                    chrono::Utc::now(),
+                )
+                .await
+            {
+                Ok(u) => u,
+                Err(e) => return map_app_error(e.into(), &req_id),
+            };
+            (updated_inv, rt_info)
+        };
+
+    let _ = inv_repo
+        .record_monitoring_event(&MonitoringEvent {
+            event_id: Uuid::new_v4(),
+            invite_id: bound_invite.invite_id,
+            organization_id: bound_invite.organization_id,
+            workspace_id: bound_invite.workspace_id,
+            event_type: "login".to_string(),
+            detail: format!(
+                "Candidate authenticated as {}",
+                bound_invite.candidate_email
+            ),
+            created_at: chrono::Utc::now(),
+        })
+        .await;
+
+    let bearer_token = format!(
+        "{}:{}:candidate",
+        bound_invite.organization_id.as_uuid(),
+        bound_invite.candidate_id.as_uuid()
+    );
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "bearer_token": bearer_token,
+            "invite": bound_invite,
+            "runtime": runtime_info,
+        })),
+    )
+        .into_response()
+}
+
+async fn start_candidate_invite(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(invite_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let Some(inv_repo) = &state.invites else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "INVITES_DISABLED",
+            "invite persistence store not configured",
+            false,
+            &req_id,
+        );
+    };
+    let invite = match inv_repo.get_invite(invite_id).await {
+        Ok(Some(i)) => i,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "invite missing",
+                false,
+                &req_id,
+            );
+        }
+        Err(e) => return map_app_error(e.into(), &req_id),
+    };
+    if let Err(e) = auth.require_candidate(invite.organization_id, invite.candidate_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    match inv_repo
+        .mark_session_started(invite_id, chrono::Utc::now())
+        .await
+    {
+        Ok(updated) => {
+            let _ = inv_repo
+                .record_monitoring_event(&MonitoringEvent {
+                    event_id: Uuid::new_v4(),
+                    invite_id: updated.invite_id,
+                    organization_id: updated.organization_id,
+                    workspace_id: updated.workspace_id,
+                    event_type: "session_start".to_string(),
+                    detail: "Candidate accepted honor code and started test timer".to_string(),
+                    created_at: chrono::Utc::now(),
+                })
+                .await;
+            (StatusCode::OK, Json(updated)).into_response()
+        }
+        Err(e) => map_app_error(e.into(), &req_id),
+    }
+}
+
+async fn record_candidate_monitoring_event(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(invite_id): Path<Uuid>,
+    Json(body): Json<RecordEventBody>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let Some(inv_repo) = &state.invites else {
+        return (StatusCode::NO_CONTENT).into_response();
+    };
+    let invite = match inv_repo.get_invite(invite_id).await {
+        Ok(Some(i)) => i,
+        _ => return (StatusCode::NO_CONTENT).into_response(),
+    };
+    if auth
+        .require_candidate(invite.organization_id, invite.candidate_id)
+        .is_err()
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "forbidden",
+            false,
+            &req_id,
+        );
+    }
+    let _ = inv_repo
+        .record_monitoring_event(&MonitoringEvent {
+            event_id: Uuid::new_v4(),
+            invite_id: invite.invite_id,
+            organization_id: invite.organization_id,
+            workspace_id: invite.workspace_id,
+            event_type: body.event_type,
+            detail: body.detail,
+            created_at: chrono::Utc::now(),
+        })
+        .await;
+    (StatusCode::ACCEPTED).into_response()
+}
+
+async fn bootstrap_demo(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    let Some(rt) = &state.runtime else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "RUNTIME_DISABLED",
+            "interactive runtime port not configured",
+            false,
+            &req_id,
+        );
+    };
+    let demo_req: DemoBootstrapRequest = serde_json::from_slice(&raw_body).unwrap_or_default();
+    let template_id = demo_req
+        .template_id
+        .unwrap_or_else(|| "fullstack-ecommerce-sqlite".to_string());
+
+    let org_id = demo_req
+        .organization_id
+        .map(OrganizationId::from_uuid)
+        .unwrap_or_else(OrganizationId::new_v4);
+    let recruiter_auth = AuthContext {
+        actor_id: Uuid::new_v4(),
+        organization_id: org_id,
+        role: platform_security::ActorRole::Recruiter,
+        candidate_id: None,
+        bound_workspace_id: None,
+    };
+
+    let (env_name, title) = if demo_req.github_url.is_some() {
+        ("github-imported-assessment", "Imported GitHub Assessment")
+    } else if template_id == "node-todo-debug" {
+        (
+            "node-todo-api-debug",
+            "Node.js Todo API Debugging Assessment",
+        )
+    } else {
+        (
+            "shopsphere-fullstack-sqlite",
+            "ShopSphere Full-Stack Storefront, API & SQLite DB (20 Tests)",
+        )
+    };
+
+    let analysis = match rt
+        .analyze_repository(AnalyzeRepoRequest {
+            name: env_name.to_string(),
+            archive_base64: None,
+            use_sample_repo: Some(demo_req.github_url.is_none()),
+            github_url: demo_req.github_url,
+            template_id: Some(template_id),
+        })
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+    let repo_digest_str = analysis["repository_digest"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let Ok(repo_digest) = Sha256Digest::parse(repo_digest_str.clone()) else {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "DEMO_ERROR",
+            "invalid sample repo digest",
+            false,
+            &req_id,
+        );
+    };
+    let manifest = analysis["proposed_manifest"].clone();
+
+    let assessment = match state
+        .control_plane
+        .create_assessment(
+            &recruiter_auth,
+            CreateAssessmentCmd {
+                organization_id: org_id,
+                title: title.to_string(),
+                duration_minutes: 90,
+            },
+        )
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+
+    let mut ver = match state
+        .control_plane
+        .create_assessment_version(
+            &recruiter_auth,
+            CreateAssessmentVersionCmd {
+                organization_id: org_id,
+                assessment_id: assessment.assessment_id,
+                repository_digest: repo_digest,
+                environment_definition: manifest.clone(),
+                expected_assessment_version: Some(assessment.version),
+            },
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+
+    let img_digest = match rt.build_and_validate(&repo_digest_str, &manifest).await {
+        Ok(d) => d,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+
+    for (st, img) in [
+        (AssessmentLifecycleState::Analyzing, None),
+        (AssessmentLifecycleState::Building, None),
+        (AssessmentLifecycleState::Validating, None),
+        (AssessmentLifecycleState::Ready, Some(img_digest)),
+        (AssessmentLifecycleState::Published, None),
+    ] {
+        ver = match state
+            .control_plane
+            .transition_assessment_version(
+                &recruiter_auth,
+                TransitionVersionCmd {
+                    organization_id: org_id,
+                    assessment_id: assessment.assessment_id,
+                    version_number: ver.version_number,
+                    next_state: st,
+                    expected_state_version: ver.state_version,
+                    environment_image_digest: img,
+                },
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return map_app_error(e, &req_id),
+        };
+    }
+
+    let cand_id = CandidateId::new_v4();
+    let cand_auth = AuthContext {
+        actor_id: cand_id.as_uuid(),
+        organization_id: org_id,
+        role: platform_security::ActorRole::Candidate,
+        candidate_id: Some(cand_id),
+        bound_workspace_id: None,
+    };
+
+    let sess = match state
+        .control_plane
+        .start_session(
+            &cand_auth,
+            StartSessionCmd {
+                organization_id: org_id,
+                assessment_id: assessment.assessment_id,
+                assessment_version_id: ver.assessment_version_id,
+                candidate_id: cand_id,
+                selected_runtime_profile: None,
+                idempotency_key: IdempotencyKey::parse(format!("demo-sess-{}", Uuid::new_v4()))
+                    .unwrap_or_else(|_| unreachable!()),
+            },
+        )
+        .await
+    {
+        Ok(IdempotentResult::Created(s)) | Ok(IdempotentResult::Existing(s)) => s,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+
+    let ws = match state
+        .control_plane
+        .request_workspace_ref(
+            &cand_auth,
+            RequestWorkspaceRefCmd {
+                organization_id: org_id,
+                session_id: sess.session_id,
+                idempotency_key: IdempotencyKey::parse(format!("demo-ws-{}", Uuid::new_v4()))
+                    .unwrap_or_else(|_| unreachable!()),
+            },
+        )
+        .await
+    {
+        Ok(IdempotentResult::Created(w)) | Ok(IdempotentResult::Existing(w)) => w,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+
+    let runtime = match rt.provision_workspace(&ws, &ver).await {
+        Ok(r) => r,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+
+    let mut invite_code_out = None;
+    let mut invite_email_out = None;
+    if let Some(inv_repo) = &state.invites {
+        let inv_id = Uuid::new_v4();
+        let inv_code = format!("HR-{}", inv_id.to_string()[..8].to_ascii_uppercase());
+        let inv_email = demo_req
+            .candidate_email
+            .unwrap_or_else(|| "candidate@demo.dev".to_string())
+            .trim()
+            .to_ascii_lowercase();
+        let inv_name = demo_req
+            .candidate_name
+            .unwrap_or_else(|| "Demo Candidate".to_string());
+        let inv = CandidateInvite {
+            invite_id: inv_id,
+            invite_code: inv_code.clone(),
+            organization_id: org_id,
+            assessment_id: assessment.assessment_id,
+            assessment_version_id: ver.assessment_version_id,
+            assessment_title: assessment.title.clone(),
+            duration_minutes: assessment.duration_minutes,
+            candidate_id: cand_id,
+            candidate_email: inv_email.clone(),
+            candidate_name: inv_name,
+            status: "STARTED".to_string(),
+            session_id: Some(sess.session_id),
+            workspace_id: Some(ws.workspace_id),
+            monitoring_policy: demo_req.monitoring_policy.unwrap_or_default(),
+            tab_switch_count: 0,
+            paste_event_count: 0,
+            reset_count: 0,
+            last_test_passed: 0,
+            last_test_total: 0,
+            submission_score: None,
+            last_heartbeat_at: Some(chrono::Utc::now()),
+            started_at: Some(chrono::Utc::now()),
+            submitted_at: None,
+            created_at: chrono::Utc::now(),
+        };
+        if inv_repo.create_invite(&inv).await.is_ok() {
+            invite_code_out = Some(inv_code);
+            invite_email_out = Some(inv_email);
+        }
+    }
+
+    let bearer_token = format!("{}:{}:candidate", org_id.as_uuid(), cand_id.as_uuid());
+    (
+        StatusCode::CREATED,
+        Json(DemoBootstrapResponse {
+            organization_id: org_id.as_uuid(),
+            assessment_id: assessment.assessment_id.as_uuid(),
+            assessment_version_id: ver.assessment_version_id.as_uuid(),
+            candidate_id: cand_id.as_uuid(),
+            session_id: sess.session_id.as_uuid(),
+            workspace_id: ws.workspace_id.as_uuid(),
+            bearer_token,
+            runtime,
+            invite_code: invite_code_out,
+            invite_email: invite_email_out,
+        }),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, sync::Mutex};
+
+    use async_trait::async_trait;
+    use axum::body::{Body, to_bytes};
+    use control_plane_application::{SystemClock, UuidV7Generator};
+    use control_plane_ports::{
+        AssessmentRepository, PortError, ReadinessProbe, SessionRepository,
+        WorkspaceMetadataRepository,
+    };
+    use http::Request;
+    use platform_security::ActorRole;
+    use platform_types::CellId;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    struct HeaderJsonAuthenticator;
+    #[async_trait]
+    impl RequestAuthenticator for HeaderJsonAuthenticator {
+        async fn authenticate(&self, headers: &HeaderMap) -> Result<AuthContext, AuthError> {
+            let raw = headers
+                .get("x-test-auth")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| AuthError("missing x-test-auth".to_string()))?;
+            serde_json::from_str::<AuthContext>(raw).map_err(|e| AuthError(e.to_string()))
+        }
+    }
+
+    #[derive(Default)]
+    struct TestRepo {
+        assessments: Mutex<HashMap<(OrganizationId, AssessmentId), Assessment>>,
+        versions: Mutex<HashMap<AssessmentVersionId, AssessmentVersion>>,
+        sessions: Mutex<HashMap<SessionId, CandidateSession>>,
+        session_idem:
+            Mutex<HashMap<(OrganizationId, AssessmentVersionId, CandidateId, String), SessionId>>,
+        workspaces: Mutex<HashMap<WorkspaceId, WorkspaceMetadata>>,
+        workspace_idem: Mutex<HashMap<(OrganizationId, SessionId, String), WorkspaceId>>,
+    }
+
+    #[async_trait]
+    impl AssessmentRepository for TestRepo {
+        async fn create_assessment(&self, a: &Assessment) -> Result<(), PortError> {
+            self.assessments
+                .lock()
+                .unwrap()
+                .insert((a.organization_id, a.assessment_id), a.clone());
+            Ok(())
+        }
+        async fn get_assessment(
+            &self,
+            org: OrganizationId,
+            id: AssessmentId,
+        ) -> Result<Option<Assessment>, PortError> {
+            Ok(self.assessments.lock().unwrap().get(&(org, id)).cloned())
+        }
+        async fn list_assessments(
+            &self,
+            org: OrganizationId,
+        ) -> Result<Vec<Assessment>, PortError> {
+            Ok(self
+                .assessments
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|a| a.organization_id == org)
+                .cloned()
+                .collect())
+        }
+        async fn create_version(
+            &self,
+            a: &Assessment,
+            exp: StateVersion,
+            v: &AssessmentVersion,
+        ) -> Result<(), PortError> {
+            let mut map = self.assessments.lock().unwrap();
+            let cur = map.get_mut(&(a.organization_id, a.assessment_id)).unwrap();
+            if cur.version != exp {
+                return Err(DomainError::ConcurrencyConflict {
+                    expected: exp.value(),
+                    actual: cur.version.value(),
+                }
+                .into());
+            }
+            *cur = a.clone();
+            self.versions
+                .lock()
+                .unwrap()
+                .insert(v.assessment_version_id, v.clone());
+            Ok(())
+        }
+        async fn get_version(
+            &self,
+            org: OrganizationId,
+            id: AssessmentId,
+            num: u32,
+        ) -> Result<Option<AssessmentVersion>, PortError> {
+            Ok(self
+                .versions
+                .lock()
+                .unwrap()
+                .values()
+                .find(|v| {
+                    v.organization_id == org && v.assessment_id == id && v.version_number == num
+                })
+                .cloned())
+        }
+        async fn get_version_by_id(
+            &self,
+            org: OrganizationId,
+            vid: AssessmentVersionId,
+        ) -> Result<Option<AssessmentVersion>, PortError> {
+            Ok(self
+                .versions
+                .lock()
+                .unwrap()
+                .get(&vid)
+                .filter(|v| v.organization_id == org)
+                .cloned())
+        }
+        async fn save_version(
+            &self,
+            v: &AssessmentVersion,
+            exp: StateVersion,
+        ) -> Result<(), PortError> {
+            let mut map = self.versions.lock().unwrap();
+            let cur = map.get_mut(&v.assessment_version_id).unwrap();
+            if cur.state_version != exp {
+                return Err(DomainError::ConcurrencyConflict {
+                    expected: exp.value(),
+                    actual: cur.state_version.value(),
+                }
+                .into());
+            }
+            *cur = v.clone();
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl SessionRepository for TestRepo {
+        async fn create_or_get_idempotent(
+            &self,
+            s: &CandidateSession,
+            key: &IdempotencyKey,
+        ) -> Result<IdempotentResult<CandidateSession>, PortError> {
+            let mut idem = self.session_idem.lock().unwrap();
+            let k = (
+                s.organization_id,
+                s.assessment_version_id,
+                s.candidate_id,
+                key.as_str().to_string(),
+            );
+            if let Some(id) = idem.get(&k) {
+                return Ok(IdempotentResult::Existing(
+                    self.sessions.lock().unwrap().get(id).cloned().unwrap(),
+                ));
+            }
+            idem.insert(k, s.session_id);
+            self.sessions
+                .lock()
+                .unwrap()
+                .insert(s.session_id, s.clone());
+            Ok(IdempotentResult::Created(s.clone()))
+        }
+        async fn get_session(
+            &self,
+            org: OrganizationId,
+            id: SessionId,
+        ) -> Result<Option<CandidateSession>, PortError> {
+            Ok(self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&id)
+                .filter(|s| s.organization_id == org)
+                .cloned())
+        }
+        async fn find_by_candidate_version(
+            &self,
+            _org: OrganizationId,
+            _vid: AssessmentVersionId,
+            _cand: CandidateId,
+        ) -> Result<Option<CandidateSession>, PortError> {
+            Ok(None)
+        }
+        async fn save_session(
+            &self,
+            s: &CandidateSession,
+            exp: StateVersion,
+        ) -> Result<(), PortError> {
+            let mut map = self.sessions.lock().unwrap();
+            let cur = map.get_mut(&s.session_id).unwrap();
+            if cur.state_version != exp {
+                return Err(DomainError::ConcurrencyConflict {
+                    expected: exp.value(),
+                    actual: cur.state_version.value(),
+                }
+                .into());
+            }
+            *cur = s.clone();
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl WorkspaceMetadataRepository for TestRepo {
+        async fn create_or_get_idempotent(
+            &self,
+            w: &WorkspaceMetadata,
+            key: &IdempotencyKey,
+        ) -> Result<IdempotentResult<WorkspaceMetadata>, PortError> {
+            let mut idem = self.workspace_idem.lock().unwrap();
+            let k = (w.organization_id, w.session_id, key.as_str().to_string());
+            if let Some(id) = idem.get(&k) {
+                return Ok(IdempotentResult::Existing(
+                    self.workspaces.lock().unwrap().get(id).cloned().unwrap(),
+                ));
+            }
+            idem.insert(k, w.workspace_id);
+            self.workspaces
+                .lock()
+                .unwrap()
+                .insert(w.workspace_id, w.clone());
+            Ok(IdempotentResult::Created(w.clone()))
+        }
+        async fn get_workspace(
+            &self,
+            org: OrganizationId,
+            id: WorkspaceId,
+        ) -> Result<Option<WorkspaceMetadata>, PortError> {
+            Ok(self
+                .workspaces
+                .lock()
+                .unwrap()
+                .get(&id)
+                .filter(|w| w.organization_id == org)
+                .cloned())
+        }
+        async fn save_workspace(
+            &self,
+            w: &WorkspaceMetadata,
+            exp: StateVersion,
+        ) -> Result<(), PortError> {
+            let mut map = self.workspaces.lock().unwrap();
+            let cur = map.get_mut(&w.workspace_id).unwrap();
+            if cur.state_version != exp {
+                return Err(DomainError::ConcurrencyConflict {
+                    expected: exp.value(),
+                    actual: cur.state_version.value(),
+                }
+                .into());
+            }
+            *cur = w.clone();
+            Ok(())
+        }
+    }
+
+    struct AlwaysOkProbe;
+    #[async_trait]
+    impl ReadinessProbe for AlwaysOkProbe {
+        fn dependency_name(&self) -> &'static str {
+            "postgres"
+        }
+        async fn check_ready(&self) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+
+    fn make_state() -> (ApiState, Arc<TestRepo>) {
+        let repo = Arc::new(TestRepo::default());
+        let control_plane = Arc::new(ControlPlaneService::new(
+            repo.clone(),
+            repo.clone(),
+            repo.clone(),
+            Arc::new(SystemClock),
+            Arc::new(UuidV7Generator),
+            CellId::parse("local-cell-01").unwrap(),
+        ));
+        (
+            ApiState {
+                health: Arc::new(HealthService::new(
+                    "control-plane",
+                    "0.1.0",
+                    vec![Arc::new(AlwaysOkProbe)],
+                )),
+                control_plane,
+                authenticator: Arc::new(HeaderJsonAuthenticator),
+                runtime: None,
+                invites: None,
+            },
+            repo,
+        )
+    }
+
+    #[tokio::test]
+    async fn api_contract_lifecycle_idempotency_and_auth_checks() {
+        let (state, repo) = make_state();
+        let router = build_router(state, Duration::from_secs(5), 1024 * 1024);
+
+        let org_id = OrganizationId::new_v4();
+        let recruiter = AuthContext {
+            actor_id: Uuid::new_v4(),
+            organization_id: org_id,
+            role: ActorRole::Recruiter,
+            candidate_id: None,
+            bound_workspace_id: None,
+        };
+        let recruiter_hdr = serde_json::to_string(&recruiter).unwrap();
+
+        // 1. Unauthenticated request returns 401
+        let unauth_res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/assessments")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Recruiter creates assessment (201)
+        let create_res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/assessments")
+                    .header("content-type", "application/json")
+                    .header("x-test-auth", &recruiter_hdr)
+                    .body(Body::from(
+                        serde_json::json!({
+                            "organization_id": org_id.as_uuid(),
+                            "title": "API Contract Assessment",
+                            "duration_minutes": 60
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let create_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(create_res.into_body(), 65536).await.unwrap())
+                .unwrap();
+        let assessment_id = create_body["assessment_id"].as_str().unwrap().to_string();
+
+        // 3. Create version (201)
+        let digest = format!("sha256:{}", "d".repeat(64));
+        let ver_res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/assessments/{assessment_id}/versions"))
+                    .header("content-type", "application/json")
+                    .header("x-test-auth", &recruiter_hdr)
+                    .body(Body::from(
+                        serde_json::json!({
+                            "repository_digest": digest,
+                            "environment_definition": {"apiVersion": "platform.example/v1"}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ver_res.status(), StatusCode::CREATED);
+        let ver_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(ver_res.into_body(), 65536).await.unwrap()).unwrap();
+        let ver_id =
+            AssessmentVersionId::parse_str(ver_body["assessment_version_id"].as_str().unwrap())
+                .unwrap();
+
+        // Simulate build pipeline reaching READY so publish succeeds
+        {
+            let mut versions = repo.versions.lock().unwrap();
+            let v = versions.get_mut(&ver_id).unwrap();
+            let now = chrono::Utc::now();
+            let sha = Sha256Digest::parse(digest).unwrap();
+            v.transition(
+                AssessmentLifecycleState::Analyzing,
+                v.state_version,
+                None,
+                now,
+            )
+            .unwrap();
+            v.transition(
+                AssessmentLifecycleState::Building,
+                v.state_version,
+                None,
+                now,
+            )
+            .unwrap();
+            v.transition(
+                AssessmentLifecycleState::Validating,
+                v.state_version,
+                None,
+                now,
+            )
+            .unwrap();
+            v.transition(
+                AssessmentLifecycleState::Ready,
+                v.state_version,
+                Some(sha),
+                now,
+            )
+            .unwrap();
+        }
+
+        // 4. Publish version (200)
+        let pub_res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/assessments/{assessment_id}/publish"))
+                    .header("content-type", "application/json")
+                    .header("x-test-auth", &recruiter_hdr)
+                    .body(Body::from(
+                        serde_json::json!({
+                            "version_number": 1,
+                            "expected_state_version": 5
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pub_res.status(), StatusCode::OK);
+
+        // 5. Candidate starts session idempotently (201 first, 200 second)
+        let cand_id = CandidateId::new_v4();
+        let cand_auth = AuthContext {
+            actor_id: cand_id.as_uuid(),
+            organization_id: org_id,
+            role: ActorRole::Candidate,
+            candidate_id: Some(cand_id),
+            bound_workspace_id: None,
+        };
+        let cand_hdr = serde_json::to_string(&cand_auth).unwrap();
+
+        let sess_payload = serde_json::json!({
+            "organization_id": org_id.as_uuid(),
+            "assessment_id": assessment_id,
+            "assessment_version_id": ver_id.as_uuid(),
+            "candidate_id": cand_id.as_uuid()
+        })
+        .to_string();
+
+        let s1 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sessions")
+                    .header("content-type", "application/json")
+                    .header("x-test-auth", &cand_hdr)
+                    .header("idempotency-key", "http-sess-0001")
+                    .body(Body::from(sess_payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s1.status(), StatusCode::CREATED);
+        let s1_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(s1.into_body(), 65536).await.unwrap()).unwrap();
+
+        let s2 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sessions")
+                    .header("content-type", "application/json")
+                    .header("x-test-auth", &cand_hdr)
+                    .header("idempotency-key", "http-sess-0001")
+                    .body(Body::from(sess_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s2.status(), StatusCode::OK);
+        let s2_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(s2.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(s1_body["session_id"], s2_body["session_id"]);
+
+        // 6. Request workspace ref (202)
+        let ws_res = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workspaces")
+                    .header("content-type", "application/json")
+                    .header("x-test-auth", &cand_hdr)
+                    .header("idempotency-key", "http-ws-0001")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "session_id": s1_body["session_id"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_res.status(), StatusCode::ACCEPTED);
+    }
+}

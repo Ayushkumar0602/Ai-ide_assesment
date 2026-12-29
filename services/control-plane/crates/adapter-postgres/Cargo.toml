@@ -1,0 +1,22 @@
+[package]
+name = "control-plane-adapter-postgres"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true }
+control-plane-domain = { path = "../domain" }
+control-plane-ports = { path = "../ports" }
+platform-types = { path = "../../../../crates/platform-types" }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

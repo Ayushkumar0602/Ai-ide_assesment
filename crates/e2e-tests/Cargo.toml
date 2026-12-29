@@ -1,0 +1,33 @@
+[package]
+name = "e2e-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+ai-gateway = { path = "../../services/ai-gateway" }
+async-trait = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+control-plane-application = { path = "../../services/control-plane/crates/application" }
+control-plane-domain = { path = "../../services/control-plane/crates/domain" }
+control-plane-ports = { path = "../../services/control-plane/crates/ports" }
+database-provider = { path = "../database-provider" }
+edge-gateway = { path = "../../services/edge-gateway" }
+environment-builder = { path = "../../services/environment-builder" }
+grading-worker = { path = "../../services/grading-worker" }
+ide-provider-api = { path = "../../ide/provider-api" }
+platform-security = { path = "../security" }
+platform-telemetry = { path = "../telemetry" }
+platform-types = { path = "../platform-types" }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true }
+uuid = { workspace = true }
+workspace-agent = { path = "../../agents/workspace-agent" }
+workspace-controller = { path = "../../services/workspace-controller" }
+zip = { workspace = true }

@@ -1,0 +1,237 @@
+:root {
+  color-scheme: dark;
+  --bg-root: #0a0c10;
+  --bg-topbar: #080a0e;
+  --bg-panel: #0e1117;
+  --bg-elevated: #151922;
+  --bg-hover: #1c2230;
+  --border: #202532;
+  --text-main: #e6edf3;
+  --text-muted: #8b949e;
+  --accent-green: #1ea952;
+  --blue: #4f9cf9;
+  --amber: #e2a832;
+  --red: #f45d5d;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg-root);
+  color: var(--text-main);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #252c3b;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #374157;
+}
+
+.split-handle-v {
+  width: 4px;
+  cursor: col-resize;
+  background: transparent;
+  border-left: 1px solid var(--border);
+  flex-shrink: 0;
+  transition: background 0.12s ease;
+  z-index: 10;
+}
+
+.split-handle-v:hover,
+.split-handle-v.active {
+  background: #388bfd;
+  border-left-color: #388bfd;
+}
+
+.split-handle-h {
+  height: 4px;
+  cursor: row-resize;
+  background: transparent;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+  transition: background 0.12s ease;
+  z-index: 10;
+}
+
+.split-handle-h:hover,
+.split-handle-h.active {
+  background: #388bfd;
+  border-top-color: #388bfd;
+}
+
+.ide-btn {
+  border: 1px solid #262c3a;
+  background: #141821;
+  color: var(--text-main);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.ide-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: #39445b;
+}
+
+.ide-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ide-btn-primary {
+  background: #1ea952;
+  border-color: #24bd5e;
+  color: #07120b;
+}
+
+.ide-btn-primary:hover:not(:disabled) {
+  background: #24bd5e;
+}
+
+.ide-btn-blue {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+
+.ide-btn-blue:hover:not(:disabled) {
+  background: #3b82f6;
+}
+
+.ide-btn-danger {
+  background: rgba(244, 93, 93, 0.12);
+  border-color: rgba(244, 93, 93, 0.35);
+  color: #ff8585;
+}
+
+.hr-topbar-btn {
+  background: #141820;
+  border: 1px solid #252b38;
+  color: #e6edf3;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hr-topbar-btn:hover:not(:disabled) {
+  background: #1c222e;
+  border-color: #353e52;
+}
+
+.hr-run-tests-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: #27d96b;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hr-run-tests-btn:hover:not(:disabled) {
+  background: rgba(39, 217, 107, 0.1);
+  border-color: rgba(39, 217, 107, 0.28);
+}
+
+.tree-row {
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: #c2cbd6;
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tree-row:hover {
+  background: #181d27;
+}
+
+.tree-row.selected {
+  background: #1e2636;
+  color: #ffffff;
+}
+
+.desc-markdown h1 {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: #f4f7fb;
+  margin: 2px 0 8px;
+  line-height: 1.35;
+}
+
+.desc-markdown h2 {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #f0f6fc;
+  margin: 14px 0 6px;
+}
+
+.desc-markdown h3 {
+  font-size: 12px;
+  font-weight: 700;
+  color: #d0d7de;
+  margin: 10px 0 4px;
+}
+
+.desc-markdown p,
+.desc-markdown li {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #b7c0cd;
+}
+
+.desc-markdown code {
+  background: #171b24;
+  border: 1px solid #262c3a;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 11px;
+  font-family: "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+  color: #79c0ff;
+}

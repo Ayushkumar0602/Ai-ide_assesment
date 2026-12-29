@@ -1,0 +1,260 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use control_plane_domain::{
+    Assessment, AssessmentVersion, CandidateSession, DomainError, WorkspaceMetadata,
+};
+use platform_types::{
+    AssessmentId, AssessmentVersionId, CandidateId, IdempotencyKey, OrganizationId, SessionId,
+    StateVersion, WorkspaceId,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PortError {
+    #[error("dependency unavailable: {0}")]
+    Unavailable(String),
+    #[error("timeout: {0}")]
+    Timeout(String),
+    #[error("domain conflict: {0}")]
+    Domain(#[from] DomainError),
+    #[error("internal persistence error: {0}")]
+    Internal(String),
+}
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+pub trait IdGenerator: Send + Sync {
+    fn next_uuid(&self) -> Uuid;
+}
+
+#[async_trait]
+pub trait ReadinessProbe: Send + Sync {
+    fn dependency_name(&self) -> &'static str;
+    async fn check_ready(&self) -> Result<(), PortError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotentResult<T> {
+    Created(T),
+    Existing(T),
+}
+
+#[async_trait]
+pub trait AssessmentRepository: Send + Sync {
+    async fn create_assessment(&self, assessment: &Assessment) -> Result<(), PortError>;
+    async fn get_assessment(
+        &self,
+        organization_id: OrganizationId,
+        assessment_id: AssessmentId,
+    ) -> Result<Option<Assessment>, PortError>;
+
+    async fn list_assessments(
+        &self,
+        organization_id: OrganizationId,
+    ) -> Result<Vec<Assessment>, PortError>;
+
+    async fn create_version(
+        &self,
+        assessment: &Assessment,
+        expected_assessment_version: StateVersion,
+        version: &AssessmentVersion,
+    ) -> Result<(), PortError>;
+
+    async fn get_version(
+        &self,
+        organization_id: OrganizationId,
+        assessment_id: AssessmentId,
+        version_number: u32,
+    ) -> Result<Option<AssessmentVersion>, PortError>;
+
+    async fn get_version_by_id(
+        &self,
+        organization_id: OrganizationId,
+        assessment_version_id: AssessmentVersionId,
+    ) -> Result<Option<AssessmentVersion>, PortError>;
+
+    async fn save_version(
+        &self,
+        version: &AssessmentVersion,
+        expected_state_version: StateVersion,
+    ) -> Result<(), PortError>;
+}
+
+#[async_trait]
+pub trait SessionRepository: Send + Sync {
+    async fn create_or_get_idempotent(
+        &self,
+        session: &CandidateSession,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<IdempotentResult<CandidateSession>, PortError>;
+
+    async fn get_session(
+        &self,
+        organization_id: OrganizationId,
+        session_id: SessionId,
+    ) -> Result<Option<CandidateSession>, PortError>;
+
+    async fn find_by_candidate_version(
+        &self,
+        organization_id: OrganizationId,
+        assessment_version_id: AssessmentVersionId,
+        candidate_id: CandidateId,
+    ) -> Result<Option<CandidateSession>, PortError>;
+
+    async fn save_session(
+        &self,
+        session: &CandidateSession,
+        expected_state_version: StateVersion,
+    ) -> Result<(), PortError>;
+}
+
+#[async_trait]
+pub trait WorkspaceMetadataRepository: Send + Sync {
+    async fn create_or_get_idempotent(
+        &self,
+        workspace: &WorkspaceMetadata,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<IdempotentResult<WorkspaceMetadata>, PortError>;
+
+    async fn get_workspace(
+        &self,
+        organization_id: OrganizationId,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<WorkspaceMetadata>, PortError>;
+
+    async fn save_workspace(
+        &self,
+        workspace: &WorkspaceMetadata,
+        expected_state_version: StateVersion,
+    ) -> Result<(), PortError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitoringPolicy {
+    pub track_tab_switches: bool,
+    pub track_copy_paste: bool,
+    pub max_tab_switches: u32,
+    pub ai_assistant_enabled: bool,
+    pub terminal_enabled: bool,
+    pub preview_enabled: bool,
+    pub require_honor_code: bool,
+}
+
+impl Default for MonitoringPolicy {
+    fn default() -> Self {
+        Self {
+            track_tab_switches: true,
+            track_copy_paste: true,
+            max_tab_switches: 5,
+            ai_assistant_enabled: true,
+            terminal_enabled: true,
+            preview_enabled: true,
+            require_honor_code: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CandidateInvite {
+    pub invite_id: Uuid,
+    pub invite_code: String,
+    pub organization_id: OrganizationId,
+    pub assessment_id: AssessmentId,
+    pub assessment_version_id: AssessmentVersionId,
+    pub assessment_title: String,
+    pub duration_minutes: u32,
+    pub candidate_id: CandidateId,
+    pub candidate_email: String,
+    pub candidate_name: String,
+    pub status: String,
+    pub session_id: Option<SessionId>,
+    pub workspace_id: Option<WorkspaceId>,
+    pub monitoring_policy: MonitoringPolicy,
+    pub tab_switch_count: u32,
+    pub paste_event_count: u32,
+    pub reset_count: u32,
+    pub last_test_passed: u32,
+    pub last_test_total: u32,
+    pub submission_score: Option<String>,
+    pub last_heartbeat_at: Option<DateTime<Utc>>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub submitted_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitoringEvent {
+    pub event_id: Uuid,
+    pub invite_id: Uuid,
+    pub organization_id: OrganizationId,
+    pub workspace_id: Option<WorkspaceId>,
+    pub event_type: String,
+    pub detail: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[async_trait]
+pub trait InviteMonitoringRepository: Send + Sync {
+    async fn create_invite(&self, invite: &CandidateInvite) -> Result<(), PortError>;
+    async fn list_invites(
+        &self,
+        organization_id: OrganizationId,
+    ) -> Result<Vec<CandidateInvite>, PortError>;
+    async fn get_invite(&self, invite_id: Uuid) -> Result<Option<CandidateInvite>, PortError>;
+    async fn find_invite_by_code(
+        &self,
+        invite_code: &str,
+    ) -> Result<Option<CandidateInvite>, PortError>;
+    async fn find_invite_by_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<CandidateInvite>, PortError>;
+    async fn bind_session_workspace(
+        &self,
+        invite_id: Uuid,
+        session_id: SessionId,
+        workspace_id: WorkspaceId,
+        now: DateTime<Utc>,
+    ) -> Result<CandidateInvite, PortError>;
+    async fn mark_session_started(
+        &self,
+        invite_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<CandidateInvite, PortError>;
+    async fn update_monitoring_policy(
+        &self,
+        invite_id: Uuid,
+        organization_id: OrganizationId,
+        policy: &MonitoringPolicy,
+    ) -> Result<CandidateInvite, PortError>;
+    async fn record_monitoring_event(&self, event: &MonitoringEvent) -> Result<(), PortError>;
+    async fn update_test_progress(
+        &self,
+        workspace_id: WorkspaceId,
+        passed: u32,
+        total: u32,
+        now: DateTime<Utc>,
+    ) -> Result<(), PortError>;
+    async fn mark_submitted(
+        &self,
+        workspace_id: WorkspaceId,
+        score: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), PortError>;
+    async fn list_monitoring_events(
+        &self,
+        invite_id: Uuid,
+        organization_id: OrganizationId,
+    ) -> Result<Vec<MonitoringEvent>, PortError>;
+    async fn reset_invite_session(
+        &self,
+        invite_id: Uuid,
+        organization_id: OrganizationId,
+        now: DateTime<Utc>,
+    ) -> Result<(CandidateInvite, Option<WorkspaceId>), PortError>;
+}

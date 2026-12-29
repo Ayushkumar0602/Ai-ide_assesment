@@ -1,0 +1,37 @@
+[package]
+name = "control-plane-bootstrap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ai-gateway = { path = "../../../ai-gateway" }
+async-trait = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+control-plane-adapter-postgres = { path = "../adapter-postgres" }
+control-plane-api-http = { path = "../api-http" }
+control-plane-application = { path = "../application" }
+control-plane-domain = { path = "../domain" }
+control-plane-ports = { path = "../ports" }
+environment-builder = { path = "../../../environment-builder" }
+grading-worker = { path = "../../../grading-worker" }
+http = { workspace = true }
+platform-config = { path = "../../../../crates/config" }
+platform-security = { path = "../../../../crates/security" }
+platform-telemetry = { path = "../../../../crates/telemetry" }
+platform-types = { path = "../../../../crates/platform-types" }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+workspace-agent = { path = "../../../../agents/workspace-agent" }
+zip = { workspace = true }

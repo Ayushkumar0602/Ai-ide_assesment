@@ -1,0 +1,15 @@
+[package]
+name = "platform-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+platform-types = { path = "../platform-types" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }

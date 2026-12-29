@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://platform.example/schemas/file-sync/v1/file-sync.schema.json",
+  "title": "WorkspaceFileSyncProtocolV1",
+  "type": "object",
+  "required": ["protocolVersion", "workspaceId", "opSeq", "operation"],
+  "properties": {
+    "protocolVersion": { "const": "file-sync/v1" },
+    "workspaceId": { "type": "string", "format": "uuid" },
+    "opSeq": { "type": "integer", "minimum": 1 },
+    "operation": {
+      "type": "string",
+      "enum": ["list", "stat", "read", "create", "update", "rename", "delete", "watch", "chunk_begin", "chunk_append", "chunk_commit"]
+    }
+  }
+}

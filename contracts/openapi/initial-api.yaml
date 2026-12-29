@@ -1,0 +1,782 @@
+openapi: 3.1.0
+info:
+  title: Cloud IDE Assessment Platform Control Plane API
+  version: 1.0.0-alpha.1
+  description: >
+    Versioned external REST API for recruiter assessment lifecycle, candidate sessions,
+    logical workspace control, reconnection, and immutable submission finalization.
+    Interactive IDE/PTY/file-sync/preview streams are handled via edge-gateway data-plane endpoints.
+servers:
+  - url: https://api.platform.example
+    description: Regional API Gateway
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Health
+  - name: Assessments
+  - name: Sessions
+  - name: Workspaces
+  - name: Submissions
+
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: Service process is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+
+  /readyz:
+    get:
+      tags: [Health]
+      summary: Readiness probe
+      security: []
+      responses:
+        "200":
+          description: Service is ready to receive traffic
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+        "503":
+          description: Service dependencies not ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/assessments:
+    post:
+      tags: [Assessments]
+      summary: Create a draft assessment
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/RequestId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAssessmentRequest"
+      responses:
+        "201":
+          description: Draft assessment created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Assessment"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/assessments/{assessment_id}:
+    get:
+      tags: [Assessments]
+      summary: Get assessment details
+      parameters:
+        - $ref: "#/components/parameters/AssessmentId"
+      responses:
+        "200":
+          description: Assessment details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Assessment"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/assessments/{assessment_id}/versions:
+    post:
+      tags: [Assessments]
+      summary: Create a new mutable draft version with repository artifact and environment definition
+      parameters:
+        - $ref: "#/components/parameters/AssessmentId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAssessmentVersionRequest"
+      responses:
+        "201":
+          description: Assessment version created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssessmentVersion"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/assessments/{assessment_id}/validate:
+    post:
+      tags: [Assessments]
+      summary: Trigger sandbox build and smoke validation for an assessment version
+      parameters:
+        - $ref: "#/components/parameters/AssessmentId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ValidateAssessmentRequest"
+      responses:
+        "202":
+          description: Build and validation job accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssessmentVersion"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/assessments/{assessment_id}/publish:
+    post:
+      tags: [Assessments]
+      summary: Publish and lock an assessment version as immutable
+      parameters:
+        - $ref: "#/components/parameters/AssessmentId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PublishAssessmentRequest"
+      responses:
+        "200":
+          description: Assessment version published and locked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssessmentVersion"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/sessions:
+    post:
+      tags: [Sessions]
+      summary: Start or idempotently retrieve a candidate assessment session
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyRequired"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSessionRequest"
+      responses:
+        "200":
+          description: Existing session returned idempotently
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CandidateSession"
+        "201":
+          description: New candidate session created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CandidateSession"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/sessions/{session_id}:
+    get:
+      tags: [Sessions]
+      summary: Get candidate session status
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      responses:
+        "200":
+          description: Candidate session state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CandidateSession"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/workspaces:
+    post:
+      tags: [Workspaces]
+      summary: Request or idempotently retrieve a logical workspace for a candidate session
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyRequired"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateWorkspaceRequest"
+      responses:
+        "200":
+          description: Existing logical workspace returned idempotently
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceView"
+        "202":
+          description: Workspace allocation accepted and provisioning
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceView"
+        "429":
+          $ref: "#/components/responses/CapacityLimited"
+
+  /v1/workspaces/{workspace_id}:
+    get:
+      tags: [Workspaces]
+      summary: Get logical workspace state and connection metadata
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: Logical workspace view
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceView"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/workspaces/{workspace_id}/reconnect:
+    post:
+      tags: [Workspaces]
+      summary: Authenticate and rebind browser connection to an existing logical workspace
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReconnectWorkspaceRequest"
+      responses:
+        "200":
+          description: Reconnect ticket and cell gateway route
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceConnectionTicket"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/workspaces/{workspace_id}/finalize:
+    post:
+      tags: [Workspaces]
+      summary: Freeze edits, create immutable submission snapshot, and enqueue hidden evaluation
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/IdempotencyKeyRequired"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FinalizeWorkspaceRequest"
+      responses:
+        "202":
+          description: Finalization started or already completed idempotently
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Submission"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/submissions/{submission_id}:
+    get:
+      tags: [Submissions]
+      summary: Get immutable submission status and policy-filtered feedback
+      parameters:
+        - $ref: "#/components/parameters/SubmissionId"
+      responses:
+        "200":
+          description: Submission record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Submission"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    AssessmentId:
+      name: assessment_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    SessionId:
+      name: session_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    WorkspaceId:
+      name: workspace_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    SubmissionId:
+      name: submission_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+    IdempotencyKeyRequired:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      schema:
+        type: string
+        maxLength: 128
+
+  responses:
+    BadRequest:
+      description: Invalid request input
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Authentication missing or invalid
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Forbidden:
+      description: Tenant or workspace ownership check failed
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Conflict:
+      description: Optimistic concurrency version conflict or invalid state transition
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    CapacityLimited:
+      description: Cell admission control throttled or queued workspace allocation
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    HealthStatus:
+      type: object
+      required: [status, service, version]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        service:
+          type: string
+        version:
+          type: string
+
+    ErrorResponse:
+      type: object
+      required: [code, message, retryable, request_id]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        retryable:
+          type: boolean
+        request_id:
+          type: string
+        correlation_id:
+          type: string
+
+    AssessmentLifecycleState:
+      type: string
+      enum:
+        - DRAFT
+        - ANALYZING
+        - BUILDING
+        - VALIDATING
+        - READY
+        - PUBLISHED
+        - ARCHIVED
+
+    SessionLifecycleState:
+      type: string
+      enum:
+        - CREATED
+        - ACTIVE
+        - PAUSED
+        - EXPIRED
+        - SUBMITTED
+        - CLOSED
+
+    WorkspaceLifecycleState:
+      type: string
+      enum:
+        - REQUESTED
+        - RESERVED
+        - PROVISIONING
+        - READY
+        - ACTIVE
+        - DISCONNECTED
+        - DEGRADED
+        - RECOVERING
+        - FINALIZING
+        - FROZEN
+        - TERMINATING
+        - TERMINATED
+        - FAILED
+
+    CreateAssessmentRequest:
+      type: object
+      required: [organization_id, title, duration_minutes]
+      properties:
+        organization_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          minLength: 3
+          maxLength: 200
+        duration_minutes:
+          type: integer
+          minimum: 5
+          maximum: 10080
+
+    Assessment:
+      type: object
+      required: [assessment_id, organization_id, title, state, version, created_at]
+      properties:
+        assessment_id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        latest_version_number:
+          type: integer
+          minimum: 1
+        state:
+          $ref: "#/components/schemas/AssessmentLifecycleState"
+        version:
+          type: integer
+          minimum: 1
+        created_at:
+          type: string
+          format: date-time
+
+    CreateAssessmentVersionRequest:
+      type: object
+      required: [repository_digest, environment_definition]
+      properties:
+        repository_digest:
+          type: string
+          pattern: "^sha256:[a-f0-9]{64}$"
+        environment_definition:
+          type: object
+          description: Validated against contracts/environment-schema/environment-definition.schema.json
+        expected_assessment_version:
+          type: integer
+          minimum: 1
+
+    ValidateAssessmentRequest:
+      type: object
+      required: [version_number, expected_state_version]
+      properties:
+        version_number:
+          type: integer
+          minimum: 1
+        expected_state_version:
+          type: integer
+          minimum: 1
+
+    PublishAssessmentRequest:
+      type: object
+      required: [version_number, expected_state_version]
+      properties:
+        version_number:
+          type: integer
+          minimum: 1
+        expected_state_version:
+          type: integer
+          minimum: 1
+
+    AssessmentVersion:
+      type: object
+      required:
+        - assessment_version_id
+        - assessment_id
+        - version_number
+        - state
+        - state_version
+        - repository_digest
+        - immutable
+      properties:
+        assessment_version_id:
+          type: string
+          format: uuid
+        assessment_id:
+          type: string
+          format: uuid
+        version_number:
+          type: integer
+          minimum: 1
+        state:
+          $ref: "#/components/schemas/AssessmentLifecycleState"
+        state_version:
+          type: integer
+          minimum: 1
+        repository_digest:
+          type: string
+        environment_image_digest:
+          type: string
+          nullable: true
+        immutable:
+          type: boolean
+
+    CreateSessionRequest:
+      type: object
+      required: [organization_id, assessment_id, assessment_version_id, candidate_id]
+      properties:
+        organization_id:
+          type: string
+          format: uuid
+        assessment_id:
+          type: string
+          format: uuid
+        assessment_version_id:
+          type: string
+          format: uuid
+        candidate_id:
+          type: string
+          format: uuid
+        selected_runtime_profile:
+          type: string
+          nullable: true
+
+    CandidateSession:
+      type: object
+      required:
+        - session_id
+        - organization_id
+        - assessment_id
+        - assessment_version_id
+        - candidate_id
+        - state
+        - state_version
+        - expires_at
+      properties:
+        session_id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        assessment_id:
+          type: string
+          format: uuid
+        assessment_version_id:
+          type: string
+          format: uuid
+        candidate_id:
+          type: string
+          format: uuid
+        workspace_id:
+          type: string
+          format: uuid
+          nullable: true
+        state:
+          $ref: "#/components/schemas/SessionLifecycleState"
+        state_version:
+          type: integer
+          minimum: 1
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+        expires_at:
+          type: string
+          format: date-time
+
+    CreateWorkspaceRequest:
+      type: object
+      required: [session_id]
+      properties:
+        session_id:
+          type: string
+          format: uuid
+        preferred_region:
+          type: string
+          nullable: true
+
+    WorkspaceView:
+      type: object
+      required:
+        - workspace_id
+        - session_id
+        - assessment_version_id
+        - cell_id
+        - state
+        - state_version
+        - revision_high_water_mark
+      properties:
+        workspace_id:
+          type: string
+          format: uuid
+        session_id:
+          type: string
+          format: uuid
+        assessment_version_id:
+          type: string
+          format: uuid
+        cell_id:
+          type: string
+        state:
+          $ref: "#/components/schemas/WorkspaceLifecycleState"
+        state_version:
+          type: integer
+          minimum: 1
+        revision_high_water_mark:
+          type: integer
+          minimum: 0
+        last_checkpoint_at:
+          type: string
+          format: date-time
+          nullable: true
+        ide_gateway_url:
+          type: string
+          format: uri
+          nullable: true
+          description: Platform gateway URL only; never raw internal runtime URL.
+
+    ReconnectWorkspaceRequest:
+      type: object
+      properties:
+        last_acked_seq:
+          type: integer
+          minimum: 0
+
+    WorkspaceConnectionTicket:
+      type: object
+      required: [workspace_id, cell_id, gateway_ws_url, expires_at]
+      properties:
+        workspace_id:
+          type: string
+          format: uuid
+        cell_id:
+          type: string
+        gateway_ws_url:
+          type: string
+          format: uri
+        expires_at:
+          type: string
+          format: date-time
+
+    FinalizeWorkspaceRequest:
+      type: object
+      required: [expected_state_version]
+      properties:
+        expected_state_version:
+          type: integer
+          minimum: 1
+        reason:
+          type: string
+          enum: [candidate-submit, timer-expired, operator-forced]
+          default: candidate-submit
+
+    Submission:
+      type: object
+      required:
+        - submission_id
+        - workspace_id
+        - session_id
+        - assessment_version_id
+        - repository_digest
+        - final_high_water_mark
+        - content_digest
+        - evaluation_state
+        - created_at
+      properties:
+        submission_id:
+          type: string
+          format: uuid
+        workspace_id:
+          type: string
+          format: uuid
+        session_id:
+          type: string
+          format: uuid
+        assessment_version_id:
+          type: string
+          format: uuid
+        repository_digest:
+          type: string
+        final_high_water_mark:
+          type: integer
+          minimum: 0
+        content_digest:
+          type: string
+        snapshot_ref:
+          type: string
+          nullable: true
+        evaluation_state:
+          type: string
+          enum: [PENDING, RUNNING, COMPLETED, FAILED]
+        created_at:
+          type: string
+          format: date-time

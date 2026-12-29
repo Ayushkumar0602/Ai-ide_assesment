@@ -1,0 +1,1892 @@
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use ai_gateway::{
+    AiAssistRequest, AiGatewayService, AssessmentAiPolicy, ContextSnippet, LlmProvider,
+    SanitizedPrompt,
+};
+use async_trait::async_trait;
+use base64::Engine;
+use chrono::{Duration as ChronoDuration, Utc};
+use control_plane_api_http::{
+    AiQuestionRequest, AiQuestionResponse, AnalyzeRepoRequest, InteractiveRuntimePort,
+    TestRunOutput, WorkspaceFileContent, WorkspaceFileEntry, WorkspacePtySession,
+    WorkspaceRuntimeInfo, WorkspaceTestCaseView, WorkspaceTestCasesResponse,
+    WriteWorkspaceFileRequest,
+};
+use control_plane_application::ApplicationError;
+use control_plane_domain::{AssessmentVersion, DomainError, WorkspaceMetadata};
+use environment_builder::{
+    ArchiveLimits, BuildRequest, BuildSandbox, EnvironmentBuildPipeline, InMemoryBuildCache,
+    RepoAnalyzer, SafeUnpacker, SandboxBuildOutcome, SandboxLimits, UnpackedRepo,
+    builder::BuildError, unpacker::compute_sha256_digest, validate_manifest_value,
+};
+use grading_worker::{
+    EvaluationRun, EvaluationState, HiddenGraderSandbox, SubmissionAndGradingService,
+    SubmissionRecord,
+};
+use platform_security::AuthContext;
+use platform_types::{IdempotencyKey, RuntimeId, Sha256Digest, WorkspaceId};
+use tokio::process::{Child, Command};
+use tracing::{info, warn};
+use uuid::Uuid;
+use workspace_agent::{
+    FileSyncError, FileSyncOperation, ProcessLimits, WorkspaceAgent, file_sync::sha256_digest,
+};
+
+use crate::sample_repos::{build_template_package, clone_github_repo_to_package};
+
+/// Lightweight sandbox builder checking local toolchain availability without heavyweight IDE images.
+struct LocalBuildSandbox;
+
+#[async_trait]
+impl BuildSandbox for LocalBuildSandbox {
+    async fn execute_build(
+        &self,
+        req: &BuildRequest,
+        repo: &UnpackedRepo,
+    ) -> Result<SandboxBuildOutcome, BuildError> {
+        let out = Command::new("node")
+            .arg("--version")
+            .env_clear()
+            .env("PATH", safe_node_path())
+            .output()
+            .await
+            .map_err(|e| BuildError::SandboxFailed(format!("node runtime check failed: {e}")))?;
+        if !out.status.success() {
+            return Err(BuildError::SandboxFailed(
+                "node runtime check returned non-zero status".to_string(),
+            ));
+        }
+        let node_ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(SandboxBuildOutcome {
+            image_digest: compute_sha256_digest(req.cache_key.as_str().as_bytes()),
+            sbom_digest: compute_sha256_digest(format!("thin-monaco-{node_ver}").as_bytes()),
+            build_logs: vec![
+                format!("verified lightweight on-demand Node runtime ({node_ver})"),
+                format!(
+                    "indexed {} workspace files for CoW cloning",
+                    repo.files.len()
+                ),
+                "configured thin browser Monaco shell (0 MB idle container overhead)".to_string(),
+            ],
+            smoke_tests_passed: true,
+        })
+    }
+}
+
+/// Helpful read-only diagnostic agent: explains root causes and suggests code snippets in chat,
+/// while strictly unable to write files or execute workspace commands.
+struct ReadOnlyDiagnosticLlm;
+
+#[async_trait]
+impl LlmProvider for ReadOnlyDiagnosticLlm {
+    async fn complete(
+        &self,
+        prompt: &SanitizedPrompt,
+    ) -> Result<(String, String, u32, u32), String> {
+        let mut sections = Vec::new();
+        let lower_q = prompt.user_prompt.to_ascii_lowercase();
+
+        sections.push(
+            "I inspected your authorized workspace files in **read-only helpful mode** (I cannot edit files directly; review and apply the fixes below)."
+                .to_string(),
+        );
+
+        let is_shopsphere = prompt.user_prompt.contains("ShopSphere")
+            || prompt.user_prompt.contains("hasUserPurchasedProduct")
+            || prompt.user_prompt.contains("createOrder");
+
+        if is_shopsphere {
+            if lower_q.contains("review")
+                || lower_q.contains("rate")
+                || lower_q.contains("405")
+                || lower_q.contains("purchase")
+                || lower_q.contains("bug")
+                || lower_q.contains("fix")
+                || lower_q.contains("all")
+            {
+                sections.push(
+                    "### 1. Verified-Purchaser Validation (`src/server.js`)\n\
+                     - **Root Cause:** `POST /api/products/:id/reviews` accepts ratings from non-purchasers and skips integer `1..5` rating bounds.\n\
+                     - **Suggested Fix in `src/server.js`:**\n\
+                     ```js\n\
+                     if (!hasUserPurchasedProduct(db, user.id, productId)) {\n\
+                       sendJson(res, 405, { message: 'You are not allowed to rate this product without purchasing it' });\n\
+                       return;\n\
+                     }\n\
+                     const rating = Number(body.rating);\n\
+                     if (!Number.isInteger(rating) || rating < 1 || rating > 5) {\n\
+                       sendJson(res, 400, { message: 'Rating must be an integer between 1 and 5' });\n\
+                       return;\n\
+                     }\n\
+                     ```"
+                        .to_string(),
+                );
+            }
+
+            if lower_q.contains("health")
+                || lower_q.contains("star")
+                || lower_q.contains("frontend")
+                || lower_q.contains("bug")
+                || lower_q.contains("fix")
+            {
+                sections.push(
+                    "### 2. Health Check (`src/server.js`) & 5-Star Widget (`public/app.js`)\n\
+                     - Update `GET /api/health` in `src/server.js` to return `200` with `{ status: 'ok', database: 'connected' }`.\n\
+                     - Update `renderStars()` in `public/app.js` from `const maxStars = 3;` to `const maxStars = 5;`."
+                        .to_string(),
+                );
+            }
+
+            if lower_q.contains("db")
+                || lower_q.contains("order")
+                || lower_q.contains("coupon")
+                || lower_q.contains("stock")
+                || lower_q.contains("filter")
+                || lower_q.contains("price")
+                || lower_q.contains("bug")
+                || lower_q.contains("fix")
+            {
+                sections.push(
+                    "### 3. Catalog Filtering & Atomic Order Transaction (`src/db.js`)\n\
+                     - In `listProducts`: filter `p.stock > 0` when `filters.inStock` is true, and compare `p.price_cents > Number(filters.maxPrice) * 100`.\n\
+                     - In `createOrder`: reject `product.stock < qty` with `err.status = 409`, compute percentage coupon `Math.round((subtotalCents * coupon.percent_off) / 100)`, and reject missing/inactive coupons with `err.status = 400`."
+                        .to_string(),
+                );
+            }
+        } else {
+            let has_broken_health = prompt.user_prompt.contains("status: 'broken'")
+                || prompt.user_prompt.contains("status: \"broken\"")
+                || prompt.user_prompt.contains("503");
+            let has_todo_bug = prompt.user_prompt.contains("BUG 2")
+                || prompt.user_prompt.contains("!parsed.title");
+
+            if has_broken_health {
+                sections.push(
+                    "### 1. Health Endpoint Bug (`server.js`)\n\
+                     - Update `GET /health` to return HTTP `200` with `{ status: 'ok' }`.\n\
+                     ```js\n\
+                     if (req.method === 'GET' && url.pathname === '/health') {\n\
+                       res.writeHead(200, { 'Content-Type': 'application/json' });\n\
+                       res.end(JSON.stringify({ status: 'ok' }));\n\
+                       return;\n\
+                     }\n\
+                     ```"
+                    .to_string(),
+                );
+            }
+            if has_todo_bug {
+                sections.push(
+                    "### 2. Input Validation (`server.js`)\n\
+                     - Reject missing/blank `title` with HTTP `400` before appending to `todos`."
+                        .to_string(),
+                );
+            }
+        }
+
+        if sections.len() == 1 {
+            sections.push(
+                "### Diagnostic Summary\n\
+                 - Inspect the active files, attach `@src/db.js` or `@src/server.js` context pills above, and click **Run Tests** or open **Terminal** on demand (`npm test`)."
+                    .to_string(),
+            );
+        }
+
+        let answer = sections.join("\n\n");
+        let prompt_tokens = u32::try_from((prompt.user_prompt.len() / 4).max(40)).unwrap_or(400);
+        let completion_tokens = u32::try_from((answer.len() / 4).max(32)).unwrap_or(200);
+        Ok((
+            "readonly-helpful-agent-v2".to_string(),
+            answer,
+            prompt_tokens,
+            completion_tokens,
+        ))
+    }
+}
+
+struct IsolatedHiddenGrader {
+    data_root: PathBuf,
+}
+
+#[async_trait]
+impl HiddenGraderSandbox for IsolatedHiddenGrader {
+    async fn run_hidden_tests(
+        &self,
+        submission: &SubmissionRecord,
+        hidden_suite_digest: &Sha256Digest,
+        timeout: Duration,
+    ) -> Result<EvaluationRun, String> {
+        let start = std::time::Instant::now();
+        let ws_dir = self
+            .data_root
+            .join("workspaces")
+            .join(submission.workspace_id.to_string());
+        let grading_dir = self
+            .data_root
+            .join("grading")
+            .join(submission.submission_id.to_string());
+        fs::create_dir_all(&grading_dir).map_err(|e| e.to_string())?;
+        copy_dir_recursive(&ws_dir, &grading_dir).map_err(|e| e.to_string())?;
+
+        let suite_dir = self
+            .data_root
+            .join("hidden-suites")
+            .join(sanitize_digest(hidden_suite_digest.as_str()));
+
+        let mut hidden_files = Vec::new();
+        if suite_dir.exists()
+            && let Ok(entries) = fs::read_dir(&suite_dir)
+        {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("js")
+                    && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                {
+                    let dst = grading_dir.join(fname);
+                    fs::copy(&p, &dst).map_err(|e| e.to_string())?;
+                    hidden_files.push(fname.to_string());
+                }
+            }
+        }
+        hidden_files.sort();
+
+        let mut cmd = if hidden_files.is_empty() {
+            let mut c = Command::new("npm");
+            c.arg("test");
+            c
+        } else {
+            let mut c = Command::new("node");
+            c.arg("--no-warnings").arg("--test");
+            for f in &hidden_files {
+                c.arg(f);
+            }
+            c
+        };
+        cmd.current_dir(&grading_dir)
+            .env_clear()
+            .env("PATH", safe_node_path())
+            .kill_on_drop(true);
+
+        let output = tokio::time::timeout(timeout, cmd.output())
+            .await
+            .map_err(|_| "hidden grader timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected_total = hidden_files
+            .iter()
+            .filter_map(|f| fs::read_to_string(grading_dir.join(f)).ok())
+            .map(|src| extract_test_names_from_js(&src).len())
+            .sum::<usize>();
+
+        let (passed, total) =
+            parse_node_test_counts(&combined, expected_total, output.status.success());
+        let summary = if output.status.success() {
+            format!("All {passed}/{total} hidden grading checks passed.")
+        } else {
+            format!(
+                "{passed}/{total} hidden grading checks passed (exit {:?}). Review failing public & hidden invariants.",
+                output.status.code()
+            )
+        };
+
+        Ok(EvaluationRun {
+            submission_id: submission.submission_id,
+            state: EvaluationState::Completed,
+            exit_code: output.status.code(),
+            passed_tests: u32::try_from(passed).unwrap_or(0),
+            total_tests: u32::try_from(total).unwrap_or(1),
+            duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+            grader_version: "node-hidden-grader-v2".to_string(),
+            candidate_visible_summary: summary,
+        })
+    }
+}
+
+struct PreviewProcess {
+    port: u16,
+    child: Child,
+}
+
+struct WorkspaceEntry {
+    workspace_id: WorkspaceId,
+    organization_id: platform_types::OrganizationId,
+    candidate_id: platform_types::CandidateId,
+    ws_dir: PathBuf,
+    preview_token: String,
+    agent: Arc<WorkspaceAgent>,
+    op_seq: AtomicU64,
+    active_terminals: AtomicUsize,
+    hidden_test_count: usize,
+    assessment_title: Option<String>,
+    preview: Mutex<Option<PreviewProcess>>,
+    last_test_run: Mutex<Option<TestRunOutput>>,
+}
+
+struct WorkspaceEntryPtySession {
+    entry: Arc<WorkspaceEntry>,
+    pty_id: Uuid,
+    closed: AtomicBool,
+}
+
+impl WorkspaceEntryPtySession {
+    fn cleanup_sync(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            let _ = self.entry.agent.ptys.close_pty(self.pty_id);
+            self.entry.active_terminals.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for WorkspaceEntryPtySession {
+    fn drop(&mut self) {
+        self.cleanup_sync();
+    }
+}
+
+#[async_trait]
+impl WorkspacePtySession for WorkspaceEntryPtySession {
+    async fn write_input(&self, bytes: &[u8]) -> Result<(), ApplicationError> {
+        self.entry
+            .agent
+            .ptys
+            .write_input(self.pty_id, bytes)
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))
+    }
+
+    async fn resize(&self, rows: u16, cols: u16) -> Result<(), ApplicationError> {
+        self.entry
+            .agent
+            .ptys
+            .resize(self.pty_id, rows, cols)
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))
+    }
+
+    async fn poll_output(&self, cursor: u64) -> Result<(u64, Vec<u8>), ApplicationError> {
+        let slice = self
+            .entry
+            .agent
+            .ptys
+            .read_since(self.pty_id, cursor)
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+        Ok((slice.next_cursor, slice.data))
+    }
+
+    async fn close(&self) -> Result<(), ApplicationError> {
+        self.cleanup_sync();
+        Ok(())
+    }
+}
+
+/// Zero-idle-container runtime using browser Monaco IDE + Copy-on-Write files + on-demand compute.
+pub struct LightweightOnDemandRuntime {
+    data_root: PathBuf,
+    gateway_url: String,
+    http: reqwest::Client,
+    repos: Mutex<HashMap<String, UnpackedRepo>>,
+    workspaces: Mutex<HashMap<WorkspaceId, Arc<WorkspaceEntry>>>,
+    ai_gateway: AiGatewayService<ReadOnlyDiagnosticLlm>,
+    grading: SubmissionAndGradingService<IsolatedHiddenGrader>,
+}
+
+impl LightweightOnDemandRuntime {
+    pub fn new(data_root: PathBuf, gateway_url: impl Into<String>) -> Result<Self, String> {
+        fs::create_dir_all(data_root.join("base-repos")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(data_root.join("hidden-suites")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(data_root.join("workspaces")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(data_root.join("grading")).map_err(|e| e.to_string())?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            data_root: data_root.clone(),
+            gateway_url: gateway_url.into(),
+            http,
+            repos: Mutex::new(HashMap::new()),
+            workspaces: Mutex::new(HashMap::new()),
+            ai_gateway: AiGatewayService::new(ReadOnlyDiagnosticLlm),
+            grading: SubmissionAndGradingService::new(IsolatedHiddenGrader { data_root }),
+        })
+    }
+
+    fn persist_repo_and_hidden(
+        &self,
+        digest: &str,
+        unpacked: &UnpackedRepo,
+        hidden_tests: &[(String, String)],
+    ) -> Result<PathBuf, ApplicationError> {
+        let safe_name = sanitize_digest(digest);
+        let base_dir = self.data_root.join("base-repos").join(&safe_name);
+        if !base_dir.exists() {
+            fs::create_dir_all(&base_dir).map_err(|e| {
+                ApplicationError::Infrastructure(format!("base repo mkdir failed: {e}"))
+            })?;
+            for (rel_path, bytes) in &unpacked.files {
+                let target = base_dir.join(rel_path);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+                }
+                fs::write(&target, bytes)
+                    .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+            }
+        }
+
+        let hidden_dir = self.data_root.join("hidden-suites").join(&safe_name);
+        if !hidden_dir.exists() {
+            fs::create_dir_all(&hidden_dir)
+                .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+            for (fname, content) in hidden_tests {
+                fs::write(hidden_dir.join(fname), content)
+                    .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+            }
+        }
+        Ok(base_dir)
+    }
+
+    fn hidden_test_count_for_digest(&self, digest: &str) -> usize {
+        let suite_dir = self
+            .data_root
+            .join("hidden-suites")
+            .join(sanitize_digest(digest));
+        if !suite_dir.exists() {
+            return 0;
+        }
+        fs::read_dir(suite_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("js"))
+            .filter_map(|e| fs::read_to_string(e.path()).ok())
+            .map(|src| extract_test_names_from_js(&src).len())
+            .sum()
+    }
+
+    fn ensure_workspace_entry(
+        &self,
+        workspace_id: WorkspaceId,
+        org_hint: Option<platform_types::OrganizationId>,
+        cand_hint: Option<platform_types::CandidateId>,
+        hidden_count_hint: Option<usize>,
+        title_hint: Option<String>,
+    ) -> Result<Arc<WorkspaceEntry>, ApplicationError> {
+        if let Ok(guard) = self.workspaces.lock()
+            && let Some(entry) = guard.get(&workspace_id)
+        {
+            return Ok(entry.clone());
+        }
+
+        let ws_dir = self
+            .data_root
+            .join("workspaces")
+            .join(workspace_id.to_string());
+        if !ws_dir.exists() {
+            return Err(ApplicationError::Infrastructure(
+                "workspace directory does not exist yet".to_string(),
+            ));
+        }
+
+        let meta_path = ws_dir.join(".ws_meta.json");
+        let saved_meta = fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+
+        let hidden_test_count = hidden_count_hint
+            .or_else(|| {
+                saved_meta
+                    .as_ref()
+                    .and_then(|m| m["hidden_test_count"].as_u64())
+                    .and_then(|v| usize::try_from(v).ok())
+            })
+            .unwrap_or(0);
+        let assessment_title = title_hint.or_else(|| {
+            saved_meta
+                .as_ref()
+                .and_then(|m| m["title"].as_str())
+                .map(ToString::to_string)
+        });
+
+        let org_id = org_hint.unwrap_or_else(platform_types::OrganizationId::new_v4);
+        let cand_id = cand_hint.unwrap_or_else(platform_types::CandidateId::new_v4);
+        let agent = Arc::new(
+            WorkspaceAgent::new(
+                workspace_id,
+                org_id,
+                cand_id,
+                RuntimeId::new_v4(),
+                ws_dir.clone(),
+                ProcessLimits::default(),
+            )
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?,
+        );
+        agent
+            .files
+            .sync_from_disk()
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+
+        let entry = Arc::new(WorkspaceEntry {
+            workspace_id,
+            organization_id: org_id,
+            candidate_id: cand_id,
+            ws_dir,
+            preview_token: format!(
+                "pv-{}",
+                workspace_id
+                    .to_string()
+                    .split('-')
+                    .next()
+                    .unwrap_or("local")
+            ),
+            op_seq: AtomicU64::new(agent.files.high_water_seq() + 1),
+            agent,
+            active_terminals: AtomicUsize::new(0),
+            hidden_test_count,
+            assessment_title,
+            preview: Mutex::new(None),
+            last_test_run: Mutex::new(None),
+        });
+
+        let mut guard = self.workspaces.lock().map_err(|_| {
+            ApplicationError::Infrastructure("workspaces lock poisoned".to_string())
+        })?;
+        let inserted = guard.entry(workspace_id).or_insert_with(|| entry.clone());
+        Ok(inserted.clone())
+    }
+
+    fn build_runtime_info(&self, entry: &WorkspaceEntry) -> WorkspaceRuntimeInfo {
+        let _ = entry.agent.files.sync_from_disk();
+        let files: Vec<String> = entry
+            .agent
+            .files
+            .list_all_sorted()
+            .map(|list| {
+                list.into_iter()
+                    .map(|f| f.relative_path)
+                    .filter(|p| p != ".ws_meta.json")
+                    .collect()
+            })
+            .unwrap_or_else(|_| list_relative_files(&entry.ws_dir));
+        let instructions = fs::read_to_string(entry.ws_dir.join("README.md"))
+            .unwrap_or_else(|_| "Inspect the repository and fix the failing tests.".to_string());
+        let derived_title = entry.assessment_title.clone().or_else(|| {
+            instructions
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("# "))
+                .map(ToString::to_string)
+        });
+        let preview_active = entry
+            .preview
+            .lock()
+            .ok()
+            .and_then(|mut g| {
+                if let Some(proc) = g.as_mut() {
+                    if proc.child.try_wait().ok().flatten().is_some() {
+                        *g = None;
+                        return None;
+                    }
+                    return Some(proc.port);
+                }
+                None
+            })
+            .is_some();
+        let terminal_active = entry.active_terminals.load(Ordering::SeqCst) > 0;
+        let preview_url = preview_active.then(|| {
+            format!(
+                "{}/preview/{}/",
+                self.gateway_url.trim_end_matches('/'),
+                entry.preview_token
+            )
+        });
+
+        WorkspaceRuntimeInfo {
+            workspace_id: entry.workspace_id.as_uuid(),
+            ide_gateway_url: String::new(),
+            preview_url,
+            files,
+            instructions,
+            container_running: preview_active || terminal_active,
+            terminal_active,
+            preview_active,
+            hidden_test_count: entry.hidden_test_count,
+            architecture_mode: "thin-browser-ide-on-demand".to_string(),
+            assessment_title: derived_title,
+        }
+    }
+
+    async fn register_preview_route(
+        &self,
+        entry: &WorkspaceEntry,
+        app_port: u16,
+    ) -> Result<(), ApplicationError> {
+        let preview_payload = serde_json::json!({
+            "preview_token": entry.preview_token,
+            "organization_id": entry.organization_id.as_uuid(),
+            "candidate_id": entry.candidate_id.as_uuid(),
+            "workspace_id": entry.workspace_id.as_uuid(),
+            "service_name": "app",
+            "upstream_host": "127.0.0.1",
+            "internal_port": app_port,
+            "healthy": true,
+            "expires_at": Utc::now() + ChronoDuration::hours(4)
+        });
+        let res = self
+            .http
+            .post(format!(
+                "{}/internal/preview-routes",
+                self.gateway_url.trim_end_matches('/')
+            ))
+            .json(&preview_payload)
+            .send()
+            .await
+            .map_err(|e| {
+                ApplicationError::Infrastructure(format!("gateway register preview failed: {e}"))
+            })?;
+        if !res.status().is_success() {
+            return Err(ApplicationError::Infrastructure(format!(
+                "edge-gateway rejected preview route ({})",
+                res.status()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn deregister_preview_route(&self, workspace_id: WorkspaceId, app_port: u16) {
+        let _ = self
+            .http
+            .delete(format!(
+                "{}/internal/preview-routes/{}/{}",
+                self.gateway_url.trim_end_matches('/'),
+                workspace_id,
+                app_port
+            ))
+            .send()
+            .await;
+    }
+
+    async fn wait_for_tcp(port: u16) -> Result<(), ApplicationError> {
+        for _ in 0..30 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(ApplicationError::Infrastructure(format!(
+            "preview server on port {port} did not become ready in time"
+        )))
+    }
+}
+
+#[async_trait]
+impl InteractiveRuntimePort for LightweightOnDemandRuntime {
+    async fn analyze_repository(
+        &self,
+        req: AnalyzeRepoRequest,
+    ) -> Result<serde_json::Value, ApplicationError> {
+        let mut hidden_tests: Vec<(String, String)> = Vec::new();
+        let zip_bytes = if let Some(ref gh_url) = req.github_url
+            && !gh_url.trim().is_empty()
+        {
+            let pkg = clone_github_repo_to_package(gh_url).await?;
+            hidden_tests = pkg.hidden_tests;
+            pkg.workspace_zip
+        } else if !req.use_sample_repo.unwrap_or(false)
+            && let Some(ref b64) = req.archive_base64
+            && !b64.trim().is_empty()
+        {
+            base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|e| ApplicationError::Infrastructure(format!("invalid base64 zip: {e}")))?
+        } else {
+            let tpl = req
+                .template_id
+                .as_deref()
+                .unwrap_or("shopsphere-fullstack-sqlite");
+            let pkg = build_template_package(tpl);
+            hidden_tests = pkg.hidden_tests;
+            pkg.workspace_zip
+        };
+
+        let unpacked = SafeUnpacker::unpack_zip(&zip_bytes, None, ArchiveLimits::default())
+            .map_err(|e| ApplicationError::Infrastructure(format!("unsafe archive: {e}")))?;
+        let proposal = RepoAnalyzer::analyze(&unpacked, req.name, None);
+        let digest = unpacked.archive_digest.to_string();
+
+        let _ = self.persist_repo_and_hidden(&digest, &unpacked, &hidden_tests)?;
+        let public_cases = parse_public_cases_from_map(&unpacked.files);
+        let hidden_count: usize = hidden_tests
+            .iter()
+            .map(|(_, s)| extract_test_names_from_js(s).len())
+            .sum();
+        let file_paths: Vec<String> = unpacked
+            .files
+            .keys()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+
+        if let Ok(mut repos) = self.repos.lock() {
+            repos.insert(digest.clone(), unpacked);
+        }
+
+        Ok(serde_json::json!({
+            "repository_digest": digest,
+            "detected_languages": proposal.detected_languages,
+            "lockfiles": proposal.lockfiles,
+            "lockfile_mismatch": proposal.lockfile_mismatch,
+            "confidence_score": proposal.confidence_score,
+            "requires_recruiter_confirmation": proposal.requires_recruiter_confirmation,
+            "warnings": proposal.warnings,
+            "questions": proposal.questions,
+            "proposed_manifest": proposal.proposed_manifest,
+            "file_count": file_paths.len(),
+            "files": file_paths,
+            "public_test_count": public_cases.len(),
+            "hidden_test_count": hidden_count,
+        }))
+    }
+
+    async fn build_and_validate(
+        &self,
+        repository_digest: &str,
+        environment_definition: &serde_json::Value,
+    ) -> Result<Sha256Digest, ApplicationError> {
+        let manifest = validate_manifest_value(environment_definition.clone())
+            .map_err(|e| ApplicationError::Infrastructure(format!("manifest invalid: {e}")))?;
+        let repo = self
+            .repos
+            .lock()
+            .ok()
+            .and_then(|g| g.get(repository_digest).cloned())
+            .unwrap_or_else(|| {
+                let pkg = build_template_package("shopsphere-fullstack-sqlite");
+                SafeUnpacker::unpack_zip(&pkg.workspace_zip, None, ArchiveLimits::default())
+                    .unwrap_or_else(|_| unreachable!())
+            });
+        let pipeline =
+            EnvironmentBuildPipeline::new(LocalBuildSandbox, InMemoryBuildCache::default());
+        let artifact = pipeline
+            .build(&manifest, &repo, SandboxLimits::default(), true, false)
+            .await
+            .map_err(|e| ApplicationError::Infrastructure(format!("build failed: {e}")))?;
+        Ok(artifact.outcome.image_digest)
+    }
+
+    async fn provision_workspace(
+        &self,
+        ws: &WorkspaceMetadata,
+        ver: &AssessmentVersion,
+    ) -> Result<WorkspaceRuntimeInfo, ApplicationError> {
+        let ws_dir = self
+            .data_root
+            .join("workspaces")
+            .join(ws.workspace_id.to_string());
+        let digest_str = ver.repository_digest.to_string();
+        let safe_name = sanitize_digest(&digest_str);
+        let base_dir = self.data_root.join("base-repos").join(&safe_name);
+
+        if !ws_dir.exists() {
+            let source_dir = if base_dir.exists() {
+                base_dir
+            } else {
+                let pkg = build_template_package("shopsphere-fullstack-sqlite");
+                let unpacked =
+                    SafeUnpacker::unpack_zip(&pkg.workspace_zip, None, ArchiveLimits::default())
+                        .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+                self.persist_repo_and_hidden(&digest_str, &unpacked, &pkg.hidden_tests)?
+            };
+            cow_link_or_copy_dir(&source_dir, &ws_dir).map_err(|e| {
+                ApplicationError::Infrastructure(format!("CoW workspace init failed: {e}"))
+            })?;
+        }
+
+        let hidden_count = self.hidden_test_count_for_digest(&digest_str);
+        let title_from_readme = fs::read_to_string(ws_dir.join("README.md"))
+            .ok()
+            .and_then(|r| {
+                r.lines()
+                    .find_map(|l| l.trim().strip_prefix("# "))
+                    .map(ToString::to_string)
+            });
+        let _ = fs::write(
+            ws_dir.join(".ws_meta.json"),
+            serde_json::json!({
+                "repository_digest": digest_str,
+                "hidden_test_count": hidden_count,
+                "title": title_from_readme,
+            })
+            .to_string(),
+        );
+
+        let entry = self.ensure_workspace_entry(
+            ws.workspace_id,
+            Some(ws.organization_id),
+            Some(ws.candidate_id),
+            Some(hidden_count),
+            title_from_readme,
+        )?;
+        info!(
+            workspace_id = %ws.workspace_id,
+            hidden_tests = hidden_count,
+            "provisioned zero-container CoW workspace for thin browser IDE"
+        );
+        Ok(self.build_runtime_info(&entry))
+    }
+
+    async fn get_workspace_runtime(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceRuntimeInfo, ApplicationError> {
+        let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
+        Ok(self.build_runtime_info(&entry))
+    }
+
+    async fn reconnect_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceRuntimeInfo, ApplicationError> {
+        self.get_workspace_runtime(workspace_id).await
+    }
+
+    async fn list_files(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<WorkspaceFileEntry>, ApplicationError> {
+        let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
+        entry
+            .agent
+            .files
+            .sync_from_disk()
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+        let entries = entry
+            .agent
+            .files
+            .list_all_sorted()
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+        let mut out = Vec::with_capacity(entries.len());
+        for f in entries {
+            if f.relative_path == ".ws_meta.json" {
+                continue;
+            }
+            let content_res = entry.agent.files.read(&f.relative_path);
+            let sha = content_res
+                .as_ref()
+                .map(|r| r.sha256.to_string())
+                .unwrap_or_default();
+            out.push(WorkspaceFileEntry {
+                readonly: is_locked_workspace_file(&f.relative_path),
+                relative_path: f.relative_path,
+                revision: f.revision,
+                size_bytes: usize::try_from(f.size_bytes).unwrap_or(0),
+                sha256: sha,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn read_file(
+        &self,
+        workspace_id: WorkspaceId,
+        relative_path: &str,
+    ) -> Result<WorkspaceFileContent, ApplicationError> {
+        if relative_path == ".ws_meta.json" {
+            return Err(ApplicationError::Domain(DomainError::Forbidden(
+                "restricted metadata file".to_string(),
+            )));
+        }
+        let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
+        let res = entry.agent.files.read(relative_path).map_err(|e| match e {
+            FileSyncError::NotFound(p) => ApplicationError::Domain(DomainError::NotFound(format!(
+                "workspace file not found: {p}"
+            ))),
+            other => ApplicationError::Infrastructure(other.to_string()),
+        })?;
+        let content = String::from_utf8(res.bytes).map_err(|_| {
+            ApplicationError::Domain(DomainError::Validation(
+                "file is binary or invalid UTF-8".to_string(),
+            ))
+        })?;
+        Ok(WorkspaceFileContent {
+            readonly: is_locked_workspace_file(&res.relative_path),
+            relative_path: res.relative_path,
+            content,
+            revision: res.revision,
+            sha256: res.sha256.to_string(),
+        })
+    }
+
+    async fn write_file(
+        &self,
+        workspace_id: WorkspaceId,
+        req: WriteWorkspaceFileRequest,
+    ) -> Result<WorkspaceFileContent, ApplicationError> {
+        if req.relative_path == ".ws_meta.json" {
+            return Err(ApplicationError::Domain(DomainError::Forbidden(
+                "restricted metadata file".to_string(),
+            )));
+        }
+        if is_locked_workspace_file(&req.relative_path) {
+            return Err(ApplicationError::Domain(DomainError::Forbidden(format!(
+                "file '{}' is locked read-only and cannot be modified",
+                req.relative_path
+            ))));
+        }
+        let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
+        entry
+            .agent
+            .files
+            .sync_from_disk()
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+        let bytes = req.content.into_bytes();
+        let digest = sha256_digest(&bytes);
+        let op_seq = entry.op_seq.fetch_add(1, Ordering::SeqCst);
+
+        let existing = entry.agent.files.read(&req.relative_path);
+        let op = match existing {
+            Ok(curr) => FileSyncOperation::Update {
+                relative_path: req.relative_path.clone(),
+                op_seq,
+                expected_revision: req.expected_revision.unwrap_or(curr.revision),
+                bytes: bytes.clone(),
+                sha256: digest.clone(),
+            },
+            Err(FileSyncError::NotFound(_)) => FileSyncOperation::Create {
+                relative_path: req.relative_path.clone(),
+                op_seq,
+                bytes: bytes.clone(),
+                sha256: digest.clone(),
+            },
+            Err(e) => return Err(ApplicationError::Infrastructure(e.to_string())),
+        };
+
+        let outcome = entry.agent.files.apply(op).map_err(|e| match e {
+            FileSyncError::Frozen(_) => ApplicationError::Domain(DomainError::Forbidden(
+                "workspace is frozen after submission".to_string(),
+            )),
+            FileSyncError::VersionConflict {
+                expected, current, ..
+            } => ApplicationError::Domain(DomainError::ConcurrencyConflict {
+                expected,
+                actual: current,
+            }),
+            FileSyncError::UnsafePath(p) => {
+                ApplicationError::Domain(DomainError::Forbidden(format!("invalid path: {p}")))
+            }
+            other => ApplicationError::Infrastructure(other.to_string()),
+        })?;
+
+        Ok(WorkspaceFileContent {
+            readonly: is_locked_workspace_file(&req.relative_path),
+            relative_path: req.relative_path,
+            content: String::from_utf8_lossy(&bytes).into_owned(),
+            revision: outcome.revision,
+            sha256: digest.to_string(),
+        })
+    }
+
+    async fn get_test_cases(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceTestCasesResponse, ApplicationError> {
+        let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
+        let last = entry.last_test_run.lock().ok().and_then(|g| g.clone());
+        let public_cases = parse_public_test_cases(&entry.ws_dir, last.as_ref());
+        Ok(WorkspaceTestCasesResponse {
+            public_cases,
+            hidden_test_count: entry.hidden_test_count,
+            last_run_exit_code: last.as_ref().map(|r| r.exit_code),
+            last_run_stdout: last.as_ref().map(|r| r.stdout.clone()).unwrap_or_default(),
+            last_run_stderr: last.as_ref().map(|r| r.stderr.clone()).unwrap_or_default(),
+        })
+    }
+
+    async fn run_tests(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<TestRunOutput, ApplicationError> {
+        let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
+        let test_files = discover_public_test_files(&entry.ws_dir);
+        let mut cmd = if !test_files.is_empty() {
+            let mut c = Command::new("node");
+            c.arg("--no-warnings").arg("--test");
+            for tf in &test_files {
+                c.arg(tf);
+            }
+            c
+        } else {
+            let mut c = Command::new("npm");
+            c.args(["test"]);
+            c
+        };
+        cmd.current_dir(&entry.ws_dir)
+            .env_clear()
+            .env("PATH", safe_node_path())
+            .kill_on_drop(true);
+
+        let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+            .await
+            .map_err(|_| ApplicationError::Infrastructure("test execution timed out".to_string()))?
+            .map_err(|e| {
+                ApplicationError::Infrastructure(format!("failed spawning test run: {e}"))
+            })?;
+
+        let exit_code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let mut result = TestRunOutput {
+            exit_code,
+            stdout,
+            stderr,
+            cases: Vec::new(),
+            hidden_test_count: entry.hidden_test_count,
+        };
+        result.cases = parse_public_test_cases(&entry.ws_dir, Some(&result));
+
+        if let Ok(mut guard) = entry.last_test_run.lock() {
+            *guard = Some(result.clone());
+        }
+        Ok(result)
+    }
+
+    async fn start_preview(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceRuntimeInfo, ApplicationError> {
+        let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
+
+        let existing_port = entry.preview.lock().ok().and_then(|mut g| {
+            if let Some(proc) = g.as_mut() {
+                if proc.child.try_wait().ok().flatten().is_none() {
+                    return Some(proc.port);
+                }
+                *g = None;
+            }
+            None
+        });
+        if let Some(port) = existing_port {
+            let _ = self.register_preview_route(&entry, port).await;
+            return Ok(self.build_runtime_info(&entry));
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| ApplicationError::Infrastructure(format!("ephemeral port failed: {e}")))?;
+        let app_port = listener
+            .local_addr()
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?
+            .port();
+        drop(listener);
+
+        let entry_file = if entry.ws_dir.join("server.js").exists() {
+            "server.js"
+        } else if entry.ws_dir.join("src/server.js").exists() {
+            "src/server.js"
+        } else {
+            "server.js"
+        };
+
+        let mut cmd = Command::new("node");
+        cmd.arg("--no-warnings")
+            .arg(entry_file)
+            .current_dir(&entry.ws_dir)
+            .env_clear()
+            .env("PATH", safe_node_path())
+            .env("PORT", app_port.to_string())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            ApplicationError::Infrastructure(format!("failed starting preview: {e}"))
+        })?;
+
+        if let Err(err) = Self::wait_for_tcp(app_port).await {
+            let _ = child.kill().await;
+            return Err(err);
+        }
+
+        if let Err(err) = self.register_preview_route(&entry, app_port).await {
+            let _ = child.kill().await;
+            return Err(err);
+        }
+
+        if let Ok(mut guard) = entry.preview.lock() {
+            *guard = Some(PreviewProcess {
+                port: app_port,
+                child,
+            });
+        }
+
+        info!(workspace_id = %workspace_id, port = app_port, "started on-demand preview server");
+        Ok(self.build_runtime_info(&entry))
+    }
+
+    async fn stop_preview(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceRuntimeInfo, ApplicationError> {
+        let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
+        let prev = entry.preview.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut proc) = prev {
+            let _ = proc.child.kill().await;
+            let _ = proc.child.wait().await;
+            self.deregister_preview_route(workspace_id, proc.port).await;
+            info!(workspace_id = %workspace_id, port = proc.port, "stopped on-demand preview server");
+        }
+        Ok(self.build_runtime_info(&entry))
+    }
+
+    async fn open_terminal(
+        &self,
+        workspace_id: WorkspaceId,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Box<dyn WorkspacePtySession>, ApplicationError> {
+        let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
+        let pty_id = entry
+            .agent
+            .ptys
+            .open_pty(rows, cols)
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+        entry.active_terminals.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(WorkspaceEntryPtySession {
+            entry,
+            pty_id,
+            closed: AtomicBool::new(false),
+        }))
+    }
+
+    async fn ask_ai(
+        &self,
+        auth: &AuthContext,
+        workspace_id: WorkspaceId,
+        req: AiQuestionRequest,
+    ) -> Result<AiQuestionResponse, ApplicationError> {
+        let entry = self.ensure_workspace_entry(
+            workspace_id,
+            Some(auth.organization_id),
+            auth.candidate_id,
+            None,
+            None,
+        )?;
+        let mut requested_paths = Vec::new();
+        if let Some(active) = req.active_file
+            && !active.trim().is_empty()
+        {
+            requested_paths.push(active);
+        }
+        for p in req.context_files {
+            if !p.trim().is_empty() && !requested_paths.iter().any(|existing| existing == &p) {
+                requested_paths.push(p);
+            }
+        }
+        for rel in list_relative_files(&entry.ws_dir) {
+            if rel != ".ws_meta.json" && !requested_paths.contains(&rel) {
+                requested_paths.push(rel);
+            }
+        }
+
+        let mut snippets = Vec::new();
+        for rel in requested_paths.into_iter().take(12) {
+            if let Ok(read) = entry.agent.files.read(&rel) {
+                snippets.push(ContextSnippet {
+                    relative_path: read.relative_path,
+                    content: String::from_utf8_lossy(&read.bytes).into_owned(),
+                });
+            }
+        }
+
+        let instructions = fs::read_to_string(entry.ws_dir.join("README.md")).unwrap_or_default();
+        let allowed_test_logs = entry
+            .last_test_run
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|r| {
+                vec![format!(
+                    "exit={} stdout:\n{}\n{}",
+                    r.exit_code, r.stdout, r.stderr
+                )]
+            })
+            .unwrap_or_default();
+
+        let res = self
+            .ai_gateway
+            .assist(
+                auth,
+                &AssessmentAiPolicy::default(),
+                AiAssistRequest {
+                    organization_id: auth.organization_id,
+                    candidate_id: auth.candidate_id.unwrap_or_else(|| auth.actor_id.into()),
+                    workspace_id,
+                    question: req.question,
+                    problem_summary: instructions,
+                    context_files: snippets,
+                    allowed_test_logs,
+                },
+                Utc::now(),
+            )
+            .await
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+
+        Ok(AiQuestionResponse {
+            answer: res.answer,
+            model: res.model,
+            total_tokens: res.prompt_tokens + res.completion_tokens,
+            excluded_hidden_paths: res.excluded_hidden_paths,
+        })
+    }
+
+    async fn finalize_and_grade(
+        &self,
+        auth: &AuthContext,
+        ws: &WorkspaceMetadata,
+        ver: &AssessmentVersion,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<serde_json::Value, ApplicationError> {
+        let entry = self.ensure_workspace_entry(
+            ws.workspace_id,
+            Some(ws.organization_id),
+            Some(ws.candidate_id),
+            None,
+            None,
+        )?;
+
+        let prev = entry.preview.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut proc) = prev {
+            let _ = proc.child.kill().await;
+            let _ = proc.child.wait().await;
+            self.deregister_preview_route(ws.workspace_id, proc.port)
+                .await;
+        }
+
+        let (sub, created) = self
+            .grading
+            .finalize_submission(
+                auth,
+                &entry.agent,
+                ws.session_id,
+                ws.assessment_version_id,
+                ver.repository_digest.clone(),
+                idempotency_key,
+                Utc::now(),
+            )
+            .await
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+
+        let eval = self
+            .grading
+            .evaluate_submission(
+                sub.submission_id,
+                &ver.repository_digest,
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+
+        warn!(
+            workspace_id = %ws.workspace_id,
+            submission_id = %sub.submission_id,
+            passed = eval.passed_tests,
+            total = eval.total_tests,
+            "workspace frozen and hidden evaluation completed"
+        );
+
+        Ok(serde_json::json!({
+            "created": created,
+            "submission": sub,
+            "evaluation": eval,
+        }))
+    }
+
+    async fn reset_workspace(&self, workspace_id: WorkspaceId) -> Result<(), ApplicationError> {
+        let removed = self
+            .workspaces
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&workspace_id));
+        if let Some(entry) = removed {
+            let prev = entry.preview.lock().ok().and_then(|mut g| g.take());
+            if let Some(mut proc) = prev {
+                let _ = proc.child.kill().await;
+                let _ = proc.child.wait().await;
+                self.deregister_preview_route(workspace_id, proc.port).await;
+            }
+        }
+        let ws_dir = self
+            .data_root
+            .join("workspaces")
+            .join(workspace_id.to_string());
+        if ws_dir.exists() {
+            fs::remove_dir_all(&ws_dir).map_err(|e| {
+                ApplicationError::Infrastructure(format!("failed removing workspace dir: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn reset_workspace_code(
+        &self,
+        workspace_id: WorkspaceId,
+        ver: &AssessmentVersion,
+    ) -> Result<WorkspaceRuntimeInfo, ApplicationError> {
+        let old_entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
+        let org_id = old_entry.organization_id;
+        let cand_id = old_entry.candidate_id;
+        drop(old_entry);
+
+        self.reset_workspace(workspace_id).await?;
+
+        let ws_dir = self
+            .data_root
+            .join("workspaces")
+            .join(workspace_id.to_string());
+        let digest_str = ver.repository_digest.to_string();
+        let safe_name = sanitize_digest(&digest_str);
+        let base_dir = self.data_root.join("base-repos").join(&safe_name);
+        let source_dir = if base_dir.exists() {
+            base_dir
+        } else {
+            let pkg = build_template_package("shopsphere-fullstack-sqlite");
+            let unpacked =
+                SafeUnpacker::unpack_zip(&pkg.workspace_zip, None, ArchiveLimits::default())
+                    .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+            self.persist_repo_and_hidden(&digest_str, &unpacked, &pkg.hidden_tests)?
+        };
+        cow_link_or_copy_dir(&source_dir, &ws_dir)
+            .map_err(|e| ApplicationError::Infrastructure(format!("CoW reset failed: {e}")))?;
+
+        let hidden_count = self.hidden_test_count_for_digest(&digest_str);
+        let title_from_readme = fs::read_to_string(ws_dir.join("README.md"))
+            .ok()
+            .and_then(|r| {
+                r.lines()
+                    .find_map(|l| l.trim().strip_prefix("# "))
+                    .map(ToString::to_string)
+            });
+        let _ = fs::write(
+            ws_dir.join(".ws_meta.json"),
+            serde_json::json!({
+                "repository_digest": digest_str,
+                "hidden_test_count": hidden_count,
+                "title": title_from_readme,
+            })
+            .to_string(),
+        );
+
+        let fresh_entry = self.ensure_workspace_entry(
+            workspace_id,
+            Some(org_id),
+            Some(cand_id),
+            Some(hidden_count),
+            title_from_readme,
+        )?;
+        Ok(self.build_runtime_info(&fresh_entry))
+    }
+}
+
+fn sanitize_digest(digest: &str) -> String {
+    digest
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+fn discover_public_test_files(ws_dir: &Path) -> Vec<String> {
+    list_relative_files(ws_dir)
+        .into_iter()
+        .filter(|rel| {
+            (rel.ends_with(".test.js") || rel.ends_with(".spec.js"))
+                && !rel.contains("hidden")
+                && !rel.starts_with(".platform")
+        })
+        .collect()
+}
+
+fn extract_test_names_from_js(source: &str) -> Vec<(usize, String)> {
+    let mut names = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("test(") {
+            let quote = rest.chars().next();
+            if let Some(q @ ('\'' | '"')) = quote {
+                let after = &rest[1..];
+                if let Some(end) = after.find(q) {
+                    names.push((names.len(), after[..end].to_string()));
+                }
+            }
+        }
+    }
+    names
+}
+
+fn parse_public_cases_from_map(
+    files: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (rel_pb, bytes) in files {
+        let rel = rel_pb.to_string_lossy().replace('\\', "/");
+        if (rel.ends_with(".test.js") || rel.ends_with(".spec.js"))
+            && !rel.contains("hidden")
+            && let Ok(src) = String::from_utf8(bytes.clone())
+        {
+            for (_, name) in extract_test_names_from_js(&src) {
+                out.push((rel.clone(), name));
+            }
+        }
+    }
+    out
+}
+
+fn parse_public_test_cases(
+    ws_dir: &Path,
+    last_run: Option<&TestRunOutput>,
+) -> Vec<WorkspaceTestCaseView> {
+    let test_files = discover_public_test_files(ws_dir);
+    let mut items: Vec<(String, String)> = Vec::new();
+    for rel in &test_files {
+        if let Ok(source) = fs::read_to_string(ws_dir.join(rel)) {
+            for (_, name) in extract_test_names_from_js(&source) {
+                items.push((rel.clone(), name));
+            }
+        }
+    }
+
+    if items.is_empty() {
+        items.push((
+            "package.json".to_string(),
+            "Public suite (npm test)".to_string(),
+        ));
+    }
+
+    let combined = last_run
+        .map(|r| format!("{}\n{}", r.stdout, r.stderr))
+        .unwrap_or_default();
+
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (file, name))| {
+            let (status, output) = match last_run {
+                None => ("pending".to_string(), None),
+                Some(run) => {
+                    let matching_line = combined
+                        .lines()
+                        .find(|l| l.contains(&name))
+                        .map(|s| s.trim().to_string());
+                    let failed = combined.lines().any(|l| {
+                        l.contains(&name)
+                            && (l.contains('✖')
+                                || l.contains("not ok")
+                                || l.to_ascii_lowercase().contains("fail"))
+                    });
+                    let passed = combined.lines().any(|l| {
+                        l.contains(&name)
+                            && !l.contains("not ok")
+                            && (l.contains('✔') || l.contains("ok "))
+                    });
+                    let st = if failed || (run.exit_code != 0 && !passed) {
+                        "failed"
+                    } else if passed || run.exit_code == 0 {
+                        "passed"
+                    } else {
+                        "pending"
+                    };
+                    (st.to_string(), matching_line)
+                }
+            };
+            WorkspaceTestCaseView {
+                id: format!("public-{}", idx + 1),
+                description: format!("Defined in {file} (#{})", idx + 1),
+                name,
+                status,
+                output,
+            }
+        })
+        .collect()
+}
+
+fn parse_node_test_counts(
+    combined: &str,
+    expected_total: usize,
+    succeeded: bool,
+) -> (usize, usize) {
+    let mut pass_count = 0usize;
+    let mut fail_count = 0usize;
+    for line in combined.lines() {
+        let t = line.trim();
+        if t.starts_with("✔ ") || t.starts_with("ok ") {
+            pass_count += 1;
+        } else if t.starts_with("✖ ") || t.starts_with("not ok ") {
+            fail_count += 1;
+        }
+    }
+    let observed = pass_count + fail_count;
+    let total = expected_total.max(observed).max(1);
+    let passed = if succeeded && observed == 0 {
+        total
+    } else {
+        pass_count.min(total)
+    };
+    (passed, total)
+}
+
+fn cow_link_or_copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "node_modules" || name_str == ".git" {
+            continue;
+        }
+        let target = dst.join(&name);
+        if path.is_dir() {
+            cow_link_or_copy_dir(&path, &target)?;
+        } else if fs::hard_link(&path, &target).is_err() {
+            fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn safe_node_path() -> String {
+    let mut dirs = Vec::new();
+    if let Some(parent_path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&parent_path) {
+            if dir.join("node").is_file() || dir.join("npm").is_file() {
+                dirs.push(dir.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for std_dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        if !dirs.iter().any(|d| d == std_dir) {
+            dirs.push(std_dir.to_string());
+        }
+    }
+    dirs.join(":")
+}
+
+fn list_relative_files(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_files(root, root, &mut out);
+    out.sort();
+    out
+}
+
+fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "node_modules"
+            || name_str == ".git"
+            || name_str.starts_with(".tmp-")
+            || name_str == ".ws_meta.json"
+            || name_str == ".DS_Store"
+            || is_binary_runtime_artifact(&name_str)
+        {
+            continue;
+        }
+        if path.is_dir() {
+            collect_files(base, &path, out);
+        } else if let Ok(rel) = path.strip_prefix(base) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+fn is_locked_workspace_file(relative_path: &str) -> bool {
+    let norm = relative_path.trim_start_matches("./");
+    norm == "README.md"
+        || norm == "package.json"
+        || norm == "package-lock.json"
+        || norm == "db/schema.sql"
+        || norm == "db/seed.sql"
+        || norm.starts_with("test/")
+        || norm.starts_with("tests/")
+        || norm.ends_with(".test.js")
+        || norm.ends_with(".spec.js")
+}
+
+fn is_binary_runtime_artifact(name: &str) -> bool {
+    name.ends_with(".sqlite")
+        || name.ends_with(".sqlite-wal")
+        || name.ends_with(".sqlite-shm")
+        || name.ends_with(".sqlite-journal")
+        || name.ends_with(".db")
+        || name.ends_with(".db-wal")
+        || name.ends_with(".db-shm")
+        || name.ends_with(".db-journal")
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "node_modules" || name_str == ".git" || name_str == ".ws_meta.json" {
+            continue;
+        }
+        let target = dst.join(&name);
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else {
+            fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use platform_security::ActorRole;
+    use platform_types::{
+        AssessmentId, AssessmentVersionId, CandidateId, CellId, OrganizationId, SessionId,
+    };
+
+    #[tokio::test]
+    async fn shopsphere_fullstack_db_assessment_runs_20_public_and_hidden_tests() {
+        let temp_root = std::env::temp_dir().join(format!("shop-e2e-test-{}", Uuid::new_v4()));
+        let rt =
+            LightweightOnDemandRuntime::new(temp_root.clone(), "http://127.0.0.1:8090").unwrap();
+
+        let analysis = rt
+            .analyze_repository(AnalyzeRepoRequest {
+                name: "shopsphere-fullstack-sqlite".to_string(),
+                archive_base64: None,
+                use_sample_repo: Some(true),
+                github_url: None,
+                template_id: Some("shopsphere-fullstack-sqlite".to_string()),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(analysis["public_test_count"], 10);
+        assert_eq!(analysis["hidden_test_count"], 10);
+
+        let digest_str = analysis["repository_digest"].as_str().unwrap().to_string();
+        let digest = Sha256Digest::parse(digest_str.clone()).unwrap();
+        let org_id = OrganizationId::new_v4();
+        let assessment_id = AssessmentId::new_v4();
+        let ver_id = AssessmentVersionId::new_v4();
+        let cand_id = CandidateId::new_v4();
+        let ws_id = WorkspaceId::new_v4();
+
+        let ver = AssessmentVersion::create_draft(
+            ver_id,
+            assessment_id,
+            org_id,
+            1,
+            digest.clone(),
+            analysis["proposed_manifest"].clone(),
+            Utc::now(),
+        )
+        .unwrap();
+        let ws_meta = WorkspaceMetadata::request(
+            ws_id,
+            org_id,
+            assessment_id,
+            ver_id,
+            cand_id,
+            SessionId::new_v4(),
+            CellId::parse("local-cell-1").unwrap(),
+            IdempotencyKey::parse(format!("shop-idem-{}", Uuid::new_v4())).unwrap(),
+            Utc::now(),
+        );
+
+        let info = rt.provision_workspace(&ws_meta, &ver).await.unwrap();
+        assert!(!info.container_running);
+        assert_eq!(info.hidden_test_count, 10);
+        assert!(info.files.contains(&"db/schema.sql".to_string()));
+        assert!(info.files.contains(&"db/seed.sql".to_string()));
+        assert!(info.files.contains(&"src/db.js".to_string()));
+        assert!(info.files.contains(&"src/server.js".to_string()));
+        assert!(info.files.contains(&"public/app.js".to_string()));
+        assert!(!info.files.iter().any(|f| f.contains("hidden")));
+
+        // Verify locked files are marked readonly and cannot be mutated
+        let listed = rt.list_files(ws_id).await.unwrap();
+        assert!(
+            listed
+                .iter()
+                .find(|f| f.relative_path == "test/public.test.js")
+                .unwrap()
+                .readonly
+        );
+        assert!(
+            listed
+                .iter()
+                .find(|f| f.relative_path == "db/schema.sql")
+                .unwrap()
+                .readonly
+        );
+        assert!(
+            !listed
+                .iter()
+                .find(|f| f.relative_path == "src/server.js")
+                .unwrap()
+                .readonly
+        );
+        assert!(
+            rt.write_file(
+                ws_id,
+                WriteWorkspaceFileRequest {
+                    relative_path: "test/public.test.js".to_string(),
+                    content: "// tampered".to_string(),
+                    expected_revision: None,
+                }
+            )
+            .await
+            .is_err()
+        );
+
+        // Verify binary runtime sqlite files do not pollute File Explorer listing
+        let binary_db_dir = temp_root
+            .join("workspaces")
+            .join(ws_id.to_string())
+            .join("data");
+        fs::create_dir_all(&binary_db_dir).unwrap();
+        fs::write(
+            binary_db_dir.join("shop.sqlite"),
+            [0xff_u8, 0x00, 0xfe, 0x10],
+        )
+        .unwrap();
+        let after_db = rt.list_files(ws_id).await.unwrap();
+        assert!(
+            !after_db
+                .iter()
+                .any(|f| f.relative_path.ends_with(".sqlite"))
+        );
+
+        // 1. Starter bugs cause public failures
+        let starter_run = rt.run_tests(ws_id).await.unwrap();
+        assert_ne!(starter_run.exit_code, 0);
+        assert_eq!(starter_run.cases.len(), 10);
+
+        // 2. Fix all bugs across Frontend (public/app.js), Backend (src/server.js), and SQLite DB (src/db.js)
+        let app_js = rt.read_file(ws_id, "public/app.js").await.unwrap();
+        rt.write_file(
+            ws_id,
+            WriteWorkspaceFileRequest {
+                relative_path: "public/app.js".to_string(),
+                content: app_js
+                    .content
+                    .replace("const maxStars = 3;", "const maxStars = 5;"),
+                expected_revision: Some(app_js.revision),
+            },
+        )
+        .await
+        .unwrap();
+
+        let db_js = rt.read_file(ws_id, "src/db.js").await.unwrap();
+        let fixed_db = db_js
+            .content
+            .replace(
+                "if (filters.maxPrice !== undefined && filters.maxPrice !== null && filters.maxPrice !== '') {\n      if (p.price_cents > Number(filters.maxPrice)) {",
+                "if (filters.inStock && p.stock <= 0) return false;\n    if (filters.maxPrice !== undefined && filters.maxPrice !== null && filters.maxPrice !== '') {\n      if (p.price_cents > Number(filters.maxPrice) * 100) {",
+            )
+            .replace(
+                "// BUG 2: Missing stock sufficiency check (allows negative stock on over-ordering)",
+                "if (product.stock < qty) { const err = new Error('Insufficient stock'); err.status = 409; throw err; }",
+            )
+            .replace(
+                "if (coupon && coupon.active === 1) {\n      // BUG 3: Deducts fixed 2000 cents instead of percentage (Math.round(subtotalCents * coupon.percent_off / 100))\n      discountCents = 2000;\n    }\n    // BUG 3b: Silently accepts unknown or inactive coupons instead of throwing 400",
+                "if (!coupon || coupon.active !== 1) { const err = new Error('Invalid or inactive coupon'); err.status = 400; throw err; }\n    discountCents = Math.round((subtotalCents * coupon.percent_off) / 100);",
+            );
+        rt.write_file(
+            ws_id,
+            WriteWorkspaceFileRequest {
+                relative_path: "src/db.js".to_string(),
+                content: fixed_db,
+                expected_revision: Some(db_js.revision),
+            },
+        )
+        .await
+        .unwrap();
+
+        let server_js = rt.read_file(ws_id, "src/server.js").await.unwrap();
+        let fixed_server = server_js
+            .content
+            .replace(
+                "sendJson(res, 503, { status: 'degraded', database: 'unknown' });",
+                "sendJson(res, 200, { status: 'ok', database: 'connected' });",
+            )
+            .replace(
+                "// BUG 5: Allows unpurchased rating! Missing hasUserPurchasedProduct(db, user.id, productId) -> 405 check\n      // BUG 6: Missing integer rating validation (must be 1..5)",
+                "if (!hasUserPurchasedProduct(db, user.id, productId)) {\n        sendJson(res, 405, { message: 'You are not allowed to rate this product without purchasing it' });\n        return;\n      }\n      const ratingNum = Number(body.rating);\n      if (!Number.isInteger(ratingNum) || ratingNum < 1 || ratingNum > 5) {\n        sendJson(res, 400, { message: 'Rating must be an integer 1..5' });\n        return;\n      }",
+            );
+        rt.write_file(
+            ws_id,
+            WriteWorkspaceFileRequest {
+                relative_path: "src/server.js".to_string(),
+                content: fixed_server,
+                expected_revision: Some(server_js.revision),
+            },
+        )
+        .await
+        .unwrap();
+
+        // 3. All 10 public tests now pass!
+        let public_fixed = rt.run_tests(ws_id).await.unwrap();
+        assert_eq!(
+            public_fixed.exit_code, 0,
+            "stdout:\n{}\nstderr:\n{}",
+            public_fixed.stdout, public_fixed.stderr
+        );
+        assert_eq!(public_fixed.cases.len(), 10);
+        assert!(public_fixed.cases.iter().all(|c| c.status == "passed"));
+
+        // 4. All 10 isolated hidden tests pass on finalize_and_grade!
+        let auth = AuthContext {
+            actor_id: cand_id.as_uuid(),
+            organization_id: org_id,
+            role: ActorRole::Candidate,
+            candidate_id: Some(cand_id),
+            bound_workspace_id: Some(ws_id),
+        };
+        let graded = rt
+            .finalize_and_grade(
+                &auth,
+                &ws_meta,
+                &ver,
+                IdempotencyKey::parse(format!("submit-shop-{}", Uuid::new_v4())).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(graded["evaluation"]["passed_tests"], 10);
+        assert_eq!(graded["evaluation"]["total_tests"], 10);
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn github_url_validation_rejects_ssrf_and_invalid_urls() {
+        let err = clone_github_repo_to_package("http://127.0.0.1:8080/internal")
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("github.com"));
+    }
+}

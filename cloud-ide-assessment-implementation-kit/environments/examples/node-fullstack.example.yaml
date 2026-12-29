@@ -1,0 +1,53 @@
+apiVersion: platform.example/v1
+kind: EnvironmentDefinition
+metadata:
+  name: node-fullstack-debug
+  version: 1
+source:
+  mode: repository
+  revision: sha256:REPLACE_WITH_IMMUTABLE_REPOSITORY_DIGEST
+ide:
+  provider: vscode-web
+  extensionsProfile: node-web-safe
+runtimes:
+  - name: node
+    version: "22"
+services:
+  - name: backend
+    type: process
+    command: ["npm", "run", "dev"]
+    workingDirectory: /workspace/backend
+    internalPort: 3000
+    healthCheck:
+      type: http
+      path: /health
+  - name: frontend
+    type: process
+    command: ["npm", "run", "dev", "--", "--host", "0.0.0.0"]
+    workingDirectory: /workspace/frontend
+    internalPort: 5173
+    preview: true
+  - name: database
+    type: managed-database
+    engine: mongodb
+    version: "7"
+    optional: true
+resources:
+  cpuRequest: "250m"
+  cpuLimit: "2"
+  memoryRequest: "512Mi"
+  memoryLimit: "3Gi"
+  workspaceStorage: "5Gi"
+network:
+  defaultEgress: deny
+  packageProxy: enabled
+  workspaceLateralTraffic: deny-except-declared-services
+  previewPorts: [5173]
+persistence:
+  workspaceFiles: durable
+  checkpointIntervalSeconds: 30
+  finalSubmissionSnapshot: required
+execution:
+  terminal: true
+  testCommands:
+    - ["npm", "test"]
