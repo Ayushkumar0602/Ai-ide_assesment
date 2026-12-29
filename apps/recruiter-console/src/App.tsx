@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   PlatformApiClient,
+  type AiKeyStatusDto,
   type AssessmentDto,
   type AssessmentLifecycleState,
   type AssessmentVersionDto,
@@ -112,6 +113,9 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
   const [batchEmailsText, setBatchEmailsText] = useState("");
   const [policy, setPolicy] = useState<MonitoringPolicy>(DEFAULT_MONITORING_POLICY);
   const [invites, setInvites] = useState<CandidateInvite[]>([]);
+  const [selectedInviteIds, setSelectedInviteIds] = useState<Record<string, boolean>>({});
+  const [aiKeys, setAiKeys] = useState<AiKeyStatusDto[]>([]);
+  const [newAiKeyInput, setNewAiKeyInput] = useState("");
 
   // Filtering / search on scalable Candidates view
   const [searchQuery, setSearchQuery] = useState("");
@@ -204,9 +208,20 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     }
   }, [ensureRecruiterToken, pushLog]);
 
+  const loadAiKeys = useCallback(async () => {
+    try {
+      const tok = await ensureRecruiterToken();
+      const list = await client.request<AiKeyStatusDto[]>("/v1/recruiter/ai-keys", { token: tok });
+      setAiKeys(list);
+    } catch (e) {
+      pushLog(`Error loading AI keys: ${(e as Error).message}`);
+    }
+  }, [ensureRecruiterToken, pushLog]);
+
   useEffect(() => {
     void loadAssessments();
     void loadInvites();
+    void loadAiKeys();
   }, []);
 
   // Poll invites live when viewing Analytics or Candidates dashboard
@@ -573,6 +588,180 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     }
   };
 
+  const handleDeleteInvite = async (invite: CandidateInvite) => {
+    if (
+      !window.confirm(
+        `Delete invite key ${invite.invite_code}, candidate identity (${invite.candidate_email}), and its workspace/session permanently?`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const tok = await ensureRecruiterToken();
+      await client.request(`/v1/invites/${invite.invite_id}`, {
+        method: "DELETE",
+        token: tok,
+      });
+      if (selectedDossier?.invite.invite_id === invite.invite_id) {
+        setSelectedDossier(null);
+        setSection("candidates");
+      }
+      setSelectedInviteIds((prev) => {
+        const next = { ...prev };
+        delete next[invite.invite_id];
+        return next;
+      });
+      await loadInvites();
+      setSuccessNotice(`Deleted ${invite.candidate_email} (${invite.invite_code}) & session`);
+      pushLog(`Deleted invite ${invite.invite_code} (${invite.candidate_email})`);
+    } catch (e) {
+      setErrorMsg((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBulkDeleteInvites = async () => {
+    const ids = Object.entries(selectedInviteIds)
+      .filter(([, checked]) => checked)
+      .map(([id]) => id);
+    if (ids.length === 0) return;
+    if (
+      !window.confirm(
+        `Permanently delete ${ids.length} selected candidate invite(s), identities, and workspaces?`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const tok = await ensureRecruiterToken();
+      for (const id of ids) {
+        await client.request(`/v1/invites/${id}`, { method: "DELETE", token: tok });
+      }
+      setSelectedInviteIds({});
+      await loadInvites();
+      setSuccessNotice(`Deleted ${ids.length} candidate invite(s) & session(s).`);
+      pushLog(`Bulk deleted ${ids.length} candidate sessions`);
+    } catch (e) {
+      setErrorMsg((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLockInviteSession = async (invite: CandidateInvite) => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const tok = await ensureRecruiterToken();
+      await client.request<CandidateInvite>(`/v1/invites/${invite.invite_id}/lock`, {
+        method: "POST",
+        token: tok,
+      });
+      await loadInvites();
+      if (selectedDossier?.invite.invite_id === invite.invite_id) {
+        const fresh = await client.request<CandidateDossierResponse>(
+          `/v1/invites/${invite.invite_id}/dossier`,
+          { token: tok },
+        );
+        setSelectedDossier(fresh);
+      }
+      setSuccessNotice(`Locked active session for ${invite.candidate_email}`);
+      pushLog(`Locked session ${invite.invite_code} (${invite.candidate_email})`);
+    } catch (e) {
+      setErrorMsg((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteAssessment = async (assessment: AssessmentDto) => {
+    if (
+      !window.confirm(
+        `Delete assessment "${assessment.title}" along with all its versions, invites, and candidate sessions?`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const tok = await ensureRecruiterToken();
+      await client.request(`/v1/assessments/${assessment.assessment_id}`, {
+        method: "DELETE",
+        token: tok,
+      });
+      if (selectedAssessment?.assessment_id === assessment.assessment_id) {
+        setSelectedAssessment(null);
+        setPublishedVersion(null);
+      }
+      if (assessmentFilterId === assessment.assessment_id) {
+        setAssessmentFilterId("ALL");
+      }
+      await loadAssessments();
+      await loadInvites();
+      setSuccessNotice(`Deleted assessment "${assessment.title}" and linked sessions`);
+      pushLog(`Deleted assessment "${assessment.title}"`);
+    } catch (e) {
+      setErrorMsg((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddAiKey = async () => {
+    const raw = newAiKeyInput.trim();
+    if (!raw) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const tok = await ensureRecruiterToken();
+      const added = await client.request<AiKeyStatusDto>("/v1/recruiter/ai-keys", {
+        method: "POST",
+        token: tok,
+        body: JSON.stringify({ api_key: raw }),
+      });
+      setNewAiKeyInput("");
+      await loadAiKeys();
+      setSuccessNotice(`Added Gemini API key ${added.masked} to rotation pool`);
+      pushLog(`Added Gemini API key ${added.masked}`);
+    } catch (e) {
+      setErrorMsg((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveAiKey = async (key: AiKeyStatusDto) => {
+    if (
+      !window.confirm(
+        `Delete Gemini API key ${key.masked} from the active failover pool and .env?`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const tok = await ensureRecruiterToken();
+      await client.request(`/v1/recruiter/ai-keys/${encodeURIComponent(key.id)}`, {
+        method: "DELETE",
+        token: tok,
+      });
+      await loadAiKeys();
+      setSuccessNotice(`Removed Gemini API key ${key.masked}`);
+      pushLog(`Deleted Gemini API key ${key.masked}`);
+    } catch (e) {
+      setErrorMsg((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleQuickDemoInvite = async () => {
     setBusy(true);
     setErrorMsg(null);
@@ -799,12 +988,13 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                 <button
                   type="button"
                   className="rc-btn rc-btn-green"
-                  onClick={() => {
-                    void authenticateRecruiter().then(() => {
-                      void loadAssessments();
-                      void loadInvites();
-                    });
-                  }}
+                onClick={() => {
+                  void authenticateRecruiter().then(() => {
+                    void loadAssessments();
+                    void loadInvites();
+                    void loadAiKeys();
+                  });
+                }}
                 >
                   Sign In
                 </button>
@@ -865,11 +1055,19 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
             <AnalyticsCharts
               invites={scopedInvites}
               assessments={assessments}
+              busy={busy}
               onSelectAssessment={(id) => {
                 setAssessmentFilterId(id);
                 setSection("candidates");
               }}
               onSelectCandidate={(inv) => void handleViewDossier(inv)}
+              onViewActiveSessions={() => {
+                setStatusFilter("STARTED");
+                setSection("candidates");
+              }}
+              onLockSession={(inv) => void handleLockInviteSession(inv)}
+              onResetSession={(inv) => void handleResetInviteTest(inv)}
+              onDeleteInvite={(inv) => void handleDeleteInvite(inv)}
             />
           )}
 
@@ -1181,6 +1379,23 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                     />
                     <span>Flagged Risk Only</span>
                   </label>
+                  {Object.values(selectedInviteIds).filter(Boolean).length > 0 && (
+                    <button
+                      type="button"
+                      className="rc-btn"
+                      style={{
+                        padding: "4px 10px",
+                        fontSize: "11.5px",
+                        background: "rgba(244,93,93,0.16)",
+                        borderColor: "rgba(244,93,93,0.45)",
+                        color: "#ff8585",
+                      }}
+                      disabled={busy}
+                      onClick={() => void handleBulkDeleteInvites()}
+                    >
+                      Delete Selected ({Object.values(selectedInviteIds).filter(Boolean).length})
+                    </button>
+                  )}
                 </div>
 
                 {filteredCandidates.length === 0 ? (
@@ -1193,6 +1408,26 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                     <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12.5px" }}>
                       <thead>
                         <tr style={{ borderBottom: "1px solid var(--border)", textAlign: "left", color: "var(--text-muted)" }}>
+                          <th style={thStyle}>
+                            <input
+                              type="checkbox"
+                              aria-label="Select all filtered candidates"
+                              checked={
+                                filteredCandidates.length > 0 &&
+                                filteredCandidates.every((c) => Boolean(selectedInviteIds[c.invite_id]))
+                              }
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setSelectedInviteIds((prev) => {
+                                  const next = { ...prev };
+                                  for (const c of filteredCandidates) {
+                                    next[c.invite_id] = checked;
+                                  }
+                                  return next;
+                                });
+                              }}
+                            />
+                          </th>
                           <th style={thStyle}>Candidate</th>
                           <th style={thStyle}>Assessment &amp; Invite Code</th>
                           <th style={thStyle}>Status</th>
@@ -1210,6 +1445,18 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                             inv.tab_switch_count >= inv.monitoring_policy.max_tab_switches;
                           return (
                             <tr key={inv.invite_id} className="rc-table-row" style={{ borderBottom: "1px solid var(--border)" }}>
+                              <td style={tdStyle}>
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(selectedInviteIds[inv.invite_id])}
+                                  onChange={(e) =>
+                                    setSelectedInviteIds((prev) => ({
+                                      ...prev,
+                                      [inv.invite_id]: e.target.checked,
+                                    }))
+                                  }
+                                />
+                              </td>
                               <td style={tdStyle}>
                                 <div style={{ fontWeight: 600 }}>{inv.candidate_name}</div>
                                 <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
@@ -1355,28 +1602,62 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                                 </div>
                               </td>
                               <td style={tdStyle}>
-                                <div style={{ display: "flex", gap: "6px" }}>
+                                <div style={{ display: "flex", gap: "5px", flexWrap: "wrap" }}>
                                   <button
                                     type="button"
                                     className="rc-btn rc-btn-primary"
-                                    style={{ padding: "4px 10px", fontSize: "11.5px" }}
+                                    style={{ padding: "4px 9px", fontSize: "11px" }}
                                     onClick={() => void handleViewDossier(inv)}
                                   >
-                                    Open Dossier
+                                    Dossier
                                   </button>
                                   <button
                                     type="button"
                                     className="rc-btn"
                                     style={{
-                                      padding: "4px 9px",
-                                      fontSize: "11.5px",
+                                      padding: "4px 8px",
+                                      fontSize: "11px",
                                       borderColor: "rgba(226,168,50,0.45)",
                                       color: "#fbbf24",
                                     }}
                                     disabled={busy}
                                     onClick={() => void handleResetInviteTest(inv)}
+                                    title="Reset test session"
                                   >
-                                    ↺ Reset Test
+                                    ↺ Reset
+                                  </button>
+                                  {inv.status === "STARTED" && (
+                                    <button
+                                      type="button"
+                                      className="rc-btn"
+                                      style={{
+                                        padding: "4px 8px",
+                                        fontSize: "11px",
+                                        borderColor: "rgba(244,93,93,0.4)",
+                                        color: "#f97583",
+                                      }}
+                                      disabled={busy}
+                                      onClick={() => void handleLockInviteSession(inv)}
+                                      title="Lock & terminate active session"
+                                    >
+                                      Lock
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="rc-btn"
+                                    style={{
+                                      padding: "4px 8px",
+                                      fontSize: "11px",
+                                      background: "rgba(244,93,93,0.14)",
+                                      borderColor: "rgba(244,93,93,0.45)",
+                                      color: "#ff8585",
+                                    }}
+                                    disabled={busy}
+                                    onClick={() => void handleDeleteInvite(inv)}
+                                    title="Delete invite key, identity, and session"
+                                  >
+                                    Delete
                                   </button>
                                 </div>
                               </td>
@@ -1470,20 +1751,38 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                             {a.state} • v{a.latest_version_number ?? 0} • {invCount} candidate(s)
                           </div>
                         </button>
-                        {a.state === "PUBLISHED" && (
+                        <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
+                          {a.state === "PUBLISHED" && (
+                            <button
+                              type="button"
+                              className="rc-btn rc-btn-green"
+                              style={{ padding: "4px 9px", fontSize: "11px" }}
+                              onClick={() => {
+                                setInviteTargetAssessmentId(a.assessment_id);
+                                setSection("candidates");
+                                setInviteStudioOpen(true);
+                              }}
+                            >
+                              + Invite
+                            </button>
+                          )}
                           <button
                             type="button"
-                            className="rc-btn rc-btn-green"
-                            style={{ padding: "4px 9px", fontSize: "11px", flexShrink: 0 }}
-                            onClick={() => {
-                              setInviteTargetAssessmentId(a.assessment_id);
-                              setSection("candidates");
-                              setInviteStudioOpen(true);
+                            className="rc-btn"
+                            style={{
+                              padding: "4px 8px",
+                              fontSize: "11px",
+                              background: "rgba(244,93,93,0.14)",
+                              borderColor: "rgba(244,93,93,0.4)",
+                              color: "#ff8585",
                             }}
+                            disabled={busy}
+                            onClick={() => void handleDeleteAssessment(a)}
+                            title="Delete assessment and linked sessions"
                           >
-                            + Invite
+                            Delete
                           </button>
-                        )}
+                        </div>
                       </div>
                     );
                   })}
@@ -1694,6 +1993,104 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                     </div>
                   )}
                 </section>
+
+                {/* Gemini API Keys Rotation & Failover Pool */}
+                <section className="rc-card" data-testid="ai-keys-panel">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}>
+                    <div>
+                      <h2 style={{ margin: 0, fontSize: "15px" }}>
+                        Gemini API Keys &amp; Failover Pool ({aiKeys.length})
+                      </h2>
+                      <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                        Add or remove Gemini API keys used for automatic 429 rate-limit fallback rotation
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="rc-btn"
+                      style={{ padding: "4px 9px", fontSize: "11px" }}
+                      onClick={() => void loadAiKeys()}
+                    >
+                      ↻ Refresh
+                    </button>
+                  </div>
+
+                  <div style={{ display: "flex", gap: "8px", marginBottom: "12px" }}>
+                    <input
+                      type="password"
+                      className="rc-input"
+                      value={newAiKeyInput}
+                      onChange={(e) => setNewAiKeyInput(e.target.value)}
+                      placeholder="Paste new Gemini API key (AQ... or AIza...) to add fallback"
+                    />
+                    <button
+                      type="button"
+                      className="rc-btn rc-btn-primary"
+                      style={{ whiteSpace: "nowrap" }}
+                      disabled={busy || !newAiKeyInput.trim()}
+                      onClick={() => void handleAddAiKey()}
+                    >
+                      + Add Key
+                    </button>
+                  </div>
+
+                  {aiKeys.length === 0 ? (
+                    <div style={{ fontSize: "12px", color: "var(--amber)" }}>
+                      No Gemini API keys active (offline fallback mode active).
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                      {aiKeys.map((k) => (
+                        <div
+                          key={k.id}
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            padding: "7px 10px",
+                            background: "#0b0f18",
+                            border: "1px solid var(--border)",
+                            borderRadius: "7px",
+                            fontSize: "12px",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                            <code style={{ color: "#93c5fd", fontWeight: 700 }}>{k.masked}</code>
+                            <span
+                              className="rc-pill"
+                              style={{
+                                background:
+                                  k.cooled_down_secs > 0
+                                    ? "rgba(226,168,50,0.18)"
+                                    : "rgba(30,169,82,0.16)",
+                                color: k.cooled_down_secs > 0 ? "#fbbf24" : "#25d366",
+                              }}
+                            >
+                              {k.cooled_down_secs > 0
+                                ? `Cooldown (${k.cooled_down_secs}s)`
+                                : "Healthy"}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="rc-btn"
+                            style={{
+                              padding: "3px 9px",
+                              fontSize: "11px",
+                              background: "rgba(244,93,93,0.14)",
+                              borderColor: "rgba(244,93,93,0.4)",
+                              color: "#ff8585",
+                            }}
+                            disabled={busy}
+                            onClick={() => void handleRemoveAiKey(k)}
+                          >
+                            Delete Key
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
               </div>
             </div>
           )}
@@ -1706,6 +2103,8 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
               onClose={() => setSection("candidates")}
               onUpdatePolicy={handleUpdateInvitePolicy}
               onResetSession={handleResetInviteTest}
+              onLockSession={handleLockInviteSession}
+              onDeleteInvite={handleDeleteInvite}
               onRefresh={handleViewDossier}
             />
           )}

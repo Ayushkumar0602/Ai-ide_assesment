@@ -14,6 +14,8 @@ interface CandidateDossierViewProps {
   onClose: () => void;
   onUpdatePolicy: (invite: CandidateInvite, next: MonitoringPolicy) => Promise<void>;
   onResetSession: (invite: CandidateInvite) => Promise<void>;
+  onLockSession: (invite: CandidateInvite) => Promise<void>;
+  onDeleteInvite: (invite: CandidateInvite) => Promise<void>;
   onRefresh: (invite: CandidateInvite) => Promise<void>;
 }
 
@@ -48,6 +50,8 @@ export function CandidateDossierView({
   onClose,
   onUpdatePolicy,
   onResetSession,
+  onLockSession,
+  onDeleteInvite,
   onRefresh,
 }: CandidateDossierViewProps) {
   const [tab, setTab] = useState<"overview" | "diff" | "ai" | "events">("overview");
@@ -152,6 +156,37 @@ export function CandidateDossierView({
               onClick={() => void onResetSession(inv)}
             >
               ↺ Reset Test Session
+            </button>
+            {inv.status !== "LOCKED" && (
+              <button
+                type="button"
+                className="rc-btn"
+                style={{
+                  padding: "6px 11px",
+                  fontSize: "12px",
+                  borderColor: "rgba(244,93,93,0.4)",
+                  color: "#f97583",
+                }}
+                disabled={busy}
+                onClick={() => void onLockSession(inv)}
+              >
+                Lock Session
+              </button>
+            )}
+            <button
+              type="button"
+              className="rc-btn"
+              style={{
+                padding: "6px 11px",
+                fontSize: "12px",
+                background: "rgba(244,93,93,0.14)",
+                borderColor: "rgba(244,93,93,0.45)",
+                color: "#ff8585",
+              }}
+              disabled={busy}
+              onClick={() => void onDeleteInvite(inv)}
+            >
+              Delete Identity &amp; Session
             </button>
           </div>
         </div>

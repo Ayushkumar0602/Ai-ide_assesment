@@ -1048,6 +1048,219 @@ impl InviteMonitoringRepository for PostgresControlPlaneStore {
         Ok((updated, prev_ws.map(WorkspaceId::from_uuid)))
     }
 
+    async fn delete_invite(
+        &self,
+        invite_id: Uuid,
+        organization_id: OrganizationId,
+    ) -> Result<Option<(Option<WorkspaceId>, Option<SessionId>, CandidateId, String)>, PortError>
+    {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let existing = sqlx::query(
+            "SELECT workspace_id, session_id, candidate_id, candidate_email
+             FROM candidate_invites
+             WHERE invite_id = $1 AND organization_id = $2",
+        )
+        .bind(invite_id)
+        .bind(organization_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let Some(row) = existing else {
+            tx.rollback().await.map_err(map_sqlx_err)?;
+            return Ok(None);
+        };
+
+        let ws_id: Option<Uuid> = row.try_get("workspace_id").map_err(map_sqlx_err)?;
+        let sess_id: Option<Uuid> = row.try_get("session_id").map_err(map_sqlx_err)?;
+        let cand_id: Uuid = row.try_get("candidate_id").map_err(map_sqlx_err)?;
+        let cand_email: String = row.try_get("candidate_email").map_err(map_sqlx_err)?;
+
+        sqlx::query("DELETE FROM ai_audit_logs WHERE invite_id = $1 AND organization_id = $2")
+            .bind(invite_id)
+            .bind(organization_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "DELETE FROM assessment_submissions WHERE invite_id = $1 AND organization_id = $2",
+        )
+        .bind(invite_id)
+        .bind(organization_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query("DELETE FROM monitoring_events WHERE invite_id = $1 AND organization_id = $2")
+            .bind(invite_id)
+            .bind(organization_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        sqlx::query("DELETE FROM candidate_invites WHERE invite_id = $1 AND organization_id = $2")
+            .bind(invite_id)
+            .bind(organization_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        if let Some(wid) = ws_id {
+            sqlx::query("DELETE FROM workspaces WHERE workspace_id = $1 AND organization_id = $2")
+                .bind(wid)
+                .bind(organization_id.as_uuid())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        }
+        if let Some(sid) = sess_id {
+            sqlx::query(
+                "DELETE FROM candidate_sessions WHERE session_id = $1 AND organization_id = $2",
+            )
+            .bind(sid)
+            .bind(organization_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(Some((
+            ws_id.map(WorkspaceId::from_uuid),
+            sess_id.map(SessionId::from_uuid),
+            CandidateId::from_uuid(cand_id),
+            cand_email,
+        )))
+    }
+
+    async fn lock_invite_session(
+        &self,
+        invite_id: Uuid,
+        organization_id: OrganizationId,
+        now: DateTime<Utc>,
+    ) -> Result<CandidateInvite, PortError> {
+        let row = sqlx::query(
+            "UPDATE candidate_invites
+             SET status = 'LOCKED',
+                 submitted_at = COALESCE(submitted_at, $3),
+                 last_heartbeat_at = $3
+             WHERE invite_id = $1 AND organization_id = $2
+             RETURNING *",
+        )
+        .bind(invite_id)
+        .bind(organization_id.as_uuid())
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| PortError::Domain(DomainError::NotFound("invite not found".to_string())))?;
+        map_invite_row(&row)
+    }
+
+    async fn delete_assessment(
+        &self,
+        assessment_id: AssessmentId,
+        organization_id: OrganizationId,
+    ) -> Result<Vec<WorkspaceId>, PortError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let ws_rows = sqlx::query(
+            "SELECT DISTINCT workspace_id FROM (
+                SELECT workspace_id FROM workspaces WHERE assessment_id = $1 AND organization_id = $2
+                UNION ALL
+                SELECT workspace_id FROM candidate_invites WHERE assessment_id = $1 AND organization_id = $2 AND workspace_id IS NOT NULL
+             ) w",
+        )
+        .bind(assessment_id.as_uuid())
+        .bind(organization_id.as_uuid())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let ws_ids: Vec<WorkspaceId> = ws_rows
+            .iter()
+            .filter_map(|r| r.try_get::<Uuid, _>("workspace_id").ok())
+            .map(WorkspaceId::from_uuid)
+            .collect();
+
+        sqlx::query(
+            "DELETE FROM ai_audit_logs
+             WHERE invite_id IN (SELECT invite_id FROM candidate_invites WHERE assessment_id = $1 AND organization_id = $2)
+               AND organization_id = $2",
+        )
+        .bind(assessment_id.as_uuid())
+        .bind(organization_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "DELETE FROM assessment_submissions
+             WHERE invite_id IN (SELECT invite_id FROM candidate_invites WHERE assessment_id = $1 AND organization_id = $2)
+               AND organization_id = $2",
+        )
+        .bind(assessment_id.as_uuid())
+        .bind(organization_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "DELETE FROM monitoring_events
+             WHERE invite_id IN (SELECT invite_id FROM candidate_invites WHERE assessment_id = $1 AND organization_id = $2)
+               AND organization_id = $2",
+        )
+        .bind(assessment_id.as_uuid())
+        .bind(organization_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "DELETE FROM candidate_invites WHERE assessment_id = $1 AND organization_id = $2",
+        )
+        .bind(assessment_id.as_uuid())
+        .bind(organization_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query("DELETE FROM workspaces WHERE assessment_id = $1 AND organization_id = $2")
+            .bind(assessment_id.as_uuid())
+            .bind(organization_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "DELETE FROM candidate_sessions WHERE assessment_id = $1 AND organization_id = $2",
+        )
+        .bind(assessment_id.as_uuid())
+        .bind(organization_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "DELETE FROM assessment_versions WHERE assessment_id = $1 AND organization_id = $2",
+        )
+        .bind(assessment_id.as_uuid())
+        .bind(organization_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query("DELETE FROM assessments WHERE assessment_id = $1 AND organization_id = $2")
+            .bind(assessment_id.as_uuid())
+            .bind(organization_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(ws_ids)
+    }
+
     async fn record_submission_report(
         &self,
         record: &SubmissionDossierRecord,

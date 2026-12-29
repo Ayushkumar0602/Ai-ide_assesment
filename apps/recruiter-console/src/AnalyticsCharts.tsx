@@ -3,8 +3,13 @@ import type { AssessmentDto, CandidateInvite } from "@platform/api-client";
 interface AnalyticsChartsProps {
   invites: CandidateInvite[];
   assessments: AssessmentDto[];
+  busy?: boolean;
   onSelectAssessment?: (assessmentId: string) => void;
   onSelectCandidate?: (invite: CandidateInvite) => void;
+  onViewActiveSessions?: () => void;
+  onLockSession?: (invite: CandidateInvite) => void;
+  onResetSession?: (invite: CandidateInvite) => void;
+  onDeleteInvite?: (invite: CandidateInvite) => void;
 }
 
 function parseScoreRatio(score: string | null): number | null {
@@ -17,14 +22,29 @@ function parseScoreRatio(score: string | null): number | null {
   return (passed / total) * 100;
 }
 
+function formatElapsed(startedAt: string | null): string {
+  if (!startedAt) return "—";
+  const ms = Date.now() - new Date(startedAt).getTime();
+  if (Number.isNaN(ms) || ms < 0) return "0m";
+  const mins = Math.floor(ms / 60000);
+  const secs = Math.floor((ms % 60000) / 1000);
+  return `${mins}m ${secs}s`;
+}
+
 export function AnalyticsCharts({
   invites,
   assessments,
+  busy = false,
   onSelectAssessment,
   onSelectCandidate,
+  onViewActiveSessions,
+  onLockSession,
+  onResetSession,
+  onDeleteInvite,
 }: AnalyticsChartsProps) {
   const total = invites.length;
-  const activeCount = invites.filter((i) => i.status === "STARTED").length;
+  const activeInvites = invites.filter((i) => i.status === "STARTED");
+  const activeCount = activeInvites.length;
   const submittedCount = invites.filter((i) => i.status === "SUBMITTED").length;
   const invitedCount = invites.filter((i) => i.status === "INVITED" || i.status === "RESET").length;
   const lockedCount = invites.filter((i) => i.status === "LOCKED").length;
@@ -155,8 +175,9 @@ export function AnalyticsCharts({
         <KpiCard
           label="Active In IDE"
           value={String(activeCount)}
-          sub="Live candidate sessions"
+          sub="Live candidate sessions (click to filter)"
           accent="#3b82f6"
+          onClick={onViewActiveSessions}
         />
         <KpiCard
           label="Completion Rate"
@@ -177,6 +198,129 @@ export function AnalyticsCharts({
           accent={flaggedCandidates.length > 0 ? "#f45d5d" : "#8b949e"}
         />
       </div>
+
+      {/* Live Active Sessions Explorer (directly exposes who/what each Active In IDE session is) */}
+      <section className="rc-card" data-testid="active-sessions-panel">
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: "10px",
+            marginBottom: "10px",
+          }}
+        >
+          <div>
+            <h3 style={{ margin: 0, fontSize: "14.5px", display: "flex", alignItems: "center", gap: "8px" }}>
+              <span
+                style={{
+                  width: "8px",
+                  height: "8px",
+                  borderRadius: "50%",
+                  background: activeCount > 0 ? "#3b82f6" : "#64748b",
+                  display: "inline-block",
+                }}
+              />
+              Live Active Candidate Sessions ({activeCount})
+            </h3>
+            <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+              Every currently running candidate IDE window with direct Dossier, Lock, Reset &amp; Delete controls
+            </div>
+          </div>
+          {onViewActiveSessions && activeCount > 0 && (
+            <button
+              type="button"
+              className="rc-btn"
+              style={{ padding: "5px 10px", fontSize: "11.5px" }}
+              onClick={onViewActiveSessions}
+            >
+              View All Active in Candidates Table →
+            </button>
+          )}
+        </div>
+
+        {activeInvites.length === 0 ? (
+          <div style={{ padding: "14px", background: "#0b0f18", border: "1px solid var(--border)", borderRadius: "8px", fontSize: "12.5px", color: "var(--text-muted)" }}>
+            No candidates are currently active inside an IDE window.
+          </div>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: "10px" }}>
+            {activeInvites.map((inv) => (
+              <div
+                key={inv.invite_id}
+                style={{
+                  background: "#0b0f18",
+                  border: "1px solid rgba(59,130,246,0.35)",
+                  borderRadius: "9px",
+                  padding: "11px 13px",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "7px",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "8px" }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 700, fontSize: "13px" }}>{inv.candidate_name}</div>
+                    <div style={{ fontSize: "11.5px", color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {inv.candidate_email}
+                    </div>
+                  </div>
+                  <code style={{ color: "#60a5fa", fontSize: "11.5px", fontWeight: 700 }}>
+                    {inv.invite_code}
+                  </code>
+                </div>
+                <div style={{ fontSize: "11.5px", color: "#c9d1d9", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {inv.assessment_title}
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11px", color: "var(--text-muted)" }}>
+                  <span>Elapsed: <strong>{formatElapsed(inv.started_at)}</strong></span>
+                  <span>
+                    Tabs: <strong style={{ color: inv.tab_switch_count >= inv.monitoring_policy.max_tab_switches ? "#f45d5d" : "#e6edf3" }}>{inv.tab_switch_count}/{inv.monitoring_policy.max_tab_switches}</strong> • Public: <strong>{inv.last_test_passed}/{inv.last_test_total}</strong>
+                  </span>
+                </div>
+                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", paddingTop: "2px" }}>
+                  <button
+                    type="button"
+                    className="rc-btn rc-btn-primary"
+                    style={{ padding: "3px 9px", fontSize: "11px" }}
+                    onClick={() => onSelectCandidate?.(inv)}
+                  >
+                    Dossier
+                  </button>
+                  <button
+                    type="button"
+                    className="rc-btn"
+                    style={{ padding: "3px 8px", fontSize: "11px", color: "#fbbf24" }}
+                    disabled={busy}
+                    onClick={() => onResetSession?.(inv)}
+                  >
+                    ↺ Reset
+                  </button>
+                  <button
+                    type="button"
+                    className="rc-btn"
+                    style={{ padding: "3px 8px", fontSize: "11px", color: "#f97583", borderColor: "rgba(244,93,93,0.4)" }}
+                    disabled={busy}
+                    onClick={() => onLockSession?.(inv)}
+                  >
+                    Lock
+                  </button>
+                  <button
+                    type="button"
+                    className="rc-btn"
+                    style={{ padding: "3px 8px", fontSize: "11px", background: "rgba(244,93,93,0.14)", color: "#ff8585", borderColor: "rgba(244,93,93,0.4)" }}
+                    disabled={busy}
+                    onClick={() => onDeleteInvite?.(inv)}
+                  >
+                    Delete
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* 2x2 Charts Grid */}
       <div
@@ -494,20 +638,32 @@ function KpiCard({
   value,
   sub,
   accent,
+  onClick,
 }: {
   label: string;
   value: string;
   sub: string;
   accent?: string;
+  onClick?: () => void;
 }) {
   return (
     <div
       className="rc-card"
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onClick={onClick}
+      onKeyDown={(e) => {
+        if (onClick && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          onClick();
+        }
+      }}
       style={{
         padding: "14px 16px",
         display: "flex",
         flexDirection: "column",
         gap: "4px",
+        cursor: onClick ? "pointer" : "default",
       }}
     >
       <div style={{ fontSize: "11px", color: "var(--text-muted)", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>

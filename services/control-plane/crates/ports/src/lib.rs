@@ -356,6 +356,22 @@ pub trait InviteMonitoringRepository: Send + Sync {
         organization_id: OrganizationId,
         now: DateTime<Utc>,
     ) -> Result<(CandidateInvite, Option<WorkspaceId>), PortError>;
+    async fn delete_invite(
+        &self,
+        invite_id: Uuid,
+        organization_id: OrganizationId,
+    ) -> Result<Option<(Option<WorkspaceId>, Option<SessionId>, CandidateId, String)>, PortError>;
+    async fn lock_invite_session(
+        &self,
+        invite_id: Uuid,
+        organization_id: OrganizationId,
+        now: DateTime<Utc>,
+    ) -> Result<CandidateInvite, PortError>;
+    async fn delete_assessment(
+        &self,
+        assessment_id: AssessmentId,
+        organization_id: OrganizationId,
+    ) -> Result<Vec<WorkspaceId>, PortError>;
     async fn record_submission_report(
         &self,
         record: &SubmissionDossierRecord,

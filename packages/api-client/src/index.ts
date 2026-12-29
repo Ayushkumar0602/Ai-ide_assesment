@@ -158,6 +158,12 @@ export interface AiAgentStepDto {
   ok: boolean;
 }
 
+export interface AiKeyStatusDto {
+  id: string;
+  masked: string;
+  cooled_down_secs: number;
+}
+
 export type AiStreamChunk =
   | { type: "status"; phase: string; message: string }
   | { type: "tool_start"; step: number; tool: string; target: string }

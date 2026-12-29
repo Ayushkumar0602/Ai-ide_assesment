@@ -14,7 +14,7 @@ use axum::{
     },
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode, request::Parts},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use control_plane_application::{
     ApplicationError, ControlPlaneService, CreateAssessmentCmd, CreateAssessmentVersionCmd,
@@ -201,6 +201,13 @@ pub struct AiAgentStepDto {
     pub target: String,
     pub summary: String,
     pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiKeyStatusDto {
+    pub id: String,
+    pub masked: String,
+    pub cooled_down_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,6 +418,20 @@ pub trait InteractiveRuntimePort: Send + Sync {
         workspace_id: WorkspaceId,
         version: &AssessmentVersion,
     ) -> Result<serde_json::Value, ApplicationError>;
+
+    async fn list_ai_keys(&self) -> Result<Vec<AiKeyStatusDto>, ApplicationError> {
+        Ok(Vec::new())
+    }
+
+    async fn add_ai_key(&self, _raw_key: &str) -> Result<AiKeyStatusDto, ApplicationError> {
+        Err(ApplicationError::Infrastructure(
+            "AI key management unavailable".to_string(),
+        ))
+    }
+
+    async fn remove_ai_key(&self, _key_id: &str) -> Result<bool, ApplicationError> {
+        Ok(false)
+    }
 }
 
 #[derive(Clone)]
@@ -691,7 +712,10 @@ pub fn build_router(state: ApiState, request_timeout: Duration, max_body_bytes: 
             get(list_assessments).post(create_assessment),
         )
         .route("/v1/assessments/analyze", post(analyze_assessment_repo))
-        .route("/v1/assessments/{assessment_id}", get(get_assessment))
+        .route(
+            "/v1/assessments/{assessment_id}",
+            get(get_assessment).delete(delete_assessment_handler),
+        )
         .route(
             "/v1/assessments/{assessment_id}/versions",
             post(create_assessment_version),
@@ -767,6 +791,7 @@ pub fn build_router(state: ApiState, request_timeout: Duration, max_body_bytes: 
             post(finalize_workspace),
         )
         .route("/v1/invites", get(list_invites).post(create_invite))
+        .route("/v1/invites/{invite_id}", delete(delete_invite_handler))
         .route(
             "/v1/invites/{invite_id}/monitoring",
             put(update_invite_monitoring),
@@ -774,6 +799,15 @@ pub fn build_router(state: ApiState, request_timeout: Duration, max_body_bytes: 
         .route("/v1/invites/{invite_id}/events", get(list_invite_events))
         .route("/v1/invites/{invite_id}/dossier", get(get_invite_dossier))
         .route("/v1/invites/{invite_id}/reset", post(reset_invite_session))
+        .route("/v1/invites/{invite_id}/lock", post(lock_invite_handler))
+        .route(
+            "/v1/recruiter/ai-keys",
+            get(list_ai_keys_handler).post(add_ai_key_handler),
+        )
+        .route(
+            "/v1/recruiter/ai-keys/{key_id}",
+            delete(remove_ai_key_handler),
+        )
         .route("/v1/candidate/invite-info", get(get_candidate_invite_info))
         .route("/v1/candidate/login", post(candidate_login))
         .route("/v1/candidate/conclusion", post(get_candidate_conclusion))
@@ -2762,6 +2796,217 @@ async fn reset_invite_session(
     (StatusCode::OK, Json(updated)).into_response()
 }
 
+async fn delete_invite_handler(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(invite_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    if let Err(e) = auth.require_recruiter(auth.organization_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    let Some(inv_repo) = &state.invites else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "INVITES_DISABLED",
+            "invite persistence store not configured",
+            false,
+            &req_id,
+        );
+    };
+    let deleted = match inv_repo
+        .delete_invite(invite_id, auth.organization_id)
+        .await
+    {
+        Ok(Some(res)) => res,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "invite not found",
+                false,
+                &req_id,
+            );
+        }
+        Err(e) => return map_app_error(e.into(), &req_id),
+    };
+    let (ws_opt, _sess_opt, _cand_id, cand_email) = deleted;
+    if let (Some(ws_id), Some(rt)) = (ws_opt, &state.runtime) {
+        let _ = rt.reset_workspace(ws_id).await;
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "deleted": true,
+            "invite_id": invite_id,
+            "candidate_email": cand_email,
+        })),
+    )
+        .into_response()
+}
+
+async fn lock_invite_handler(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(invite_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    if let Err(e) = auth.require_recruiter(auth.organization_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    let Some(inv_repo) = &state.invites else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "INVITES_DISABLED",
+            "invite persistence store not configured",
+            false,
+            &req_id,
+        );
+    };
+    let updated = match inv_repo
+        .lock_invite_session(invite_id, auth.organization_id, chrono::Utc::now())
+        .await
+    {
+        Ok(u) => u,
+        Err(e) => return map_app_error(e.into(), &req_id),
+    };
+    if let (Some(ws_id), Some(rt)) = (updated.workspace_id, &state.runtime) {
+        let _ = rt.stop_preview(ws_id).await;
+    }
+    let _ = inv_repo
+        .record_monitoring_event(&MonitoringEvent {
+            event_id: Uuid::new_v4(),
+            invite_id: updated.invite_id,
+            organization_id: updated.organization_id,
+            workspace_id: updated.workspace_id,
+            event_type: "recruiter_lock".to_string(),
+            detail: "Recruiter force-closed and locked active candidate session".to_string(),
+            created_at: chrono::Utc::now(),
+        })
+        .await;
+    (StatusCode::OK, Json(updated)).into_response()
+}
+
+async fn delete_assessment_handler(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(assessment_id): Path<Uuid>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    if let Err(e) = auth.require_recruiter(auth.organization_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    let Some(inv_repo) = &state.invites else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "INVITES_DISABLED",
+            "invite persistence store not configured",
+            false,
+            &req_id,
+        );
+    };
+    let ws_ids = match inv_repo
+        .delete_assessment(AssessmentId::from_uuid(assessment_id), auth.organization_id)
+        .await
+    {
+        Ok(ids) => ids,
+        Err(e) => return map_app_error(e.into(), &req_id),
+    };
+    if let Some(rt) = &state.runtime {
+        for ws_id in ws_ids {
+            let _ = rt.reset_workspace(ws_id).await;
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "deleted": true,
+            "assessment_id": assessment_id,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AddAiKeyBody {
+    api_key: String,
+}
+
+async fn list_ai_keys_handler(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    if let Err(e) = auth.require_recruiter(auth.organization_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    let Some(rt) = &state.runtime else {
+        return (StatusCode::OK, Json(serde_json::json!([]))).into_response();
+    };
+    match rt.list_ai_keys().await {
+        Ok(keys) => (StatusCode::OK, Json(keys)).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn add_ai_key_handler(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Json(body): Json<AddAiKeyBody>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    if let Err(e) = auth.require_recruiter(auth.organization_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    let Some(rt) = &state.runtime else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "RUNTIME_DISABLED",
+            "runtime disabled",
+            false,
+            &req_id,
+        );
+    };
+    match rt.add_ai_key(&body.api_key).await {
+        Ok(added) => (StatusCode::CREATED, Json(added)).into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
+async fn remove_ai_key_handler(
+    State(state): State<ApiState>,
+    AuthenticatedCaller(auth): AuthenticatedCaller,
+    headers: HeaderMap,
+    Path(key_id): Path<String>,
+) -> Response {
+    let req_id = request_id_from(&headers);
+    if let Err(e) = auth.require_recruiter(auth.organization_id) {
+        return map_app_error(ApplicationError::Security(e), &req_id);
+    }
+    let Some(rt) = &state.runtime else {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "RUNTIME_DISABLED",
+            "runtime disabled",
+            false,
+            &req_id,
+        );
+    };
+    match rt.remove_ai_key(&key_id).await {
+        Ok(removed) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "deleted": removed, "id": key_id })),
+        )
+            .into_response(),
+        Err(e) => map_app_error(e, &req_id),
+    }
+}
+
 async fn get_candidate_invite_info(
     State(state): State<ApiState>,
     Extension(limiter): Extension<Arc<FixedWindowRateLimiter>>,
@@ -4214,6 +4459,39 @@ mod tests {
             let map = self.invites.lock().unwrap();
             let inv = map.get(&invite_id).unwrap().clone();
             Ok((inv, None))
+        }
+        async fn delete_invite(
+            &self,
+            invite_id: Uuid,
+            _organization_id: OrganizationId,
+        ) -> Result<Option<(Option<WorkspaceId>, Option<SessionId>, CandidateId, String)>, PortError>
+        {
+            Ok(self.invites.lock().unwrap().remove(&invite_id).map(|inv| {
+                (
+                    inv.workspace_id,
+                    inv.session_id,
+                    inv.candidate_id,
+                    inv.candidate_email,
+                )
+            }))
+        }
+        async fn lock_invite_session(
+            &self,
+            invite_id: Uuid,
+            _organization_id: OrganizationId,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<CandidateInvite, PortError> {
+            let mut map = self.invites.lock().unwrap();
+            let inv = map.get_mut(&invite_id).unwrap();
+            inv.status = "LOCKED".to_string();
+            Ok(inv.clone())
+        }
+        async fn delete_assessment(
+            &self,
+            _assessment_id: AssessmentId,
+            _organization_id: OrganizationId,
+        ) -> Result<Vec<WorkspaceId>, PortError> {
+            Ok(Vec::new())
         }
         async fn record_submission_report(
             &self,

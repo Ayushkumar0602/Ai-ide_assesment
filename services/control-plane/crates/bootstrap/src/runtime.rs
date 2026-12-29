@@ -12,14 +12,14 @@ use std::{
 use ai_gateway::{
     AiAssistRequest, AiBehaviorProfile, AiGatewayService, AiPolicyMode, AiStreamEvent,
     AssessmentAiPolicy, ContextSnippet, LlmProvider, OpenAiCompatibleLlm, SanitizedPrompt,
-    WorkspaceToolExecutor,
+    WorkspaceToolExecutor, add_gemini_key, list_gemini_keys_masked, remove_gemini_key_by_id,
 };
 use async_trait::async_trait;
 use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
 use control_plane_api_http::{
-    AiAgentStepDto, AiProposedEditDto, AiQuestionRequest, AiQuestionResponse, AiRuntimeConfig,
-    AiStreamChunkDto, AnalyzeRepoRequest, InteractiveRuntimePort, TestRunOutput,
+    AiAgentStepDto, AiKeyStatusDto, AiProposedEditDto, AiQuestionRequest, AiQuestionResponse,
+    AiRuntimeConfig, AiStreamChunkDto, AnalyzeRepoRequest, InteractiveRuntimePort, TestRunOutput,
     WorkspaceFileContent, WorkspaceFileEntry, WorkspacePtySession, WorkspaceRuntimeInfo,
     WorkspaceSearchMatch, WorkspaceTestCaseView, WorkspaceTestCasesResponse,
     WriteWorkspaceFileRequest,
@@ -686,12 +686,6 @@ impl LightweightOnDemandRuntime {
         hidden_count_hint: Option<usize>,
         title_hint: Option<String>,
     ) -> Result<Arc<WorkspaceEntry>, ApplicationError> {
-        if let Ok(guard) = self.workspaces.lock()
-            && let Some(entry) = guard.get(&workspace_id)
-        {
-            return Ok(entry.clone());
-        }
-
         let ws_dir = self
             .data_root
             .join("workspaces")
@@ -706,6 +700,27 @@ impl LightweightOnDemandRuntime {
         let saved_meta = fs::read_to_string(&meta_path)
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+
+        let meta_org = saved_meta
+            .as_ref()
+            .and_then(|m| m["organization_id"].as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .map(platform_types::OrganizationId::from_uuid);
+        let meta_cand = saved_meta
+            .as_ref()
+            .and_then(|m| m["candidate_id"].as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .map(platform_types::CandidateId::from_uuid);
+
+        if let Ok(guard) = self.workspaces.lock()
+            && let Some(entry) = guard.get(&workspace_id)
+        {
+            let org_matches = org_hint.is_none_or(|o| o == entry.organization_id);
+            let cand_matches = cand_hint.is_none_or(|c| c == entry.candidate_id);
+            if org_matches && cand_matches {
+                return Ok(entry.clone());
+            }
+        }
 
         let hidden_test_count = hidden_count_hint
             .or_else(|| {
@@ -722,8 +737,31 @@ impl LightweightOnDemandRuntime {
                 .map(ToString::to_string)
         });
 
-        let org_id = org_hint.unwrap_or_else(platform_types::OrganizationId::new_v4);
-        let cand_id = cand_hint.unwrap_or_else(platform_types::CandidateId::new_v4);
+        let org_id = org_hint
+            .or(meta_org)
+            .unwrap_or_else(platform_types::OrganizationId::new_v4);
+        let cand_id = cand_hint
+            .or(meta_cand)
+            .unwrap_or_else(platform_types::CandidateId::new_v4);
+
+        // Persist resolved organization_id and candidate_id back to .ws_meta.json if missing.
+        if (org_hint.is_some() || cand_hint.is_some())
+            && (meta_org != Some(org_id) || meta_cand != Some(cand_id))
+        {
+            let mut updated_meta = saved_meta.unwrap_or_else(|| serde_json::json!({}));
+            if let Some(obj) = updated_meta.as_object_mut() {
+                obj.insert(
+                    "organization_id".to_string(),
+                    serde_json::json!(org_id.to_string()),
+                );
+                obj.insert(
+                    "candidate_id".to_string(),
+                    serde_json::json!(cand_id.to_string()),
+                );
+                let _ = fs::write(&meta_path, updated_meta.to_string());
+            }
+        }
+
         let agent = Arc::new(
             WorkspaceAgent::new(
                 workspace_id,
@@ -739,6 +777,19 @@ impl LightweightOnDemandRuntime {
             .files
             .sync_from_disk()
             .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
+
+        let mut guard = self.workspaces.lock().map_err(|_| {
+            ApplicationError::Infrastructure("workspaces lock poisoned".to_string())
+        })?;
+        // Preserve running preview proc or test run if we are rebinding authoritative org/cand IDs.
+        let prev_entry = guard.remove(&workspace_id);
+        let (prev_preview, prev_tests) = match prev_entry {
+            Some(old) => (
+                old.preview.lock().ok().and_then(|mut g| g.take()),
+                old.last_test_run.lock().ok().and_then(|g| g.clone()),
+            ),
+            None => (None, None),
+        };
 
         let entry = Arc::new(WorkspaceEntry {
             workspace_id,
@@ -758,13 +809,10 @@ impl LightweightOnDemandRuntime {
             active_terminals: AtomicUsize::new(0),
             hidden_test_count,
             assessment_title,
-            preview: Mutex::new(None),
-            last_test_run: Mutex::new(None),
+            preview: Mutex::new(prev_preview),
+            last_test_run: Mutex::new(prev_tests),
         });
 
-        let mut guard = self.workspaces.lock().map_err(|_| {
-            ApplicationError::Infrastructure("workspaces lock poisoned".to_string())
-        })?;
         let inserted = guard.entry(workspace_id).or_insert_with(|| entry.clone());
         Ok(inserted.clone())
     }
@@ -1269,6 +1317,8 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
                 "repository_digest": digest_str,
                 "hidden_test_count": hidden_count,
                 "title": title_from_readme,
+                "organization_id": ws.organization_id.to_string(),
+                "candidate_id": ws.candidate_id.to_string(),
             })
             .to_string(),
         );
@@ -1793,6 +1843,8 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
                 "repository_digest": digest_str,
                 "hidden_test_count": hidden_count,
                 "title": title_from_readme,
+                "organization_id": org_id.to_string(),
+                "candidate_id": cand_id.to_string(),
             })
             .to_string(),
         );
@@ -1967,6 +2019,30 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             }
         }
         Ok(hits)
+    }
+
+    async fn list_ai_keys(&self) -> Result<Vec<AiKeyStatusDto>, ApplicationError> {
+        Ok(list_gemini_keys_masked()
+            .into_iter()
+            .map(|k| AiKeyStatusDto {
+                id: k.id,
+                masked: k.masked,
+                cooled_down_secs: k.cooled_down_secs,
+            })
+            .collect())
+    }
+
+    async fn add_ai_key(&self, raw_key: &str) -> Result<AiKeyStatusDto, ApplicationError> {
+        let added = add_gemini_key(raw_key).map_err(ApplicationError::Infrastructure)?;
+        Ok(AiKeyStatusDto {
+            id: added.id,
+            masked: added.masked,
+            cooled_down_secs: added.cooled_down_secs,
+        })
+    }
+
+    async fn remove_ai_key(&self, key_id: &str) -> Result<bool, ApplicationError> {
+        remove_gemini_key_by_id(key_id).map_err(ApplicationError::Infrastructure)
     }
 }
 
@@ -2561,5 +2637,75 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("github.com"));
+    }
+
+    #[tokio::test]
+    async fn restart_recovery_via_get_workspace_runtime_preserves_org_for_finalize() {
+        let temp_root = std::env::temp_dir().join(format!("ws-org-restart-{}", Uuid::new_v4()));
+        let rt =
+            LightweightOnDemandRuntime::new(temp_root.clone(), "http://127.0.0.1:8090").unwrap();
+        let analysis = rt
+            .analyze_repository(AnalyzeRepoRequest {
+                name: "node-todo-debug".to_string(),
+                archive_base64: None,
+                use_sample_repo: Some(true),
+                github_url: None,
+                template_id: Some("node-todo-debug".to_string()),
+            })
+            .await
+            .unwrap();
+        let digest =
+            Sha256Digest::parse(analysis["repository_digest"].as_str().unwrap().to_string())
+                .unwrap();
+        let org_id = OrganizationId::new_v4();
+        let cand_id = CandidateId::new_v4();
+        let ws_id = WorkspaceId::new_v4();
+        let ver = AssessmentVersion::create_draft(
+            AssessmentVersionId::new_v4(),
+            AssessmentId::new_v4(),
+            org_id,
+            1,
+            digest,
+            analysis["proposed_manifest"].clone(),
+            Utc::now(),
+        )
+        .unwrap();
+        let ws_meta = WorkspaceMetadata::request(
+            ws_id,
+            org_id,
+            ver.assessment_id,
+            ver.assessment_version_id,
+            cand_id,
+            SessionId::new_v4(),
+            CellId::parse("local-cell-1").unwrap(),
+            IdempotencyKey::parse("restart-key-1").unwrap(),
+            Utc::now(),
+        );
+        rt.provision_workspace(&ws_meta, &ver).await.unwrap();
+
+        // Simulate server restart clearing in-memory cache, then a reconnect call with None hints.
+        rt.workspaces.lock().unwrap().clear();
+        let _ = rt.get_workspace_runtime(ws_id).await.unwrap();
+
+        let auth = AuthContext {
+            actor_id: cand_id.as_uuid(),
+            organization_id: org_id,
+            role: ActorRole::Candidate,
+            candidate_id: Some(cand_id),
+            bound_workspace_id: Some(ws_id),
+        };
+        let graded = rt
+            .finalize_and_grade(
+                &auth,
+                &ws_meta,
+                &ver,
+                IdempotencyKey::parse(format!("fin-{}", Uuid::new_v4())).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(graded["evaluation"]["total_tests"], 2);
+
+        restore_writable_permissions(&temp_root);
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }
