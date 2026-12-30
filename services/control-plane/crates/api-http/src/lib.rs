@@ -425,6 +425,10 @@ pub trait InteractiveRuntimePort: Send + Sync {
 
     async fn reset_workspace(&self, workspace_id: WorkspaceId) -> Result<(), ApplicationError>;
 
+    async fn purge_workspace(&self, workspace_id: WorkspaceId) -> Result<(), ApplicationError> {
+        self.reset_workspace(workspace_id).await
+    }
+
     async fn reset_workspace_code(
         &self,
         workspace_id: WorkspaceId,
@@ -1441,6 +1445,11 @@ async fn reconnect_workspace(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
+    if let Err(resp) =
+        enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::Access, &req_id).await
+    {
+        return resp;
+    }
     match rt.reconnect_workspace(ws.workspace_id).await {
         Ok(info) => (StatusCode::OK, Json(info)).into_response(),
         Err(e) => map_app_error(e, &req_id),
@@ -1458,6 +1467,11 @@ async fn list_workspace_files(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
+    if let Err(resp) =
+        enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::Access, &req_id).await
+    {
+        return resp;
+    }
     match rt.list_files(ws.workspace_id).await {
         Ok(files) => (StatusCode::OK, Json(files)).into_response(),
         Err(e) => map_app_error(e, &req_id),
@@ -1476,6 +1490,11 @@ async fn read_workspace_file(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
+    if let Err(resp) =
+        enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::Access, &req_id).await
+    {
+        return resp;
+    }
     match rt.read_file(ws.workspace_id, &query.path).await {
         Ok(file) => (StatusCode::OK, Json(file)).into_response(),
         Err(e) => map_app_error(e, &req_id),
@@ -1484,6 +1503,7 @@ async fn read_workspace_file(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkspaceAction {
+    Access,
     WriteFile,
     RunTests,
     StartPreview,
@@ -1491,6 +1511,174 @@ enum WorkspaceAction {
     AskAi,
     ResetCode,
     Finalize,
+}
+
+async fn finalize_and_record_submission(
+    state: &ApiState,
+    auth: &AuthContext,
+    ws: &WorkspaceMetadata,
+    rt: &Arc<dyn InteractiveRuntimePort>,
+    idem: IdempotencyKey,
+    event_meta: Option<(&str, &str)>,
+) -> Result<serde_json::Value, ApplicationError> {
+    let ver = state
+        .control_plane
+        .get_assessment_version(auth, ws.organization_id, ws.assessment_version_id)
+        .await?;
+    let mut res = rt.finalize_and_grade(auth, ws, &ver, idem).await?;
+    if let Some(inv_repo) = &state.invites {
+        let mut p =
+            u32::try_from(res["evaluation"]["passed_tests"].as_u64().unwrap_or(0)).unwrap_or(0);
+        let mut t =
+            u32::try_from(res["evaluation"]["total_tests"].as_u64().unwrap_or(0)).unwrap_or(0);
+        let dur = res["evaluation"]["duration_ms"].as_u64().unwrap_or(0);
+        let sub_id = res["submission"]["submission_id"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .unwrap_or_else(Uuid::new_v4);
+        let content_digest = res["submission"]["content_digest"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let summary = res["evaluation"]["candidate_visible_summary"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let code_diff = rt
+            .compute_workspace_code_diff(ws.workspace_id, &ver)
+            .await
+            .unwrap_or_else(|_| serde_json::json!({ "modified_files": [] }));
+        if t == 0
+            && let Ok(Some(inv)) = inv_repo.find_invite_by_workspace(ws.workspace_id).await
+            && inv.last_test_total > 0
+        {
+            p = inv.last_test_passed;
+            t = inv.last_test_total;
+        }
+        let score = format!("{p}/{t}");
+        let now = chrono::Utc::now();
+        let _ = inv_repo.mark_submitted(ws.workspace_id, &score, now).await;
+        if let Ok(Some(inv)) = inv_repo.find_invite_by_workspace(ws.workspace_id).await {
+            let _ = inv_repo
+                .record_submission_report(&SubmissionDossierRecord {
+                    submission_id: sub_id,
+                    invite_id: Some(inv.invite_id),
+                    organization_id: inv.organization_id,
+                    workspace_id: ws.workspace_id,
+                    session_id: ws.session_id,
+                    candidate_id: ws.candidate_id,
+                    content_digest,
+                    passed_tests: p,
+                    total_tests: t,
+                    duration_ms: dur,
+                    candidate_visible_summary: summary.clone(),
+                    hidden_report_json: res["evaluation"].clone(),
+                    code_diff_json: code_diff,
+                    submitted_at: now,
+                })
+                .await;
+            let (ev_type, ev_detail) = match event_meta {
+                Some((ty, desc)) => (ty.to_string(), format!("{desc} ({score} passed)")),
+                None => (
+                    "submit".to_string(),
+                    format!("Assessment submitted ({score} hidden tests passed)"),
+                ),
+            };
+            let _ = inv_repo
+                .record_monitoring_event(&MonitoringEvent {
+                    event_id: Uuid::new_v4(),
+                    invite_id: inv.invite_id,
+                    organization_id: inv.organization_id,
+                    workspace_id: Some(ws.workspace_id),
+                    event_type: ev_type,
+                    detail: ev_detail,
+                    created_at: now,
+                })
+                .await;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert(
+                    "conclusion".to_string(),
+                    build_conclusion_summary(inv_repo.as_ref(), &inv, Some(summary)).await,
+                );
+            }
+        }
+    }
+    let _ = rt.purge_workspace(ws.workspace_id).await;
+    Ok(res)
+}
+
+async fn auto_finalize_expired_invite(
+    state: &ApiState,
+    invite: &CandidateInvite,
+) -> Option<serde_json::Value> {
+    let Some(inv_repo) = &state.invites else {
+        return None;
+    };
+    if let (Some(ws_id), Some(rt)) = (invite.workspace_id, &state.runtime) {
+        let auth = AuthContext {
+            actor_id: invite.candidate_id.as_uuid(),
+            organization_id: invite.organization_id,
+            role: platform_security::ActorRole::Candidate,
+            candidate_id: Some(invite.candidate_id),
+            bound_workspace_id: Some(ws_id),
+        };
+        if let Ok(ws) = state
+            .control_plane
+            .get_workspace_ref(&auth, invite.organization_id, ws_id)
+            .await
+            && let Ok(idem) = IdempotencyKey::parse(format!("auto-expire-{}", invite.invite_id))
+            && let Ok(res) = finalize_and_record_submission(
+                state,
+                &auth,
+                &ws,
+                rt,
+                idem,
+                Some((
+                    "timer_expired",
+                    "Test time completed; auto-submitted and workspace deleted",
+                )),
+            )
+            .await
+            && let Some(conc) = res.get("conclusion")
+        {
+            return Some(conc.clone());
+        }
+        let _ = rt.purge_workspace(ws_id).await;
+    }
+    let score = format!("{}/{}", invite.last_test_passed, invite.last_test_total);
+    let _ = inv_repo
+        .mark_submitted(
+            invite.workspace_id.unwrap_or_else(WorkspaceId::new_v4),
+            &score,
+            chrono::Utc::now(),
+        )
+        .await;
+    if let Ok(Some(updated)) = inv_repo.get_invite(invite.invite_id).await {
+        return Some(
+            build_conclusion_summary(
+                inv_repo.as_ref(),
+                &updated,
+                Some("Test time completed; auto-submitted and workspace deleted.".to_string()),
+            )
+            .await,
+        );
+    }
+    None
+}
+
+pub async fn sweep_expired_invites(state: &ApiState) {
+    let Some(inv_repo) = &state.invites else {
+        return;
+    };
+    let Ok(expired) = inv_repo
+        .list_expired_active_invites(chrono::Utc::now())
+        .await
+    else {
+        return;
+    };
+    for inv in expired {
+        let _ = auto_finalize_expired_invite(state, &inv).await;
+    }
 }
 
 async fn enforce_workspace_policy(
@@ -1509,22 +1697,26 @@ async fn enforce_workspace_policy(
     };
 
     if invite.status == "SUBMITTED" {
-        return Err(error_response(
+        let conclusion = build_conclusion_summary(inv_repo.as_ref(), &invite, None).await;
+        return Err(error_response_with_details(
             StatusCode::FORBIDDEN,
             "ASSESSMENT_SUBMITTED",
-            "This assessment has already been submitted and frozen.",
+            "This test has finished and the workspace has been deleted.",
             false,
             req_id,
+            Some(serde_json::json!({ "conclusion": conclusion })),
         ));
     }
 
     if invite.status == "LOCKED" && action != WorkspaceAction::Finalize {
-        return Err(error_response(
+        let conclusion = build_conclusion_summary(inv_repo.as_ref(), &invite, None).await;
+        return Err(error_response_with_details(
             StatusCode::FORBIDDEN,
             "ASSESSMENT_LOCKED",
             "Assessment locked because monitoring policy violations exceeded the allowed limit.",
             false,
             req_id,
+            Some(serde_json::json!({ "conclusion": conclusion })),
         ));
     }
 
@@ -1534,6 +1726,18 @@ async fn enforce_workspace_policy(
     {
         let deadline = started_at + chrono::Duration::minutes(i64::from(invite.duration_minutes));
         if chrono::Utc::now() > deadline {
+            if state.runtime.is_some()
+                && let Some(conclusion) = auto_finalize_expired_invite(state, &invite).await
+            {
+                return Err(error_response_with_details(
+                    StatusCode::FORBIDDEN,
+                    "ASSESSMENT_SUBMITTED",
+                    "Test time completed; assessment auto-submitted and workspace deleted.",
+                    false,
+                    req_id,
+                    Some(serde_json::json!({ "conclusion": conclusion })),
+                ));
+            }
             return Err(error_response(
                 StatusCode::FORBIDDEN,
                 "ASSESSMENT_EXPIRED",
@@ -1623,6 +1827,11 @@ async fn get_workspace_test_cases(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
+    if let Err(resp) =
+        enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::Access, &req_id).await
+    {
+        return resp;
+    }
     match rt.get_test_cases(ws.workspace_id).await {
         Ok(cases) => (StatusCode::OK, Json(cases)).into_response(),
         Err(e) => map_app_error(e, &req_id),
@@ -2322,6 +2531,11 @@ async fn search_workspace(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
+    if let Err(resp) =
+        enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::Access, &req_id).await
+    {
+        return resp;
+    }
     match rt.search_workspace_files(ws.workspace_id, &query.q).await {
         Ok(hits) => (StatusCode::OK, Json(hits)).into_response(),
         Err(e) => map_app_error(e, &req_id),
@@ -2416,81 +2630,8 @@ async fn finalize_workspace(
     {
         return resp;
     }
-    let ver = match state
-        .control_plane
-        .get_assessment_version(&auth, auth.organization_id, ws.assessment_version_id)
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => return map_app_error(e, &req_id),
-    };
-    match rt.finalize_and_grade(&auth, &ws, &ver, idem).await {
-        Ok(mut res) => {
-            if let Some(inv_repo) = &state.invites {
-                let p = u32::try_from(res["evaluation"]["passed_tests"].as_u64().unwrap_or(0))
-                    .unwrap_or(0);
-                let t = u32::try_from(res["evaluation"]["total_tests"].as_u64().unwrap_or(0))
-                    .unwrap_or(0);
-                let dur = res["evaluation"]["duration_ms"].as_u64().unwrap_or(0);
-                let sub_id = res["submission"]["submission_id"]
-                    .as_str()
-                    .and_then(|s| Uuid::parse_str(s).ok())
-                    .unwrap_or_else(Uuid::new_v4);
-                let content_digest = res["submission"]["content_digest"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                let summary = res["evaluation"]["candidate_visible_summary"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                let code_diff = rt
-                    .compute_workspace_code_diff(ws.workspace_id, &ver)
-                    .await
-                    .unwrap_or_else(|_| serde_json::json!({ "modified_files": [] }));
-                let score = format!("{p}/{t}");
-                let now = chrono::Utc::now();
-                let _ = inv_repo.mark_submitted(ws.workspace_id, &score, now).await;
-                if let Ok(Some(inv)) = inv_repo.find_invite_by_workspace(ws.workspace_id).await {
-                    let _ = inv_repo
-                        .record_submission_report(&SubmissionDossierRecord {
-                            submission_id: sub_id,
-                            invite_id: Some(inv.invite_id),
-                            organization_id: inv.organization_id,
-                            workspace_id: ws.workspace_id,
-                            session_id: ws.session_id,
-                            candidate_id: ws.candidate_id,
-                            content_digest,
-                            passed_tests: p,
-                            total_tests: t,
-                            duration_ms: dur,
-                            candidate_visible_summary: summary.clone(),
-                            hidden_report_json: res["evaluation"].clone(),
-                            code_diff_json: code_diff,
-                            submitted_at: now,
-                        })
-                        .await;
-                    let _ = inv_repo
-                        .record_monitoring_event(&MonitoringEvent {
-                            event_id: Uuid::new_v4(),
-                            invite_id: inv.invite_id,
-                            organization_id: inv.organization_id,
-                            workspace_id: Some(ws.workspace_id),
-                            event_type: "submit".to_string(),
-                            detail: format!("Assessment submitted ({score} hidden tests passed)"),
-                            created_at: now,
-                        })
-                        .await;
-                    if let Some(obj) = res.as_object_mut() {
-                        obj.insert(
-                            "conclusion".to_string(),
-                            build_conclusion_summary(inv_repo.as_ref(), &inv, Some(summary)).await,
-                        );
-                    }
-                }
-            }
-            (StatusCode::ACCEPTED, Json(res)).into_response()
-        }
+    match finalize_and_record_submission(&state, &auth, &ws, rt, idem, None).await {
+        Ok(res) => (StatusCode::ACCEPTED, Json(res)).into_response(),
         Err(e) => map_app_error(e, &req_id),
     }
 }
@@ -3300,6 +3441,26 @@ async fn candidate_login(
             &req_id,
             Some(serde_json::json!({ "conclusion": conclusion })),
         );
+    }
+
+    if invite.monitoring_policy.enforce_timer_expiry
+        && let Some(started_at) = invite.started_at
+    {
+        let deadline = started_at + chrono::Duration::minutes(i64::from(invite.duration_minutes));
+        if chrono::Utc::now() >= deadline {
+            let conclusion = match auto_finalize_expired_invite(&state, &invite).await {
+                Some(c) => c,
+                None => build_conclusion_summary(inv_repo.as_ref(), &invite, None).await,
+            };
+            return error_response_with_details(
+                StatusCode::FORBIDDEN,
+                "ASSESSMENT_SUBMITTED",
+                "Test time completed; assessment auto-submitted and workspace deleted.",
+                false,
+                &req_id,
+                Some(serde_json::json!({ "conclusion": conclusion })),
+            );
+        }
     }
 
     let Some(rt) = &state.runtime else {
@@ -4555,10 +4716,18 @@ mod tests {
         }
         async fn mark_submitted(
             &self,
-            _workspace_id: WorkspaceId,
-            _score: &str,
-            _now: chrono::DateTime<chrono::Utc>,
+            workspace_id: WorkspaceId,
+            score: &str,
+            now: chrono::DateTime<chrono::Utc>,
         ) -> Result<(), PortError> {
+            let mut map = self.invites.lock().unwrap();
+            for inv in map.values_mut() {
+                if inv.workspace_id == Some(workspace_id) {
+                    inv.status = "SUBMITTED".to_string();
+                    inv.submission_score = Some(score.to_string());
+                    inv.submitted_at = Some(now);
+                }
+            }
             Ok(())
         }
         async fn list_monitoring_events(
@@ -4633,6 +4802,23 @@ mod tests {
             _organization_id: OrganizationId,
         ) -> Result<Vec<AiAuditLogRecord>, PortError> {
             Ok(Vec::new())
+        }
+        async fn list_expired_active_invites(
+            &self,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Vec<CandidateInvite>, PortError> {
+            let map = self.invites.lock().unwrap();
+            Ok(map
+                .values()
+                .filter(|inv| {
+                    inv.status == "STARTED"
+                        && inv.monitoring_policy.enforce_timer_expiry
+                        && inv.started_at.is_some_and(|st| {
+                            st + chrono::Duration::minutes(i64::from(inv.duration_minutes)) <= now
+                        })
+                })
+                .cloned()
+                .collect())
         }
     }
 
@@ -4924,5 +5110,97 @@ mod tests {
         apply_requested_model(&mut cfg, Some("")).unwrap();
         assert_eq!(cfg.model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
         assert!(apply_requested_model(&mut cfg, Some("unknown/rogue-model")).is_err());
+    }
+
+    #[tokio::test]
+    async fn expired_timer_auto_submits_and_blocks_subsequent_access() {
+        let (mut state, _repo) = make_state();
+        let inv_repo = Arc::new(MockInviteRepo::default());
+        state.invites = Some(inv_repo.clone());
+        let router = build_router(state.clone(), Duration::from_secs(5), 1024 * 1024);
+
+        let org_id = OrganizationId::new_v4();
+        let cand_id = CandidateId::new_v4();
+        let ws_id = WorkspaceId::new_v4();
+        let inv_id = Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap();
+        let expired_start = chrono::Utc::now() - chrono::Duration::minutes(65);
+
+        inv_repo
+            .create_invite(&CandidateInvite {
+                invite_id: inv_id,
+                invite_code: "HR-EXPIRE01".to_string(),
+                organization_id: org_id,
+                assessment_id: AssessmentId::new_v4(),
+                assessment_version_id: AssessmentVersionId::new_v4(),
+                assessment_title: "Expired Timed Assessment".to_string(),
+                duration_minutes: 60,
+                candidate_id: cand_id,
+                candidate_email: "expired@example.com".to_string(),
+                candidate_name: "Expired Candidate".to_string(),
+                status: "STARTED".to_string(),
+                session_id: Some(SessionId::new_v4()),
+                workspace_id: Some(ws_id),
+                monitoring_policy: MonitoringPolicy {
+                    enforce_timer_expiry: true,
+                    ..MonitoringPolicy::default()
+                },
+                tab_switch_count: 0,
+                paste_event_count: 0,
+                reset_count: 0,
+                last_test_passed: 4,
+                last_test_total: 6,
+                submission_score: None,
+                last_heartbeat_at: None,
+                started_at: Some(expired_start),
+                submitted_at: None,
+                created_at: expired_start,
+            })
+            .await
+            .unwrap();
+
+        // 1. Login on an expired invite automatically finalizes it and returns 403 ASSESSMENT_SUBMITTED + conclusion.
+        let login_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/candidate/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "invite_code": "HR-EXPIRE01",
+                            "email": "expired@example.com"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(login_resp.into_body(), 65536).await.unwrap())
+                .unwrap();
+        assert_eq!(body["code"], "ASSESSMENT_SUBMITTED");
+        assert_eq!(body["details"]["conclusion"]["status"], "SUBMITTED");
+
+        let stored = inv_repo
+            .find_invite_by_code("HR-EXPIRE01")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, "SUBMITTED");
+
+        // 2. Subsequent workspace policy checks are also denied with ASSESSMENT_SUBMITTED.
+        let access_err =
+            enforce_workspace_policy(&state, ws_id, WorkspaceAction::Access, "expired-access")
+                .await
+                .unwrap_err();
+        assert_eq!(access_err.status(), StatusCode::FORBIDDEN);
+        let rec_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(access_err.into_body(), 65536).await.unwrap())
+                .unwrap();
+        assert_eq!(rec_body["code"], "ASSESSMENT_SUBMITTED");
+        assert_eq!(rec_body["details"]["conclusion"]["status"], "SUBMITTED");
     }
 }

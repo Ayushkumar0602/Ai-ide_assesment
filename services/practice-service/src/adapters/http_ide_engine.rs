@@ -419,14 +419,19 @@ impl AssessmentIdeEnginePort for HttpControlPlaneAdapter {
             .unwrap_or_default();
         let latest_sub = submissions.first();
 
-        let passed_tests = latest_sub
-            .and_then(|s| s.get("passed_tests").and_then(|v| v.as_u64()))
-            .or_else(|| inv.get("last_test_passed").and_then(|v| v.as_u64()))
-            .unwrap_or(0) as u32;
-        let total_tests = latest_sub
-            .and_then(|s| s.get("total_tests").and_then(|v| v.as_u64()))
-            .or_else(|| inv.get("last_test_total").and_then(|v| v.as_u64()))
-            .unwrap_or(0) as u32;
+        let sub_passed = latest_sub.and_then(|s| s.get("passed_tests").and_then(|v| v.as_u64()));
+        let sub_total = latest_sub.and_then(|s| s.get("total_tests").and_then(|v| v.as_u64()));
+        let (passed_tests, total_tests) = match (sub_passed, sub_total) {
+            (Some(p), Some(t)) if t > 0 => (p as u32, t as u32),
+            _ => (
+                inv.get("last_test_passed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
+                inv.get("last_test_total")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
+            ),
+        };
         let submission_summary = latest_sub
             .and_then(|s| s.get("candidate_visible_summary"))
             .and_then(|v| v.as_str())
@@ -444,12 +449,12 @@ impl AssessmentIdeEnginePort for HttpControlPlaneAdapter {
         let mut code_diffs = Vec::new();
         if let Some(files) = val
             .get("live_code_diff")
-            .and_then(|d| d.get("files"))
+            .and_then(|d| d.get("modified_files").or_else(|| d.get("files")))
             .and_then(|f| f.as_array())
             .or_else(|| {
                 latest_sub
                     .and_then(|s| s.get("code_diff_json"))
-                    .and_then(|d| d.get("files"))
+                    .and_then(|d| d.get("modified_files").or_else(|| d.get("files")))
                     .and_then(|f| f.as_array())
             })
         {
@@ -576,6 +581,44 @@ impl AssessmentIdeEnginePort for HttpControlPlaneAdapter {
             ai_transcript,
             events,
         })
+    }
+
+    async fn delete_invite(&self, invite_id: Uuid) -> Result<(), PracticeServiceError> {
+        let mut token = self.recruiter_token().await?;
+        let url = format!("{}/v1/invites/{invite_id}", self.base_url);
+        let resp = self
+            .client
+            .delete(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| PracticeServiceError::Upstream(format!("DELETE invite error: {e}")))?;
+
+        let resp = if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            token = self.refresh_recruiter_token().await?;
+            self.client
+                .delete(&url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|e| {
+                    PracticeServiceError::Upstream(format!("DELETE invite retry error: {e}"))
+                })?
+        } else {
+            resp
+        };
+
+        if resp.status().is_success()
+            || resp.status() == reqwest::StatusCode::NOT_FOUND
+            || resp.status() == reqwest::StatusCode::GONE
+        {
+            return Ok(());
+        }
+        let status = resp.status();
+        let txt = resp.text().await.unwrap_or_default();
+        Err(PracticeServiceError::Upstream(format!(
+            "DELETE /v1/invites/{invite_id} returned {status}: {txt}"
+        )))
     }
 }
 

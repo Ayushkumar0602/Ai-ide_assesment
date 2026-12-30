@@ -285,6 +285,27 @@ impl PracticeAttemptStorePort for PostgresPracticeStore {
         Ok(rows.into_iter().map(row_to_attempt).collect())
     }
 
+    async fn delete_attempt(
+        &self,
+        attempt_id: Uuid,
+    ) -> Result<Option<PracticeAttempt>, PracticeServiceError> {
+        let existing = self.get_attempt(attempt_id).await?;
+        if existing.is_none() {
+            return Ok(None);
+        }
+        sqlx::query("DELETE FROM practice_ai_reviews WHERE attempt_id = $1")
+            .bind(attempt_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| PracticeServiceError::Storage(format!("delete review error: {e}")))?;
+        sqlx::query("DELETE FROM practice_attempts WHERE attempt_id = $1")
+            .bind(attempt_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| PracticeServiceError::Storage(format!("delete_attempt error: {e}")))?;
+        Ok(existing)
+    }
+
     async fn save_ai_review(
         &self,
         review: &PracticeAiCoachReview,

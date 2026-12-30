@@ -11,7 +11,7 @@ use crate::{
     },
     ports::{
         AssessmentIdeEnginePort, ChallengeCatalogPort, PostTestCoachPort, PracticeAttemptStorePort,
-        PracticeServiceError,
+        PracticeServiceError, UpstreamDossierSnapshot,
     },
 };
 
@@ -199,35 +199,7 @@ impl PracticeService {
         Ok(attempt)
     }
 
-    pub async fn list_attempts(
-        &self,
-        learner_handle: Option<&str>,
-    ) -> Result<Vec<PracticeAttempt>, PracticeServiceError> {
-        self.store.list_attempts(learner_handle).await
-    }
-
-    pub async fn get_attempt_analysis(
-        &self,
-        attempt_id: Uuid,
-    ) -> Result<AttemptAnalysisReport, PracticeServiceError> {
-        let mut attempt = self
-            .store
-            .get_attempt(attempt_id)
-            .await?
-            .ok_or(PracticeDomainError::AttemptNotFound(attempt_id))?;
-        let challenge = self
-            .store
-            .get_challenge(&attempt.challenge_slug)
-            .await?
-            .ok_or_else(|| {
-                PracticeDomainError::ChallengeNotFound(attempt.challenge_slug.clone())
-            })?;
-
-        let dossier = self
-            .ide_engine
-            .fetch_dossier_snapshot(attempt.control_plane_invite_id)
-            .await?;
-
+    fn apply_dossier_to_attempt(attempt: &mut PracticeAttempt, dossier: &UpstreamDossierSnapshot) {
         attempt.status = dossier.status;
         if dossier.total_tests > 0 {
             attempt.passed_tests = dossier.passed_tests;
@@ -255,10 +227,86 @@ impl PracticeService {
             attempt.duration_seconds = Some(u32::try_from(secs).unwrap_or(0));
         }
 
-        // Persist refreshed live/final metrics and strip token once submitted.
+        // Persist refreshed live/final metrics and strip token once completed.
         if attempt.status.is_completed() {
             attempt.control_plane_bearer_token = None;
         }
+    }
+
+    pub async fn list_attempts(
+        &self,
+        learner_handle: Option<&str>,
+    ) -> Result<Vec<PracticeAttempt>, PracticeServiceError> {
+        let mut attempts = self.store.list_attempts(learner_handle).await?;
+        let active_targets: Vec<(usize, Uuid)> = attempts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !a.status.is_completed())
+            .map(|(idx, a)| (idx, a.control_plane_invite_id))
+            .collect();
+
+        if !active_targets.is_empty() {
+            let mut join_set = tokio::task::JoinSet::new();
+            for (idx, invite_id) in active_targets {
+                let ide = Arc::clone(&self.ide_engine);
+                join_set.spawn(async move { (idx, ide.fetch_dossier_snapshot(invite_id).await) });
+            }
+            while let Some(res) = join_set.join_next().await {
+                if let Ok((idx, Ok(dossier))) = res {
+                    Self::apply_dossier_to_attempt(&mut attempts[idx], &dossier);
+                    let _ = self.store.update_attempt_telemetry(&attempts[idx]).await;
+                }
+            }
+        }
+        Ok(attempts)
+    }
+
+    pub async fn delete_attempt(&self, attempt_id: Uuid) -> Result<(), PracticeServiceError> {
+        let attempt = self
+            .store
+            .get_attempt(attempt_id)
+            .await?
+            .ok_or(PracticeDomainError::AttemptNotFound(attempt_id))?;
+        // Clean up control-plane invite/workspace best-effort even if already purged.
+        if let Err(err) = self
+            .ide_engine
+            .delete_invite(attempt.control_plane_invite_id)
+            .await
+        {
+            tracing::warn!(
+                attempt_id = %attempt_id,
+                invite_id = %attempt.control_plane_invite_id,
+                error = %err,
+                "upstream invite cleanup failed while deleting practice attempt"
+            );
+        }
+        let _ = self.store.delete_attempt(attempt_id).await?;
+        Ok(())
+    }
+
+    pub async fn get_attempt_analysis(
+        &self,
+        attempt_id: Uuid,
+    ) -> Result<AttemptAnalysisReport, PracticeServiceError> {
+        let mut attempt = self
+            .store
+            .get_attempt(attempt_id)
+            .await?
+            .ok_or(PracticeDomainError::AttemptNotFound(attempt_id))?;
+        let challenge = self
+            .store
+            .get_challenge(&attempt.challenge_slug)
+            .await?
+            .ok_or_else(|| {
+                PracticeDomainError::ChallengeNotFound(attempt.challenge_slug.clone())
+            })?;
+
+        let dossier = self
+            .ide_engine
+            .fetch_dossier_snapshot(attempt.control_plane_invite_id)
+            .await?;
+
+        Self::apply_dossier_to_attempt(&mut attempt, &dossier);
         self.store.update_attempt_telemetry(&attempt).await?;
 
         let metrics = compute_attempt_metrics(&attempt, &challenge);
@@ -310,7 +358,7 @@ impl PracticeService {
     ) -> Result<LearnerAnalyticsSummary, PracticeServiceError> {
         let clean = sanitize_learner_handle(learner_handle)?;
         let challenges = self.store.list_challenges().await?;
-        let attempts = self.store.list_attempts(Some(&clean)).await?;
+        let attempts = self.list_attempts(Some(&clean)).await?;
         Ok(build_learner_summary(&clean, &attempts, &challenges))
     }
 }
@@ -429,6 +477,9 @@ mod tests {
                 events: vec![],
             })
         }
+        async fn delete_invite(&self, _invite_id: Uuid) -> Result<(), PracticeServiceError> {
+            Ok(())
+        }
     }
 
     struct MemStore {
@@ -520,6 +571,14 @@ mod tests {
             _learner_handle: Option<&str>,
         ) -> Result<Vec<PracticeAttempt>, PracticeServiceError> {
             Ok(self.attempts.lock().unwrap().clone())
+        }
+        async fn delete_attempt(
+            &self,
+            attempt_id: Uuid,
+        ) -> Result<Option<PracticeAttempt>, PracticeServiceError> {
+            let mut g = self.attempts.lock().unwrap();
+            let pos = g.iter().position(|a| a.attempt_id == attempt_id);
+            Ok(pos.map(|i| g.remove(i)))
         }
         async fn save_ai_review(
             &self,
@@ -637,5 +696,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(review.verdict_summary, "5/6 passed");
+
+        // Deleting attempt cleans it from list_attempts.
+        svc.delete_attempt(attempt.attempt_id).await.unwrap();
+        assert!(svc.list_attempts(Some("alice")).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_attempts_syncs_active_attempts_from_control_plane() {
+        let ide = Arc::new(StubIdeEngine {
+            status: Mutex::new(AttemptStatus::Active),
+        });
+        let store = Arc::new(MemStore::new());
+        let svc = PracticeService::new(
+            Arc::new(StubCatalog),
+            ide.clone(),
+            store,
+            Arc::new(StubCoach),
+        );
+        let attempt = svc
+            .start_practice_attempt("mock-06-shift-roster-desk", "alice", "read_only", None)
+            .await
+            .unwrap();
+
+        *ide.status.lock().unwrap() = AttemptStatus::Submitted;
+        let synced = svc.list_attempts(Some("alice")).await.unwrap();
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].attempt_id, attempt.attempt_id);
+        assert_eq!(synced[0].status, AttemptStatus::Submitted);
+        assert_eq!(synced[0].passed_tests, 5);
+        assert_eq!(synced[0].total_tests, 6);
+        assert_eq!(synced[0].ai_turns_count, 1);
+        assert_eq!(synced[0].ai_total_tokens, 120);
+        assert_eq!(synced[0].candidate_modified_files, 1);
     }
 }

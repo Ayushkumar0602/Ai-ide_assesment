@@ -387,4 +387,9 @@ pub trait InviteMonitoringRepository: Send + Sync {
         invite_id: Uuid,
         organization_id: OrganizationId,
     ) -> Result<Vec<AiAuditLogRecord>, PortError>;
+
+    async fn list_expired_active_invites(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<CandidateInvite>, PortError>;
 }

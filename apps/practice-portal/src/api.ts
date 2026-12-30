@@ -105,4 +105,9 @@ export const practiceApi = {
       `/v1/practice/analytics/summary?learner_handle=${encodeURIComponent(learnerHandle)}`,
     );
   },
+  deleteAttempt(attemptId: string) {
+    return requestJson<void>(`/v1/practice/attempts/${encodeURIComponent(attemptId)}`, {
+      method: "DELETE",
+    });
+  },
 };

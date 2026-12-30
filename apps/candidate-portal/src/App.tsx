@@ -447,8 +447,94 @@ export function CandidateShell(_props: CandidateShellProps) {
   tokenRef.current = token;
   const workspaceIdRef = useRef<string | null>(workspaceId);
   workspaceIdRef.current = workspaceId;
+  const hasAutoSubmittedRef = useRef<boolean>(false);
 
   const policy = invite?.monitoring_policy ?? DEFAULT_POLICY;
+
+  const finalizeToCompletedState = useCallback(
+    (conc: CandidateConclusionSummary, sub?: SubmissionResult | null) => {
+      if (aiSocketRef.current) {
+        aiSocketRef.current.close();
+        aiSocketRef.current = null;
+      }
+      setAiRunning(false);
+      setAiLiveStatus(null);
+      setTerminalOpen(false);
+      sessionStorage.removeItem("candidate_session");
+      sessionStorage.removeItem("candidate_ws");
+      sessionStorage.setItem("candidate_conclusion", JSON.stringify(conc));
+      setConclusion(conc);
+      if (sub) {
+        setSubmission(sub);
+      }
+      setWorkspaceState("FROZEN");
+      setWorkspaceId(null);
+      setToken(null);
+      setRuntime(null);
+      setBuffers({});
+      setError(null);
+      setStage("completed");
+    },
+    [],
+  );
+
+  const tryHandleClosedSessionError = useCallback(
+    (err: unknown, inviteCodeOverride?: string, emailOverride?: string): boolean => {
+      if (
+        !(err instanceof ApiHttpError) ||
+        (err.code !== "ASSESSMENT_SUBMITTED" &&
+          err.code !== "ASSESSMENT_LOCKED" &&
+          err.code !== "ASSESSMENT_EXPIRED")
+      ) {
+        return false;
+      }
+
+      if (err.details?.conclusion) {
+        finalizeToCompletedState(err.details.conclusion as CandidateConclusionSummary);
+        return true;
+      }
+
+      const code = inviteCodeOverride ?? invite?.invite_code ?? inviteCodeInput.trim();
+      const email = emailOverride ?? invite?.candidate_email ?? emailInput.trim();
+      const fallback: CandidateConclusionSummary = {
+        invite_id: invite?.invite_id ?? "",
+        invite_code: code || "DEMO",
+        assessment_title:
+          invite?.assessment_title ?? runtime?.assessment_title ?? "Technical Assessment",
+        candidate_name: invite?.candidate_name ?? "Candidate",
+        candidate_email: email,
+        status: err.code === "ASSESSMENT_LOCKED" ? "LOCKED" : "SUBMITTED",
+        started_at: invite?.started_at ?? null,
+        submitted_at: new Date().toISOString(),
+        duration_minutes: invite?.duration_minutes ?? 90,
+        submission_score: invite?.submission_score ?? `${invite?.last_test_passed ?? 0}/${invite?.last_test_total ?? 0}`,
+        last_test_passed: invite?.last_test_passed ?? 0,
+        last_test_total: invite?.last_test_total ?? 0,
+        tab_switch_count: invite?.tab_switch_count ?? 0,
+        paste_event_count: invite?.paste_event_count ?? 0,
+        ai_turns_count: chatMessages.filter((m) => m.role === "user").length,
+        total_ai_tokens: chatMessages.reduce((acc, m) => acc + (m.totalTokens ?? 0), 0),
+        last_submission_summary: "Workspace finalized and closed.",
+      };
+      finalizeToCompletedState(fallback);
+
+      if (code && email) {
+        void client
+          .request<{ conclusion: CandidateConclusionSummary }>("/v1/candidate/conclusion", {
+            method: "POST",
+            body: JSON.stringify({ invite_code: code, email }),
+          })
+          .then((resp) => {
+            if (resp.conclusion) {
+              finalizeToCompletedState(resp.conclusion);
+            }
+          })
+          .catch(() => {});
+      }
+      return true;
+    },
+    [chatMessages, emailInput, finalizeToCompletedState, invite, inviteCodeInput, runtime],
+  );
 
   useEffect(() => {
     if (policy.ai_model?.trim()) {
@@ -699,11 +785,13 @@ export function CandidateShell(_props: CandidateShellProps) {
       }
       setChatMessages([starterMsg, ...restoredTurns]);
     } catch (e) {
-      setError((e as Error).message);
+      if (!tryHandleClosedSessionError(e)) {
+        setError((e as Error).message);
+      }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [tryHandleClosedSessionError]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -823,8 +911,9 @@ export function CandidateShell(_props: CandidateShellProps) {
           setStage(res.invite.status === "STARTED" || !res.invite.monitoring_policy.require_honor_code ? "ide" : "lobby");
         })
         .catch((e) => {
-          const msg = (e as Error).message;
-          setError(msg);
+          if (!tryHandleClosedSessionError(e, qInvite.trim().toUpperCase(), qEmail.trim())) {
+            setError((e as Error).message);
+          }
           setLoading(false);
         });
       return;
@@ -873,6 +962,7 @@ export function CandidateShell(_props: CandidateShellProps) {
         }),
       });
       sessionStorage.removeItem("candidate_conclusion");
+      hasAutoSubmittedRef.current = false;
       setConclusion(null);
       setInvite(res.invite);
       setSecondsLeft(computeRemainingSeconds(res.invite));
@@ -885,17 +975,7 @@ export function CandidateShell(_props: CandidateShellProps) {
       }
       setStage(res.invite.status === "STARTED" ? "ide" : "lobby");
     } catch (err) {
-      if (
-        err instanceof ApiHttpError &&
-        (err.code === "ASSESSMENT_SUBMITTED" || err.code === "ASSESSMENT_LOCKED") &&
-        err.details?.conclusion
-      ) {
-        const conc = err.details.conclusion as CandidateConclusionSummary;
-        sessionStorage.removeItem("candidate_session");
-        sessionStorage.removeItem("candidate_ws");
-        sessionStorage.setItem("candidate_conclusion", JSON.stringify(conc));
-        setConclusion(conc);
-        setStage("completed");
+      if (tryHandleClosedSessionError(err, inviteCodeInput.trim().toUpperCase(), emailInput.trim())) {
         setLoading(false);
         return;
       }
@@ -917,6 +997,7 @@ export function CandidateShell(_props: CandidateShellProps) {
         `/v1/candidate/invites/${invite.invite_id}/start`,
         { method: "POST", token },
       );
+      hasAutoSubmittedRef.current = false;
       setInvite(updated);
       setSecondsLeft(computeRemainingSeconds(updated));
       sessionStorage.setItem(
@@ -1039,10 +1120,14 @@ export function CandidateShell(_props: CandidateShellProps) {
       if (existingTimer) clearTimeout(existingTimer);
       setSaveNotice("Saving...");
       autoSaveTimersRef.current[relPath] = setTimeout(() => {
-        void saveFileBuffer(relPath).catch((e) => setError((e as Error).message));
+        void saveFileBuffer(relPath).catch((e) => {
+          if (!tryHandleClosedSessionError(e)) {
+            setError((e as Error).message);
+          }
+        });
       }, 700);
     },
-    [saveFileBuffer],
+    [saveFileBuffer, tryHandleClosedSessionError],
   );
 
   // Flush dirty buffers reliably on tab refresh or navigation away
@@ -1110,13 +1195,17 @@ export function CandidateShell(_props: CandidateShellProps) {
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
         ev.preventDefault();
         if (activeFile) {
-          void saveFileBuffer(activeFile).catch((e) => setError((e as Error).message));
+          void saveFileBuffer(activeFile).catch((e) => {
+            if (!tryHandleClosedSessionError(e)) {
+              setError((e as Error).message);
+            }
+          });
         }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [activeFile, saveFileBuffer]);
+  }, [activeFile, saveFileBuffer, tryHandleClosedSessionError]);
 
   const handleRunTests = async () => {
     if (!workspaceId || !token) return;
@@ -1135,7 +1224,9 @@ export function CandidateShell(_props: CandidateShellProps) {
       }
       setRightTab("tests");
     } catch (e) {
-      setError((e as Error).message);
+      if (!tryHandleClosedSessionError(e)) {
+        setError((e as Error).message);
+      }
     } finally {
       setBusyAction(null);
     }
@@ -1156,7 +1247,9 @@ export function CandidateShell(_props: CandidateShellProps) {
       setPreviewKey((k) => k + 1);
       setRightTab("preview");
     } catch (e) {
-      setError((e as Error).message);
+      if (!tryHandleClosedSessionError(e)) {
+        setError((e as Error).message);
+      }
     } finally {
       setBusyAction(null);
     }
@@ -1536,6 +1629,9 @@ export function CandidateShell(_props: CandidateShellProps) {
         };
       });
     } catch (e) {
+      if (tryHandleClosedSessionError(e)) {
+        return;
+      }
       const msg = (e as Error).message;
       persistInterruptedOutcome(msg);
       setError(msg);
@@ -1561,70 +1657,113 @@ export function CandidateShell(_props: CandidateShellProps) {
       setHiddenCheck(res.evaluation);
       setRightTab("tests");
     } catch (e) {
-      setError((e as Error).message);
+      if (!tryHandleClosedSessionError(e)) {
+        setError((e as Error).message);
+      }
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleFinalSubmit = async () => {
-    if (!workspaceId || !token) return;
-    if (
-      !window.confirm(
-        "Finish Test will permanently submit your code, close your IDE window, and lock re-entry. Continue?",
-      )
-    ) {
-      return;
-    }
-    setBusyAction("Closing & evaluating final submission...");
-    setError(null);
-    try {
-      await flushAllDirtyFiles();
-      setTerminalOpen(false);
-      const res = await client.request<
-        SubmissionResult & { conclusion?: CandidateConclusionSummary }
-      >(`/v1/workspaces/${workspaceId}/finalize`, {
-        method: "POST",
-        token,
-        headers: { "Idempotency-Key": `submit-${workspaceId}-${Date.now()}` },
-      });
-      const conc: CandidateConclusionSummary = res.conclusion ?? {
-        invite_id: invite?.invite_id ?? "",
-        invite_code: invite?.invite_code ?? "DEMO",
-        assessment_title:
-          invite?.assessment_title ?? runtime?.assessment_title ?? "Coding Assessment",
-        candidate_name: invite?.candidate_name ?? "Candidate",
-        candidate_email: invite?.candidate_email ?? emailInput.trim(),
-        status: "SUBMITTED",
-        started_at: invite?.started_at ?? null,
-        submitted_at: new Date().toISOString(),
-        duration_minutes: invite?.duration_minutes ?? 90,
-        submission_score: `${res.evaluation.passed_tests}/${res.evaluation.total_tests}`,
-        last_test_passed: res.evaluation.passed_tests,
-        last_test_total: res.evaluation.total_tests,
-        tab_switch_count: invite?.tab_switch_count ?? 0,
-        paste_event_count: invite?.paste_event_count ?? 0,
-        ai_turns_count: chatMessages.filter((m) => m.role === "user").length,
-        total_ai_tokens: chatMessages.reduce((acc, m) => acc + (m.totalTokens ?? 0), 0),
-        last_submission_summary: res.evaluation.candidate_visible_summary,
-      };
-      sessionStorage.removeItem("candidate_session");
-      sessionStorage.removeItem("candidate_ws");
-      sessionStorage.setItem("candidate_conclusion", JSON.stringify(conc));
-      setConclusion(conc);
-      setSubmission(res);
-      setWorkspaceState("FROZEN");
-      setWorkspaceId(null);
-      setToken(null);
-      setRuntime(null);
-      setBuffers({});
-      setStage("completed");
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusyAction(null);
-    }
-  };
+  const submitFinalAssessment = useCallback(
+    async (autoExpired = false) => {
+      const activeWs = workspaceIdRef.current;
+      const activeTok = tokenRef.current;
+      if (!activeWs || !activeTok) return;
+      if (
+        !autoExpired &&
+        !window.confirm(
+          "Finish Test will permanently submit your code, delete the temporary workspace, close your IDE window, and lock re-entry. Continue?",
+        )
+      ) {
+        return;
+      }
+      hasAutoSubmittedRef.current = true;
+      setBusyAction(
+        autoExpired
+          ? "Time expired — submitting final code & deleting workspace..."
+          : "Closing & evaluating final submission...",
+      );
+      setError(null);
+      try {
+        try {
+          await flushAllDirtyFiles();
+        } catch {
+          // Proceed with final submission even if a buffer flush hits a closed-session race.
+        }
+        if (aiSocketRef.current) {
+          aiSocketRef.current.close();
+          aiSocketRef.current = null;
+        }
+        setTerminalOpen(false);
+        const res = await client.request<
+          SubmissionResult & { conclusion?: CandidateConclusionSummary }
+        >(`/v1/workspaces/${activeWs}/finalize`, {
+          method: "POST",
+          token: activeTok,
+          headers: {
+            "Idempotency-Key": `${autoExpired ? "auto-expire" : "submit"}-${activeWs}`,
+          },
+        });
+        const conc: CandidateConclusionSummary = res.conclusion ?? {
+          invite_id: invite?.invite_id ?? "",
+          invite_code: invite?.invite_code ?? "DEMO",
+          assessment_title:
+            invite?.assessment_title ?? runtime?.assessment_title ?? "Coding Assessment",
+          candidate_name: invite?.candidate_name ?? "Candidate",
+          candidate_email: invite?.candidate_email ?? emailInput.trim(),
+          status: "SUBMITTED",
+          started_at: invite?.started_at ?? null,
+          submitted_at: new Date().toISOString(),
+          duration_minutes: invite?.duration_minutes ?? 90,
+          submission_score: `${res.evaluation.passed_tests}/${res.evaluation.total_tests}`,
+          last_test_passed: res.evaluation.passed_tests,
+          last_test_total: res.evaluation.total_tests,
+          tab_switch_count: invite?.tab_switch_count ?? 0,
+          paste_event_count: invite?.paste_event_count ?? 0,
+          ai_turns_count: chatMessages.filter((m) => m.role === "user").length,
+          total_ai_tokens: chatMessages.reduce((acc, m) => acc + (m.totalTokens ?? 0), 0),
+          last_submission_summary: res.evaluation.candidate_visible_summary,
+        };
+        finalizeToCompletedState(conc, res);
+      } catch (e) {
+        if (!tryHandleClosedSessionError(e)) {
+          if (autoExpired) {
+            hasAutoSubmittedRef.current = false;
+          }
+          setError((e as Error).message);
+        }
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [
+      chatMessages,
+      emailInput,
+      finalizeToCompletedState,
+      flushAllDirtyFiles,
+      invite,
+      runtime,
+      tryHandleClosedSessionError,
+    ],
+  );
+
+  useEffect(() => {
+    if (stage !== "ide" || !workspaceId || !token) return;
+    if (!(policy.enforce_timer_expiry ?? true) || !invite?.started_at) return;
+    if (secondsLeft > 0 || hasAutoSubmittedRef.current) return;
+    void submitFinalAssessment(true);
+  }, [
+    invite?.started_at,
+    policy.enforce_timer_expiry,
+    secondsLeft,
+    stage,
+    submitFinalAssessment,
+    token,
+    workspaceId,
+  ]);
+
+  const handleFinalSubmit = () => void submitFinalAssessment(false);
 
   const filteredFiles = useMemo(() => {
     const q = topSearch.trim().toLowerCase();
@@ -1748,10 +1887,12 @@ export function CandidateShell(_props: CandidateShellProps) {
                   color: isLocked ? "#ff8585" : "#27d96b",
                 }}
               >
-                {isLocked ? "SESSION LOCKED BY PROCTORING POLICY" : "ASSESSMENT SUBMITTED & CLOSED"}
+                {isLocked ? "SESSION LOCKED BY PROCTORING POLICY" : "TEST FINISHED • WORKSPACE DELETED"}
               </div>
               <h1 style={{ margin: "3px 0 0", fontSize: "1.35rem", color: "#f4f7fb" }}>
-                {conclusion?.assessment_title ?? "Technical Assessment Completed"}
+                {isLocked
+                  ? conclusion?.assessment_title ?? "Assessment Locked"
+                  : `Test Finished — ${conclusion?.assessment_title ?? "Technical Assessment"}`}
               </h1>
             </div>
           </div>
@@ -1759,7 +1900,7 @@ export function CandidateShell(_props: CandidateShellProps) {
           <p style={{ margin: "0 0 18px", color: "#9aa4b2", fontSize: "0.9rem", lineHeight: 1.6 }}>
             {isLocked
               ? "Your assessment window has been locked and cannot be reopened. All recorded metrics and code snapshots have been preserved for your recruiter."
-              : "Thank you for completing your assessment. Your workspace, editor, terminal, and preview environment have been permanently frozen and closed. You can no longer re-enter the assessment IDE window."}
+              : "Your assessment has finished and your final submission has been recorded. Your workspace files, runtime containers, terminal, and preview environment have been permanently deleted and are no longer accessible."}
           </p>
 
           <div

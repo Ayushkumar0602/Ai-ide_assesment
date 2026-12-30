@@ -147,14 +147,32 @@ async fn main() -> ExitCode {
         config.cell_id.clone(),
     ));
 
+    let api_state = ApiState {
+        health,
+        control_plane,
+        authenticator: Arc::new(SignedBearerAuthenticator::from_env()),
+        runtime: Some(runtime),
+        invites: Some(pg_store),
+    };
+
+    let reaper_state = api_state.clone();
+    let (reaper_stop_tx, mut reaper_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let reaper_handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    control_plane_api_http::sweep_expired_invites(&reaper_state).await;
+                }
+                _ = &mut reaper_stop_rx => {
+                    break;
+                }
+            }
+        }
+    });
+
     let app = build_router(
-        ApiState {
-            health,
-            control_plane,
-            authenticator: Arc::new(SignedBearerAuthenticator::from_env()),
-            runtime: Some(runtime),
-            invites: Some(pg_store),
-        },
+        api_state,
         config.request_timeout(),
         config.http.max_body_bytes,
     );
@@ -163,6 +181,8 @@ async fn main() -> ExitCode {
         Ok(l) => l,
         Err(err) => {
             error!(error = %err, bind_addr = %config.http.bind_addr, "failed to bind HTTP listener");
+            let _ = reaper_stop_tx.send(());
+            let _ = reaper_handle.await;
             return ExitCode::FAILURE;
         }
     };
@@ -179,8 +199,13 @@ async fn main() -> ExitCode {
         .await
     {
         error!(error = %err, "HTTP server terminated with error");
+        let _ = reaper_stop_tx.send(());
+        let _ = reaper_handle.await;
         return ExitCode::FAILURE;
     }
+
+    let _ = reaper_stop_tx.send(());
+    let _ = reaper_handle.await;
 
     info!("control-plane shut down cleanly");
     ExitCode::SUCCESS

@@ -30,6 +30,7 @@ export function App() {
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [startingSlug, setStartingSlug] = useState<string | null>(null);
+  const [deletingAttemptId, setDeletingAttemptId] = useState<string | null>(null);
   const [coachBusy, setCoachBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -74,6 +75,39 @@ export function App() {
       void openAnalysis(aid);
     }
   }, [learnerHandle, loadAll, openAnalysis]);
+
+  // Keep attempt status, test counts, and AI telemetry fresh when returning from the Candidate IDE tab.
+  useEffect(() => {
+    const refreshOnReturn = () => {
+      if (document.visibilityState !== "visible") return;
+      void loadAll(learnerHandle);
+      if (selectedReport) {
+        void openAnalysis(selectedReport.attempt.attempt_id);
+      }
+    };
+    window.addEventListener("focus", refreshOnReturn);
+    document.addEventListener("visibilitychange", refreshOnReturn);
+    return () => {
+      window.removeEventListener("focus", refreshOnReturn);
+      document.removeEventListener("visibilitychange", refreshOnReturn);
+    };
+  }, [learnerHandle, loadAll, openAnalysis, selectedReport]);
+
+  const handleDeleteAttempt = async (attemptId: string) => {
+    setDeletingAttemptId(attemptId);
+    setError(null);
+    try {
+      await practiceApi.deleteAttempt(attemptId);
+      if (selectedReport?.attempt.attempt_id === attemptId) {
+        setSelectedReport(null);
+      }
+      await loadAll(learnerHandle);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setDeletingAttemptId(null);
+    }
+  };
 
   const handleApplyProfile = (e: React.FormEvent) => {
     e.preventDefault();
@@ -273,6 +307,15 @@ export function App() {
                             Open IDE ↗
                           </a>
                         )}
+                        <button
+                          type="button"
+                          className="pp-btn"
+                          style={{ color: "#f87171", borderColor: "rgba(248, 113, 113, 0.35)" }}
+                          disabled={deletingAttemptId === a.attempt_id}
+                          onClick={() => void handleDeleteAttempt(a.attempt_id)}
+                        >
+                          {deletingAttemptId === a.attempt_id ? "Deleting..." : "Delete"}
+                        </button>
                       </td>
                     </tr>
                   );

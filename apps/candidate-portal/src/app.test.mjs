@@ -44,6 +44,9 @@ test("candidate portal matches HackerRank assessment layout, resizable panes, Mo
   assert.match(combinedUi, /computeUnifiedDiff/);
   assert.match(appSrc, /assessment-conclusion/);
   assert.match(appSrc, /candidate_conclusion/);
+  assert.match(appSrc, /submitFinalAssessment/);
+  assert.match(appSrc, /tryHandleClosedSessionError/);
+  assert.match(appSrc, /TEST FINISHED/);
   assert.match(appSrc, /\/ai\/ws/);
   assert.match(combinedUi, /nvidia\/nemotron-3\.5-super-vl-120b-a12b/);
   assert.match(combinedUi, /ai-model-select/);

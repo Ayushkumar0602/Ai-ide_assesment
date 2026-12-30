@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use tower_http::cors::{Any, CorsLayer};
@@ -23,7 +23,7 @@ pub struct PracticeApiState {
 pub fn build_router(service: Arc<PracticeService>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
         .allow_headers(Any);
 
     Router::new()
@@ -32,6 +32,7 @@ pub fn build_router(service: Arc<PracticeService>) -> Router {
         .route("/v1/practice/challenges/sync", post(sync_challenges))
         .route("/v1/practice/challenges/{slug}/start", post(start_attempt))
         .route("/v1/practice/attempts", get(list_attempts))
+        .route("/v1/practice/attempts/{attempt_id}", delete(delete_attempt))
         .route(
             "/v1/practice/attempts/{attempt_id}/analysis",
             get(get_analysis),
@@ -140,6 +141,16 @@ async fn get_analysis(
 ) -> Response {
     match state.service.get_attempt_analysis(attempt_id).await {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn delete_attempt(
+    State(state): State<PracticeApiState>,
+    Path(attempt_id): Path<Uuid>,
+) -> Response {
+    match state.service.delete_attempt(attempt_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => map_error(e),
     }
 }

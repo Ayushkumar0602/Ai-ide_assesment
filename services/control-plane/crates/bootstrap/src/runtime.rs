@@ -2549,6 +2549,36 @@ const { MongoMemoryServer } = require("mongodb-memory-server");
         Ok(())
     }
 
+    async fn purge_workspace(&self, workspace_id: WorkspaceId) -> Result<(), ApplicationError> {
+        self.reset_workspace(workspace_id).await?;
+        if self.docker_cfg.enabled
+            && let Some(docker_bin) = resolve_docker_bin()
+        {
+            let prefix = workspace_id.as_uuid().simple().to_string();
+            if let Ok(out) = Command::new(&docker_bin)
+                .args(["ps", "-a", "-q", "--filter", &format!("name={prefix}")])
+                .output()
+                .await
+            {
+                let ids: Vec<&str> = std::str::from_utf8(&out.stdout)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !ids.is_empty() {
+                    let mut rm_cmd = Command::new(&docker_bin);
+                    rm_cmd.args(["rm", "-f"]);
+                    for id in ids {
+                        rm_cmd.arg(id);
+                    }
+                    let _ = rm_cmd.output().await;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn reset_workspace_code(
         &self,
         workspace_id: WorkspaceId,
@@ -2887,7 +2917,10 @@ fn extract_test_names_from_js(source: &str) -> Vec<(usize, String)> {
     let mut names = Vec::new();
     for line in source.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("test(") {
+        let after_fn = trimmed
+            .strip_prefix("test(")
+            .or_else(|| trimmed.strip_prefix("it("));
+        if let Some(rest) = after_fn {
             let quote = rest.chars().next();
             if let Some(q @ ('\'' | '"')) = quote {
                 let after = &rest[1..];
@@ -2950,8 +2983,11 @@ fn parse_public_test_cases(
     let combined = last_run
         .map(|r| format!("{}\n{}", r.stdout, r.stderr))
         .unwrap_or_default();
+    let (summary_passed, summary_total) = last_run
+        .map(|run| parse_multi_stack_test_counts(&combined, items.len(), run.exit_code == 0))
+        .unwrap_or((0, items.len()));
 
-    items
+    let mut cases: Vec<WorkspaceTestCaseView> = items
         .into_iter()
         .enumerate()
         .map(|(idx, (file, name))| {
@@ -2997,7 +3033,32 @@ fn parse_public_test_cases(
                 output,
             }
         })
-        .collect()
+        .collect();
+
+    if last_run.is_some() && summary_passed > 0 {
+        let current_passed = cases.iter().filter(|c| c.status == "passed").count();
+        if current_passed < summary_passed && summary_total > 0 {
+            let mut needed = summary_passed - current_passed;
+            for c in &mut cases {
+                if needed == 0 {
+                    break;
+                }
+                let explicitly_failed_in_log = combined.lines().any(|l| {
+                    l.contains(&c.name)
+                        && (l.contains('✖')
+                            || l.contains('✕')
+                            || l.contains("not ok")
+                            || l.contains("FAILED")
+                            || l.to_ascii_lowercase().contains("fail"))
+                });
+                if c.status == "failed" && !explicitly_failed_in_log {
+                    c.status = "passed".to_string();
+                    needed -= 1;
+                }
+            }
+        }
+    }
+    cases
 }
 
 fn parse_trailing_number_before(line: &str, keyword: &str) -> Option<usize> {
@@ -3015,6 +3076,20 @@ fn parse_multi_stack_test_counts(
 ) -> (usize, usize) {
     for line in combined.lines().rev() {
         let lower = line.to_ascii_lowercase();
+        if lower.contains("tests:") && lower.contains(" total") {
+            let total_n = parse_trailing_number_before(&lower, " total").unwrap_or(0);
+            let pass_n = parse_trailing_number_before(&lower, " passed").unwrap_or(0);
+            let fail_n = parse_trailing_number_before(&lower, " failed").unwrap_or(0);
+            let eff_total = total_n.max(pass_n + fail_n).max(expected_total);
+            if eff_total > 0 {
+                let eff_pass = if pass_n == 0 && succeeded && fail_n == 0 {
+                    eff_total
+                } else {
+                    pass_n
+                };
+                return (eff_pass.min(eff_total), eff_total);
+            }
+        }
         if lower.contains(" failed,") && lower.contains(" passed") {
             let f = parse_trailing_number_before(&lower, " failed,").unwrap_or(0);
             let p = parse_trailing_number_before(&lower, " passed").unwrap_or(0);
@@ -4011,6 +4086,10 @@ mod tests {
             (4, 6)
         );
         assert_eq!(
+            parse_multi_stack_test_counts("Tests:       6 passed, 6 total", 6, true),
+            (6, 6)
+        );
+        assert_eq!(
             parse_multi_stack_test_counts("All 6 checks succeeded", 6, true),
             (6, 6)
         );
@@ -4020,5 +4099,23 @@ mod tests {
         assert!(is_locked_workspace_file("test.sh"));
         assert!(!is_locked_workspace_file("backend/returns/service.py"));
         assert!(abs_data_root(Path::new(".platform-data")).is_absolute());
+    }
+
+    #[tokio::test]
+    async fn purge_workspace_deletes_workspace_directory_on_disk() {
+        let temp_root = std::env::temp_dir().join(format!("ws-purge-{}", Uuid::new_v4()));
+        let rt =
+            LightweightOnDemandRuntime::new(temp_root.clone(), "http://127.0.0.1:8090").unwrap();
+        let ws_id = WorkspaceId::new_v4();
+        let ws_dir = temp_root.join("workspaces").join(ws_id.to_string());
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(ws_dir.join("server.js"), "console.log('ok');").unwrap();
+        assert!(ws_dir.exists());
+
+        rt.purge_workspace(ws_id).await.unwrap();
+        assert!(!ws_dir.exists());
+
+        restore_writable_permissions(&temp_root);
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }

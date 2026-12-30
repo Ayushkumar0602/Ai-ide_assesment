@@ -81,6 +81,8 @@ pub trait AssessmentIdeEnginePort: Send + Sync {
         &self,
         invite_id: Uuid,
     ) -> Result<UpstreamDossierSnapshot, PracticeServiceError>;
+
+    async fn delete_invite(&self, invite_id: Uuid) -> Result<(), PracticeServiceError>;
 }
 
 /// Durable repository for practice challenge metadata, attempts, and coaching debriefs.
@@ -116,6 +118,10 @@ pub trait PracticeAttemptStorePort: Send + Sync {
         &self,
         learner_handle: Option<&str>,
     ) -> Result<Vec<PracticeAttempt>, PracticeServiceError>;
+    async fn delete_attempt(
+        &self,
+        attempt_id: Uuid,
+    ) -> Result<Option<PracticeAttempt>, PracticeServiceError>;
 
     async fn save_ai_review(
         &self,

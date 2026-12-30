@@ -1432,6 +1432,28 @@ impl InviteMonitoringRepository for PostgresControlPlaneStore {
             })
             .collect()
     }
+
+    async fn list_expired_active_invites(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<CandidateInvite>, PortError> {
+        let rows = sqlx::query(
+            "SELECT * FROM candidate_invites
+             WHERE status NOT IN ('SUBMITTED', 'LOCKED')
+               AND started_at IS NOT NULL
+               AND workspace_id IS NOT NULL
+               AND COALESCE((monitoring_policy->>'enforce_timer_expiry')::boolean, true) = true
+               AND (started_at + make_interval(mins => duration_minutes)) <= $1
+             ORDER BY started_at ASC
+             LIMIT 25",
+        )
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(map_invite_row).collect()
+    }
 }
 
 #[cfg(test)]
