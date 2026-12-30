@@ -21,12 +21,17 @@ pub const DEFAULT_SOLUTIONS_REPO_URL: &str =
 pub const DEFAULT_INTERVIEW_PREP_REPO_URL: &str =
     "https://github.com/amigoscode/interview-prep.git";
 pub const DEFAULT_AI_INTERVIEW_REPO_URL: &str = "https://github.com/Jessepelumi/AI_Interview.git";
+pub const DEFAULT_TASKFLOW_REPO_URL: &str =
+    "https://github.com/kamlesh0928/interview-assignment.git";
+pub const DEFAULT_BANANAGRAM_REPO_URL: &str = "https://github.com/jmdann/bug-fix-interview.git";
 
 pub struct GitHubPracticeCatalogAdapter {
     challenges_repo_url: String,
     solutions_repo_url: String,
     interview_prep_repo_url: String,
     ai_interview_repo_url: String,
+    taskflow_repo_url: String,
+    bananagram_repo_url: String,
     cache_root: PathBuf,
 }
 
@@ -54,11 +59,21 @@ impl GitHubPracticeCatalogAdapter {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_AI_INTERVIEW_REPO_URL.to_string());
+        let taskflow_repo_url = std::env::var("PRACTICE_TASKFLOW_REPO")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_TASKFLOW_REPO_URL.to_string());
+        let bananagram_repo_url = std::env::var("PRACTICE_BANANAGRAM_REPO")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BANANAGRAM_REPO_URL.to_string());
         Self {
             challenges_repo_url,
             solutions_repo_url,
             interview_prep_repo_url,
             ai_interview_repo_url,
+            taskflow_repo_url,
+            bananagram_repo_url,
             cache_root,
         }
     }
@@ -79,6 +94,14 @@ impl GitHubPracticeCatalogAdapter {
         self.cache_root.join("ai-interview")
     }
 
+    fn taskflow_dir(&self) -> PathBuf {
+        self.cache_root.join("taskflow-assignment")
+    }
+
+    fn bananagram_dir(&self) -> PathBuf {
+        self.cache_root.join("bananagram-bugfix")
+    }
+
     fn prepared_dir(&self) -> PathBuf {
         self.cache_root.join("prepared")
     }
@@ -97,6 +120,12 @@ impl GitHubPracticeCatalogAdapter {
         if let Err(err) = sync_git_repo(&self.ai_interview_repo_url, &self.ai_interview_dir()) {
             tracing::warn!(error = %err, "failed syncing AI_Interview repo; keeping existing cache");
         }
+        if let Err(err) = sync_git_repo(&self.taskflow_repo_url, &self.taskflow_dir()) {
+            tracing::warn!(error = %err, "failed syncing TaskFlow repo; keeping existing cache");
+        }
+        if let Err(err) = sync_git_repo(&self.bananagram_repo_url, &self.bananagram_dir()) {
+            tracing::warn!(error = %err, "failed syncing Bananagram repo; keeping existing cache");
+        }
         Ok(())
     }
 }
@@ -113,6 +142,10 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
         let interview_dir = self.interview_prep_dir();
         let ai_interview_url = self.ai_interview_repo_url.clone();
         let ai_interview_dir = self.ai_interview_dir();
+        let taskflow_url = self.taskflow_repo_url.clone();
+        let taskflow_dir = self.taskflow_dir();
+        let bananagram_url = self.bananagram_repo_url.clone();
+        let bananagram_dir = self.bananagram_dir();
         let prepared_dir = self.prepared_dir();
         let cache_root = self.cache_root.clone();
         let solutions_url = self.solutions_repo_url.clone();
@@ -204,6 +237,26 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
                 )?);
             }
 
+            if let Err(err) = sync_git_repo(&taskflow_url, &taskflow_dir) {
+                tracing::warn!(error = %err, "skipping TaskFlow sync failure");
+            }
+            if taskflow_dir.is_dir()
+                && let Some(pkg) =
+                    build_taskflow_challenge(&taskflow_dir, &prepared_dir, &taskflow_url)?
+            {
+                out.push(pkg);
+            }
+
+            if let Err(err) = sync_git_repo(&bananagram_url, &bananagram_dir) {
+                tracing::warn!(error = %err, "skipping Bananagram sync failure");
+            }
+            if bananagram_dir.is_dir()
+                && let Some(pkg) =
+                    build_bananagram_challenge(&bananagram_dir, &prepared_dir, &bananagram_url)?
+            {
+                out.push(pkg);
+            }
+
             Ok(out)
         })
         .await
@@ -229,11 +282,15 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
         let solutions_url = self.solutions_repo_url.clone();
         let interview_url = self.interview_prep_repo_url.clone();
         let ai_interview_url = self.ai_interview_repo_url.clone();
+        let taskflow_url = self.taskflow_repo_url.clone();
+        let bananagram_url = self.bananagram_repo_url.clone();
         let cache_root = self.cache_root.clone();
         let cdir = self.challenges_dir();
         let sdir = self.solutions_dir();
         let idir = self.interview_prep_dir();
         let aidir = self.ai_interview_dir();
+        let tdir = self.taskflow_dir();
+        let bdir = self.bananagram_dir();
         let pdir = self.prepared_dir();
         let slug_owned = slug.to_string();
         tokio::task::spawn_blocking(move || {
@@ -259,6 +316,18 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
             }
             if aidir.is_dir() {
                 let _ = build_ai_interview_challenges(&aidir, &pdir, &ai_interview_url)?;
+            }
+            if let Err(err) = sync_git_repo(&taskflow_url, &tdir) {
+                tracing::warn!(error = %err, "TaskFlow sync failed during zip lookup");
+            }
+            if tdir.is_dir() {
+                let _ = build_taskflow_challenge(&tdir, &pdir, &taskflow_url)?;
+            }
+            if let Err(err) = sync_git_repo(&bananagram_url, &bdir) {
+                tracing::warn!(error = %err, "Bananagram sync failed during zip lookup");
+            }
+            if bdir.is_dir() {
+                let _ = build_bananagram_challenge(&bdir, &pdir, &bananagram_url)?;
             }
             let prep_target = pdir.join(&slug_owned);
             if prep_target.is_dir() {
@@ -366,11 +435,10 @@ fn detect_stack(dir: &Path) -> String {
         }
     } else if dir.join("test.sh").exists() {
         "C++".to_string()
-    } else if dir.join("requirements.txt").exists()
-        || dir.join("pytest.ini").exists()
-        || dir.join("manage.py").exists()
-    {
+    } else if dir.join("manage.py").exists() {
         "Django".to_string()
+    } else if dir.join("requirements.txt").exists() || dir.join("pytest.ini").exists() {
+        "Python".to_string()
     } else if dir.join("package.json").exists() {
         "Node.js".to_string()
     } else {
@@ -401,7 +469,7 @@ fn estimate_test_count(dir: &Path, stack: &str) -> u32 {
                 continue;
             };
             match stack {
-                "Django"
+                "Django" | "Python"
                     if (name.starts_with("test") || name == "tests.py")
                         && name.ends_with(".py") =>
                 {
@@ -955,6 +1023,251 @@ fn to_django_slug(pascal: &str) -> String {
         slug.push(ch.to_ascii_lowercase());
     }
     slug
+}
+
+fn build_taskflow_challenge(
+    repo_dir: &Path,
+    prepared_dir: &Path,
+    source_repo_url: &str,
+) -> Result<Option<LoadedChallengePackage>, PracticeServiceError> {
+    let backend_src = repo_dir.join("backend");
+    if !backend_src.is_dir() || !backend_src.join("package.json").is_file() {
+        return Ok(None);
+    }
+    fs::create_dir_all(prepared_dir)
+        .map_err(|e| PracticeServiceError::Storage(format!("failed creating prepared dir: {e}")))?;
+
+    let slug = "node-taskflow-mongo".to_string();
+    let dest = prepared_dir.join(&slug);
+    if dest.exists() {
+        let _ = fs::remove_dir_all(&dest);
+    }
+    copy_dir_all(repo_dir, &dest)?;
+
+    // Place clean root Node+Mongo entrypoint, package manifest, and Jest config while keeping backend/ and frontend/ paths faithful.
+    let raw_pkg = fs::read_to_string(backend_src.join("package.json")).map_err(|e| {
+        PracticeServiceError::Storage(format!("read taskflow backend/package.json failed: {e}"))
+    })?;
+    let mut pkg_val: serde_json::Value = serde_json::from_str(&raw_pkg).map_err(|e| {
+        PracticeServiceError::Storage(format!("parse taskflow backend/package.json failed: {e}"))
+    })?;
+    if let Some(obj) = pkg_val.as_object_mut() {
+        obj.insert("main".to_string(), serde_json::json!("server.js"));
+        obj.insert(
+            "scripts".to_string(),
+            serde_json::json!({
+                "start": "node server.js",
+                "test": "jest --runInBand --detectOpenHandles"
+            }),
+        );
+    }
+    let root_pkg = serde_json::to_string_pretty(&pkg_val).map_err(|e| {
+        PracticeServiceError::Storage(format!("serialize taskflow package.json failed: {e}"))
+    })?;
+    fs::write(dest.join("package.json"), root_pkg).map_err(|e| {
+        PracticeServiceError::Storage(format!("write taskflow root package.json failed: {e}"))
+    })?;
+    if backend_src.join("package-lock.json").is_file() {
+        fs::copy(
+            backend_src.join("package-lock.json"),
+            dest.join("package-lock.json"),
+        )
+        .map_err(|e| {
+            PracticeServiceError::Storage(format!("copy taskflow package-lock.json failed: {e}"))
+        })?;
+    }
+
+    fs::write(
+        dest.join("server.js"),
+        "process.env.MONGO_URI = process.env.MONGO_URI || process.env.MONGODB_URI;\nrequire(\"./backend/server.js\");\n",
+    )
+    .map_err(|e| PracticeServiceError::Storage(format!("write taskflow server.js failed: {e}")))?;
+
+    fs::write(
+        dest.join("jest.config.js"),
+        "const fs = require(\"node:fs\");\n\
+         module.exports = {\n\
+           testEnvironment: \"node\",\n\
+           testTimeout: 30000,\n\
+           ...(fs.existsSync(\"/opt/deps/node_modules\") ? { modulePaths: [\"/opt/deps/node_modules\"] } : {}),\n\
+           testMatch: [\"<rootDir>/backend/tests/**/*.test.js\"],\n\
+         };\n",
+    )
+    .map_err(|e| PracticeServiceError::Storage(format!("write taskflow jest.config.js failed: {e}")))?;
+
+    // Replace placeholder interview .env so preview & tests never read MONGO_URI=get-during-interview.
+    fs::write(
+        dest.join("backend/.env"),
+        "NODE_ENV=development\nJWT_SECRET=taskflow_local_jwt_secret_key\nJWT_EXPIRES_IN=7d\n",
+    )
+    .map_err(|e| {
+        PracticeServiceError::Storage(format!("write taskflow backend/.env failed: {e}"))
+    })?;
+
+    let raw_readme = fs::read_to_string(dest.join("README.md")).unwrap_or_default();
+    let (_, summary) = parse_readme_title_and_summary(&slug, &raw_readme);
+    let readme = format!(
+        "> **Platform Runtime:** Node.js 22 + Express + MongoMemoryServer (`jest`) • **Preview Mode:** Live API preview supported (`GET /api/health`)\n\n{raw_readme}"
+    );
+    fs::write(dest.join("README.md"), &readme)
+        .map_err(|e| PracticeServiceError::Storage(format!("write taskflow README failed: {e}")))?;
+
+    let rules = "You are assisting a candidate on a timed Node.js + Express + MongoDB debugging assessment (TaskFlow).\n\
+        - Inspect `backend/controllers/taskController.js` and `backend/tests/task.test.js`.\n\
+        - Preserve the API contract (`404` missing, `403` non-owner, `200` updated/deleted payload).\n\
+        - Do not modify files under `backend/tests/`, `jest.config.js`, or `package.json`.\n\
+        - Verify all 23 Jest tests with `run_public_tests`.\n";
+    fs::write(dest.join("AI_ASSISTANT_RULES.md"), rules)
+        .map_err(|e| PracticeServiceError::Storage(format!("write taskflow rules failed: {e}")))?;
+
+    let solution_markdown = "# Official Solution Notes — TaskFlow (`backend/controllers/taskController.js`)\n\n\
+        1. **`updateTask` (`PUT /api/tasks/:id`):**\n\
+           - Fixed inverted guard `if (task)` -> `if (!task)`.\n\
+           - Destructured `description` and `dueDate` alongside `title`, `status`, and `priority`.\n\
+           - Changed `await updatedTask.save()` (TDZ `ReferenceError`) -> `await task.save()`.\n\
+        2. **`deleteTask` (`DELETE /api/tasks/:id`):**\n\
+           - Fixed lookup `Task.findById(req.params)` -> `Task.findById(req.params.id)`.\n\
+           - Replaced deprecated/removed Mongoose 8 `await task.remove()` with `await task.deleteOne()`.\n";
+
+    let test_count = estimate_test_count(&dest, "Node.js");
+    Ok(Some(LoadedChallengePackage {
+        descriptor: ChallengeDescriptor {
+            slug,
+            title: "TaskFlow Task Manager (Node + MongoDB)".to_string(),
+            domain_summary: summary,
+            stack: "Node.js".to_string(),
+            test_count,
+            duration_minutes: 45,
+            source_repo: source_repo_url.to_string(),
+            readme_markdown: readme,
+            ai_rules_markdown: rules.to_string(),
+            solution_markdown: solution_markdown.to_string(),
+            control_plane_assessment_id: None,
+            control_plane_version_id: None,
+            repo_digest: String::new(),
+            synced_at: Utc::now(),
+        },
+        zip_bytes: zip_directory(&dest)?,
+    }))
+}
+
+fn build_bananagram_challenge(
+    repo_dir: &Path,
+    prepared_dir: &Path,
+    source_repo_url: &str,
+) -> Result<Option<LoadedChallengePackage>, PracticeServiceError> {
+    let assessment_dir = repo_dir.join("pricing-bug-assessment");
+    let fastapi_src = assessment_dir.join("backend-fastapi");
+    if !fastapi_src.is_dir() || !fastapi_src.join("requirements.txt").is_file() {
+        return Ok(None);
+    }
+    fs::create_dir_all(prepared_dir)
+        .map_err(|e| PracticeServiceError::Storage(format!("failed creating prepared dir: {e}")))?;
+
+    let slug = "python-bananagram-pricing".to_string();
+    let dest = prepared_dir.join(&slug);
+    if dest.exists() {
+        let _ = fs::remove_dir_all(&dest);
+    }
+    copy_dir_all(&fastapi_src, &dest)?;
+
+    // Include frontend pricing helper (without package.json) so candidate can compare UI calculation logic.
+    let fe_helper = assessment_dir.join("frontend/src/helpers/calculatePrice.ts");
+    if fe_helper.is_file() {
+        let helper_dst = dest.join("frontend/src/helpers/calculatePrice.ts");
+        if let Some(p) = helper_dst.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let _ = fs::copy(&fe_helper, &helper_dst);
+    }
+
+    // Add regression tests exposing the promo-vs-referral-credit ordering bug in app/services/pricing_service.py.
+    let test_path = dest.join("tests/test_pricing_service.py");
+    let mut test_src = fs::read_to_string(&test_path).map_err(|e| {
+        PracticeServiceError::Storage(format!("read test_pricing_service.py failed: {e}"))
+    })?;
+    if !test_src.contains("test_applies_promo_code_before_referral_credit") {
+        test_src.push_str(
+            "\n\ndef test_applies_promo_code_before_referral_credit(db, customer_and_subscription):\n\
+                 \"\"\"Promo percentage applies to base price before subtracting fixed referral credit.\"\"\"\n\
+                 customer, subscription = customer_and_subscription\n\
+                 customer.referral_credit_cents = 2000\n\
+                 promo = PromoCode(code=\"SAVE10\", discount_percentage=10, active=True)\n\
+                 db.add(promo)\n\
+                 db.flush()\n\
+                 db.add(SubscriptionPromoCode(subscription_id=subscription.id, promo_code_id=promo.id))\n\
+                 db.flush()\n\n\
+                 result = calculate_price(subscription, db)\n\
+                 assert result.total == 16000\n\
+                 assert result.promo_discount_percentage == 10\n\
+                 assert result.referral_credit_applied == 2000\n\n\n\
+             def test_combined_promo_and_credit_floor_at_zero(db, customer_and_subscription):\n\
+                 \"\"\"Combined promo discount + referral credit must never drop total below zero.\"\"\"\n\
+                 customer, subscription = customer_and_subscription\n\
+                 subscription.base_price_cents = 10000\n\
+                 customer.referral_credit_cents = 6000\n\
+                 promo = PromoCode(code=\"SAVE50\", discount_percentage=50, active=True)\n\
+                 db.add(promo)\n\
+                 db.flush()\n\
+                 db.add(SubscriptionPromoCode(subscription_id=subscription.id, promo_code_id=promo.id))\n\
+                 db.flush()\n\n\
+                 result = calculate_price(subscription, db)\n\
+                 assert result.total == 0\n",
+        );
+        fs::write(&test_path, &test_src).map_err(|e| {
+            PracticeServiceError::Storage(format!("write test_pricing_service.py failed: {e}"))
+        })?;
+    }
+
+    let raw_readme = fs::read_to_string(assessment_dir.join("README.md")).unwrap_or_default();
+    let readme = format!(
+        "# Bananagram — Subscription Pricing Bug (FastAPI + SQLAlchemy)\n\n\
+         > **Platform Runtime:** Python 3.12 + FastAPI + SQLAlchemy (`pytest`) • **Preview Mode:** Not required (unit & service pytest suite)\n\n\
+         ## Problem Report\n\n\
+         Customers who have **both** an active percentage promo code (e.g. `GOBANANAS` 10% off) **and** a fixed referral credit are being overcharged at checkout compared with cached dashboard prices (`app/jobs/update_cached_price.py`) and frontend estimates (`frontend/src/helpers/calculatePrice.ts`).\n\n\
+         ## Task\n\n\
+         1. Run `pytest` (`Run Tests` or Terminal) to reproduce the pricing calculation failures.\n\
+         2. Compare `app/services/pricing_service.py` with `app/jobs/update_cached_price.py` and `frontend/src/helpers/calculatePrice.ts`.\n\
+         3. Fix `calculate_price` in `app/services/pricing_service.py` without modifying `tests/test_pricing_service.py`.\n\n\
+         ---\n\n\
+         {raw_readme}"
+    );
+    fs::write(dest.join("README.md"), &readme).map_err(|e| {
+        PracticeServiceError::Storage(format!("write bananagram README failed: {e}"))
+    })?;
+
+    let rules = "You are assisting a candidate on a timed FastAPI subscription pricing debugging assessment.\n\
+        - Inspect `app/services/pricing_service.py`, `app/jobs/update_cached_price.py`, and `frontend/src/helpers/calculatePrice.ts`.\n\
+        - Do not edit files under `tests/` or `requirements.txt`.\n\
+        - Verify all pytest cases pass with `run_public_tests`.\n";
+    fs::write(dest.join("AI_ASSISTANT_RULES.md"), rules).map_err(|e| {
+        PracticeServiceError::Storage(format!("write bananagram rules failed: {e}"))
+    })?;
+
+    let solution_markdown = "# Official Solution Notes — Bananagram (`app/services/pricing_service.py`)\n\n\
+        - **Root cause:** `calculate_price` in `app/services/pricing_service.py` subtracted `customer.referral_credit_cents` **before** applying `promo.discount_percentage`, causing combined discounts to yield `(base - credit) * (1 - pct)` instead of `round(base * (1 - pct)) - credit`.\n\
+        - **Fix:** Apply active promo code percentages first (`price = round(price * (1 - promo_pct / 100.0))`), then subtract `customer.referral_credit_cents` and clamp with `max(price, 0)`, matching `app/jobs/update_cached_price.py` and `frontend/src/helpers/calculatePrice.ts`.\n";
+
+    let test_count = estimate_test_count(&dest, "Python");
+    Ok(Some(LoadedChallengePackage {
+        descriptor: ChallengeDescriptor {
+            slug,
+            title: "Bananagram: Subscription Pricing Bug (FastAPI)".to_string(),
+            domain_summary: "Fix promo-percentage vs referral-credit ordering discrepancy in FastAPI `calculate_price` matching background job & frontend helpers (7 pytest cases).".to_string(),
+            stack: "Python".to_string(),
+            test_count,
+            duration_minutes: 40,
+            source_repo: source_repo_url.to_string(),
+            readme_markdown: readme,
+            ai_rules_markdown: rules.to_string(),
+            solution_markdown: solution_markdown.to_string(),
+            control_plane_assessment_id: None,
+            control_plane_version_id: None,
+            repo_digest: String::new(),
+            synced_at: Utc::now(),
+        },
+        zip_bytes: zip_directory(&dest)?,
+    }))
 }
 
 fn extract_karat_tasks_for_drills(tasks_md: &str, drills: &[&str]) -> String {

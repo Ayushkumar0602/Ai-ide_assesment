@@ -170,7 +170,7 @@ export function App() {
               AI-Assisted OA Practice & Debrief
             </div>
             <div style={{ fontSize: "12px", color: "#8b98ab" }}>
-              Public multi-stack mocks (Django • C++ • Node.js • Java 21 • Spring Boot) — zero recruiter setup
+              Public multi-stack mocks (Django • FastAPI/Python • C++ • Node.js • Java 21 • Spring Boot) — zero recruiter setup
             </div>
           </div>
         </div>

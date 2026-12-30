@@ -14,7 +14,9 @@ interface Props {
 
 function stackBadgeClass(stack: string): string {
   const s = stack.toLowerCase();
-  if (s.includes("django")) return "pp-badge django";
+  if (s.includes("django") || s.includes("python") || s.includes("fastapi")) {
+    return "pp-badge django";
+  }
   if (s.includes("c++")) return "pp-badge cpp";
   if (s.includes("node")) return "pp-badge node";
   if (s.includes("spring") || s.includes("java")) return "pp-badge java";
