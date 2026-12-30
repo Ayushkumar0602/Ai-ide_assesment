@@ -579,7 +579,8 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
             let has_java = hidden_files.iter().any(|f| f.ends_with(".java"));
             let has_sh = hidden_files.iter().any(|f| f.ends_with(".sh"));
             let shell_cmd = if has_py {
-                let mut cmd = String::from("/opt/venv/bin/pytest -v");
+                let mut cmd =
+                    String::from("/opt/venv/bin/pytest -v -o cache_dir=/tmp/.pytest_cache");
                 for f in hidden_files.iter().filter(|f| f.ends_with(".py")) {
                     cmd.push(' ');
                     cmd.push_str(&shell_escape_single(f));
@@ -2577,9 +2578,38 @@ const { MongoMemoryServer } = require("mongodb-memory-server");
             .join(workspace_id.to_string());
         if ws_dir.exists() {
             restore_writable_permissions(&ws_dir);
-            fs::remove_dir_all(&ws_dir).map_err(|e| {
-                ApplicationError::Infrastructure(format!("failed removing workspace dir: {e}"))
-            })?;
+            if fs::remove_dir_all(&ws_dir).is_err() && self.docker_cfg.enabled {
+                let abs_ws = abs_data_root(&ws_dir);
+                if let Some(docker_bin) = resolve_docker_bin() {
+                    let cleanup_img = self
+                        .docker_cfg
+                        .qualify_image(&self.docker_cfg.cpp_base_image);
+                    let _ = Command::new(docker_bin)
+                        .args([
+                            "run",
+                            "--rm",
+                            "--user",
+                            "65532:65532",
+                            "--network=none",
+                            "--cap-drop=ALL",
+                            "--security-opt=no-new-privileges",
+                            "-v",
+                            &format!("{}:/workspace", abs_ws.display()),
+                            &cleanup_img,
+                            "/bin/sh",
+                            "-c",
+                            "chmod -R u+rwX /workspace 2>/dev/null || true; rm -rf /workspace/* /workspace/.[!.]* /workspace/..?* 2>/dev/null || true",
+                        ])
+                        .output()
+                        .await;
+                    restore_writable_permissions(&ws_dir);
+                }
+            }
+            if ws_dir.exists() {
+                fs::remove_dir_all(&ws_dir).map_err(|e| {
+                    ApplicationError::Infrastructure(format!("failed removing workspace dir: {e}"))
+                })?;
+            }
         }
         Ok(())
     }
@@ -3445,7 +3475,7 @@ fn build_container_test_shell_cmd(ws_dir: &Path) -> String {
         return "mvn -o -Dmaven.repo.local=/opt/m2 test".to_string();
     }
     if ws_dir.join("pytest.ini").exists() || ws_dir.join("requirements.txt").exists() {
-        return "/opt/venv/bin/pytest -v".to_string();
+        return "/opt/venv/bin/pytest -v -o cache_dir=/tmp/.pytest_cache".to_string();
     }
     let is_jest = ws_dir.join("jest.config.js").exists()
         || fs::read_to_string(ws_dir.join("package.json"))
@@ -3861,6 +3891,11 @@ fn enforce_locked_os_permissions(_ws_dir: &Path) {}
 #[cfg(unix)]
 fn restore_writable_permissions(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(dir) {
+        let mut perms = meta.permissions();
+        perms.set_mode(0o755);
+        let _ = fs::set_permissions(dir, perms);
+    }
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
