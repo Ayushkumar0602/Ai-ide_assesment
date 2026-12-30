@@ -805,11 +805,20 @@ impl InviteMonitoringRepository for PostgresControlPlaneStore {
         &self,
         invite_code: &str,
     ) -> Result<Option<CandidateInvite>, PortError> {
-        let row = sqlx::query("SELECT * FROM candidate_invites WHERE invite_code = $1")
-            .bind(invite_code.trim().to_ascii_uppercase())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?;
+        let clean = invite_code.trim().to_ascii_uppercase();
+        let with_prefix = if clean.starts_with("HR-") {
+            clean.clone()
+        } else {
+            format!("HR-{clean}")
+        };
+        let row = sqlx::query(
+            "SELECT * FROM candidate_invites WHERE invite_code = $1 OR invite_code = $2",
+        )
+        .bind(&clean)
+        .bind(&with_prefix)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
         row.as_ref().map(map_invite_row).transpose()
     }
 

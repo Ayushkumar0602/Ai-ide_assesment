@@ -4807,12 +4807,18 @@ mod tests {
             &self,
             invite_code: &str,
         ) -> Result<Option<CandidateInvite>, PortError> {
+            let clean = invite_code.trim().to_ascii_uppercase();
+            let with_prefix = if clean.starts_with("HR-") {
+                clean.clone()
+            } else {
+                format!("HR-{clean}")
+            };
             Ok(self
                 .invites
                 .lock()
                 .unwrap()
                 .values()
-                .find(|i| i.invite_code == invite_code)
+                .find(|i| i.invite_code == clean || i.invite_code == with_prefix)
                 .cloned())
         }
         async fn find_invite_by_workspace(
@@ -5255,6 +5261,19 @@ mod tests {
             body["details"]["conclusion"]["candidate_email"],
             "done@example.com"
         );
+
+        // Bare 16-hex code without "HR-" prefix resolves the same invite seamlessly.
+        let bare_info = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/candidate/invite-info?invite=DONE1234")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bare_info.status(), StatusCode::OK);
 
         let conc_resp = router
             .oneshot(

@@ -16,7 +16,6 @@ import {
   type AiStreamChunk,
   type CandidateConclusionSummary,
   type CandidateInvite,
-  type DemoBootstrapResponse,
   type HiddenEvaluationResponse,
   type MonitoringPolicy,
   type TestRunOutput,
@@ -352,6 +351,15 @@ function resolveAiMode(policy: MonitoringPolicy): "disabled" | "read_only" | "wr
   return "read_only";
 }
 
+function normalizeInviteCodeInput(raw: string): string {
+  const clean = raw.trim().toUpperCase();
+  if (!clean) return clean;
+  if (/^[A-F0-9]{8,20}$/.test(clean) && !clean.startsWith("HR-")) {
+    return `HR-${clean}`;
+  }
+  return clean;
+}
+
 export function CandidateShell(_props: CandidateShellProps) {
   const [stage, setStage] = useState<PortalStage>("login");
   const [inviteCodeInput, setInviteCodeInput] = useState("");
@@ -438,6 +446,21 @@ export function CandidateShell(_props: CandidateShellProps) {
   const workspaceIdRef = useRef<string | null>(workspaceId);
   workspaceIdRef.current = workspaceId;
   const hasAutoSubmittedRef = useRef<boolean>(false);
+  const didBootstrapRef = useRef<boolean>(false);
+  const closedSessionCtxRef = useRef({
+    invite,
+    inviteCodeInput,
+    emailInput,
+    runtime,
+    chatMessages,
+  });
+  closedSessionCtxRef.current = {
+    invite,
+    inviteCodeInput,
+    emailInput,
+    runtime,
+    chatMessages,
+  };
 
   const policy = invite?.monitoring_policy ?? DEFAULT_POLICY;
 
@@ -488,26 +511,30 @@ export function CandidateShell(_props: CandidateShellProps) {
         return true;
       }
 
-      const code = inviteCodeOverride ?? invite?.invite_code ?? inviteCodeInput.trim();
-      const email = emailOverride ?? invite?.candidate_email ?? emailInput.trim();
+      const snap = closedSessionCtxRef.current;
+      const code =
+        inviteCodeOverride ?? snap.invite?.invite_code ?? normalizeInviteCodeInput(snap.inviteCodeInput);
+      const email = emailOverride ?? snap.invite?.candidate_email ?? snap.emailInput.trim();
       const fallback: CandidateConclusionSummary = {
-        invite_id: invite?.invite_id ?? "",
+        invite_id: snap.invite?.invite_id ?? "",
         invite_code: code || "DEMO",
         assessment_title:
-          invite?.assessment_title ?? runtime?.assessment_title ?? "Technical Assessment",
-        candidate_name: invite?.candidate_name ?? "Candidate",
+          snap.invite?.assessment_title ?? snap.runtime?.assessment_title ?? "Technical Assessment",
+        candidate_name: snap.invite?.candidate_name ?? "Candidate",
         candidate_email: email,
         status: err.code === "ASSESSMENT_LOCKED" ? "LOCKED" : "SUBMITTED",
-        started_at: invite?.started_at ?? null,
+        started_at: snap.invite?.started_at ?? null,
         submitted_at: new Date().toISOString(),
-        duration_minutes: invite?.duration_minutes ?? 90,
-        submission_score: invite?.submission_score ?? `${invite?.last_test_passed ?? 0}/${invite?.last_test_total ?? 0}`,
-        last_test_passed: invite?.last_test_passed ?? 0,
-        last_test_total: invite?.last_test_total ?? 0,
-        tab_switch_count: invite?.tab_switch_count ?? 0,
-        paste_event_count: invite?.paste_event_count ?? 0,
-        ai_turns_count: chatMessages.filter((m) => m.role === "user").length,
-        total_ai_tokens: chatMessages.reduce((acc, m) => acc + (m.totalTokens ?? 0), 0),
+        duration_minutes: snap.invite?.duration_minutes ?? 90,
+        submission_score:
+          snap.invite?.submission_score ??
+          `${snap.invite?.last_test_passed ?? 0}/${snap.invite?.last_test_total ?? 0}`,
+        last_test_passed: snap.invite?.last_test_passed ?? 0,
+        last_test_total: snap.invite?.last_test_total ?? 0,
+        tab_switch_count: snap.invite?.tab_switch_count ?? 0,
+        paste_event_count: snap.invite?.paste_event_count ?? 0,
+        ai_turns_count: snap.chatMessages.filter((m) => m.role === "user").length,
+        total_ai_tokens: snap.chatMessages.reduce((acc, m) => acc + (m.totalTokens ?? 0), 0),
         last_submission_summary: "Workspace finalized and closed.",
       };
       finalizeToCompletedState(fallback);
@@ -527,7 +554,7 @@ export function CandidateShell(_props: CandidateShellProps) {
       }
       return true;
     },
-    [chatMessages, emailInput, finalizeToCompletedState, invite, inviteCodeInput, runtime],
+    [finalizeToCompletedState],
   );
 
   useEffect(() => {
@@ -786,8 +813,12 @@ export function CandidateShell(_props: CandidateShellProps) {
   }, [tryHandleClosedSessionError]);
 
   useEffect(() => {
+    if (didBootstrapRef.current) return;
+    didBootstrapRef.current = true;
+
     const params = new URLSearchParams(window.location.search);
-    const qInvite = params.get("invite");
+    const rawQInvite = params.get("invite");
+    const qInvite = rawQInvite ? normalizeInviteCodeInput(rawQInvite) : null;
     const qEmail = params.get("email");
     const qPracticeAttemptId = params.get("practice_attempt_id");
     const qReturnUrl = params.get("return_url");
@@ -949,7 +980,7 @@ export function CandidateShell(_props: CandidateShellProps) {
       }>("/v1/candidate/login", {
         method: "POST",
         body: JSON.stringify({
-          invite_code: inviteCodeInput.trim().toUpperCase(),
+          invite_code: normalizeInviteCodeInput(inviteCodeInput),
           email: emailInput.trim(),
         }),
       });
@@ -966,7 +997,13 @@ export function CandidateShell(_props: CandidateShellProps) {
       }
       setStage(res.invite.status === "STARTED" ? "ide" : "lobby");
     } catch (err) {
-      if (tryHandleClosedSessionError(err, inviteCodeInput.trim().toUpperCase(), emailInput.trim())) {
+      if (
+        tryHandleClosedSessionError(
+          err,
+          normalizeInviteCodeInput(inviteCodeInput),
+          emailInput.trim(),
+        )
+      ) {
         setLoading(false);
         return;
       }
@@ -998,30 +1035,6 @@ export function CandidateShell(_props: CandidateShellProps) {
     } catch (err) {
       setError((err as Error).message);
     } finally {
-      setLoading(false);
-    }
-  };
-
-  const startDemoAssessment = async (
-    templateId: "shopsphere-fullstack-sqlite" | "node-todo-debug" = "shopsphere-fullstack-sqlite",
-  ) => {
-    setLoading(true);
-    setError(null);
-    setSubmission(null);
-    setBuffers({});
-    try {
-      const demo = await client.request<DemoBootstrapResponse>("/v1/demo/bootstrap", {
-        method: "POST",
-        body: JSON.stringify({
-          template_id: templateId,
-          candidate_email: emailInput.trim() || "candidate@demo.dev",
-          candidate_name: "Demo Candidate",
-        }),
-      });
-      await loadWorkspaceData(demo.workspace_id, demo.bearer_token);
-      setStage("ide");
-    } catch (e) {
-      setError((e as Error).message);
       setLoading(false);
     }
   };
@@ -2119,16 +2132,16 @@ export function CandidateShell(_props: CandidateShellProps) {
               flexWrap: "wrap",
             }}
           >
-            <span style={{ fontSize: "11.5px", color: "#8b949e" }}>Quick Sandbox Trial:</span>
-            <button
-              type="button"
+            <span style={{ fontSize: "11.5px", color: "#8b949e" }}>
+              Self-Serve Practice & Unlimited Trials:
+            </span>
+            <a
+              href={DEFAULT_RETURN_URL}
               className="ide-btn"
-              disabled={loading}
-              onClick={() => void startDemoAssessment("shopsphere-fullstack-sqlite")}
-              style={{ fontSize: "11.5px", padding: "5px 10px" }}
+              style={{ fontSize: "11.5px", padding: "5px 10px", textDecoration: "none" }}
             >
-              Launch Demo Without Invite
-            </button>
+              Open Practice Portal ↗
+            </a>
           </div>
         </div>
       </div>
