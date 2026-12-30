@@ -1,0 +1,10 @@
+target/
+**/target/
+node_modules/
+**/node_modules/
+.platform-data/
+.git/
+deploy/terraform/.terraform/
+deploy/terraform/*.tfstate*
+.tmp/
+.env

@@ -46,6 +46,8 @@ pub struct DockerRuntimeConfig {
     pub pull_policy: DockerPullPolicy,
     /// Optional private registry / mirror prefix (e.g. "ghcr.io/my-org/"). Empty = Docker Hub default.
     pub registry_prefix: String,
+    /// Optional ECR/OCI repository storing pre-built assessment images (e.g. "123456.dkr.ecr.us-east-1.amazonaws.com/cloud-ide-env").
+    pub assessment_repo: String,
     pub run_memory_limit: String,
     pub run_cpu_limit: String,
     pub run_pids_limit: u32,
@@ -63,6 +65,7 @@ impl Default for DockerRuntimeConfig {
             enabled: true,
             pull_policy: DockerPullPolicy::IfNotPresent,
             registry_prefix: String::new(),
+            assessment_repo: String::new(),
             run_memory_limit: "1536m".to_string(),
             run_cpu_limit: "1.5".to_string(),
             run_pids_limit: 256,
@@ -70,8 +73,8 @@ impl Default for DockerRuntimeConfig {
             node_mongo_base_image: "node:22-bookworm-slim".to_string(),
             python_base_image: "python:3.12-slim".to_string(),
             cpp_base_image: "alpine:3.21".to_string(),
-            java17_base_image: "maven:3.9-eclipse-temurin-17-alpine".to_string(),
-            java21_base_image: "maven:3.9-eclipse-temurin-21-alpine".to_string(),
+            java17_base_image: "maven:3.9-amazoncorretto-17-alpine".to_string(),
+            java21_base_image: "maven:3.9-amazoncorretto-21-alpine".to_string(),
         }
     }
 }
@@ -89,6 +92,9 @@ impl DockerRuntimeConfig {
         }
         if let Ok(v) = std::env::var("DOCKER_REGISTRY_PREFIX") {
             cfg.registry_prefix = v.trim().trim_end_matches('/').to_string();
+        }
+        if let Ok(v) = std::env::var("DOCKER_ASSESSMENT_REPO") {
+            cfg.assessment_repo = v.trim().trim_end_matches('/').to_string();
         }
         if let Ok(v) = std::env::var("DOCKER_RUN_MEMORY")
             && !v.trim().is_empty()
@@ -520,6 +526,61 @@ async fn ensure_base_image_pulled(
     Ok(())
 }
 
+async fn try_pull_prebuilt_assessment(
+    docker_bin: &Path,
+    assessment_repo: &str,
+    local_image_tag: &str,
+    logs: &mut Vec<String>,
+) -> Option<String> {
+    if assessment_repo.trim().is_empty() {
+        return None;
+    }
+    let tag_part = local_image_tag
+        .rsplit(':')
+        .next()
+        .unwrap_or(local_image_tag);
+    let remote_ref = format!("{}:{tag_part}", assessment_repo.trim_end_matches('/'));
+    logs.push(format!("checking registry for prebuilt image {remote_ref}"));
+
+    let pulled = tokio::time::timeout(
+        Duration::from_secs(180),
+        Command::new(docker_bin)
+            .args(["pull", &remote_ref])
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .is_some_and(|o| o.status.success());
+
+    if !pulled {
+        return None;
+    }
+
+    let tagged = Command::new(docker_bin)
+        .args(["tag", &remote_ref, local_image_tag])
+        .output()
+        .await
+        .ok()
+        .is_some_and(|o| o.status.success());
+    if !tagged {
+        return None;
+    }
+
+    let id = Command::new(docker_bin)
+        .args(["image", "inspect", "--format", "{{.Id}}", local_image_tag])
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    logs.push(format!(
+        "pulled prebuilt assessment image {remote_ref} -> {local_image_tag} ({id})"
+    ));
+    Some(id)
+}
+
 /// Real OCI/Docker preparation sandbox that pulls stack base images from registry, bakes
 /// offline dependencies into immutable per-assessment images, and runs `--network=none` smoke tests.
 pub struct DockerBuildSandbox {
@@ -588,6 +649,15 @@ impl BuildSandbox for DockerBuildSandbox {
                 plan.image_tag
             ));
             id
+        } else if let Some(pulled_id) = try_pull_prebuilt_assessment(
+            &docker_bin,
+            &self.config.assessment_repo,
+            &plan.image_tag,
+            &mut logs,
+        )
+        .await
+        {
+            pulled_id
         } else {
             if plan.stack == DockerStackKind::NodeMongoJest {
                 let mongo_img = self.config.qualify_image("mongo:7-jammy");

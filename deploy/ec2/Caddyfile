@@ -1,0 +1,24 @@
+:5173 {
+	root * /srv/recruiter-console
+	encode gzip
+	try_files {path} /index.html
+	file_server
+}
+
+:5174 {
+	root * /srv/candidate-portal
+	encode gzip
+	try_files {path} /index.html
+	file_server
+}
+
+:5175 {
+	root * /srv/practice-portal
+	encode gzip
+	try_files {path} /index.html
+	file_server
+}
+
+:80 {
+	respond "Cloud IDE Assessment Platform is online. Portals: :5173 (Recruiter), :5174 (Candidate), :5175 (Practice), :8080 (Control Plane API), :8085 (Practice API), :8090 (Edge Preview Gateway)" 200
+}

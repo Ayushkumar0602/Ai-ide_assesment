@@ -48,7 +48,12 @@ import { AiAssistantPane } from "./AiAssistantPane";
 };
 loader.config({ monaco });
 
-const API_BASE = "http://127.0.0.1:8080";
+const ORIGIN_HOST =
+  typeof window !== "undefined"
+    ? `${window.location.protocol}//${window.location.hostname}`
+    : "http://127.0.0.1";
+const API_BASE = import.meta.env.VITE_API_BASE_URL ?? `${ORIGIN_HOST}:8080`;
+const DEFAULT_RETURN_URL = import.meta.env.VITE_PRACTICE_PORTAL_URL ?? `${ORIGIN_HOST}:5175`;
 const client = new PlatformApiClient(API_BASE);
 
 export interface CandidateShellProps {
@@ -700,7 +705,7 @@ export function CandidateShell(_props: CandidateShellProps) {
         "practice_context",
         JSON.stringify({
           attemptId: qPracticeAttemptId ?? "",
-          returnUrl: qReturnUrl ?? "http://127.0.0.1:5175",
+          returnUrl: qReturnUrl ?? DEFAULT_RETURN_URL,
         }),
       );
     }
@@ -1713,7 +1718,7 @@ export function CandidateShell(_props: CandidateShellProps) {
                   if (!raw) return null;
                   const parsed = JSON.parse(raw) as { attemptId?: string; returnUrl?: string };
                   if (!parsed.attemptId && !parsed.returnUrl) return null;
-                  const base = parsed.returnUrl || "http://127.0.0.1:5175";
+                  const base = parsed.returnUrl || DEFAULT_RETURN_URL;
                   const dest = parsed.attemptId
                     ? `${base}?attempt_id=${encodeURIComponent(parsed.attemptId)}`
                     : base;

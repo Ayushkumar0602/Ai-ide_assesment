@@ -14,8 +14,12 @@ import {
 import { AnalyticsCharts } from "./AnalyticsCharts";
 import { CandidateDossierView } from "./CandidateDossierView";
 
-const API_BASE = "http://127.0.0.1:8080";
-const CANDIDATE_PORTAL_URL = "http://127.0.0.1:5174";
+const ORIGIN_HOST =
+  typeof window !== "undefined"
+    ? `${window.location.protocol}//${window.location.hostname}`
+    : "http://127.0.0.1";
+const API_BASE = import.meta.env.VITE_API_BASE_URL ?? `${ORIGIN_HOST}:8080`;
+const CANDIDATE_PORTAL_URL = import.meta.env.VITE_CANDIDATE_PORTAL_URL ?? `${ORIGIN_HOST}:5174`;
 const DEFAULT_ORG_ID = "11111111-1111-4111-8111-111111111111";
 
 const client = new PlatformApiClient(API_BASE);

@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec > >(tee /var/log/cloud-ide-bootstrap.log) 2>&1
+
+# 1. Configure 2 GiB swap safety margin on 4 GiB RAM host
+if [ ! -f /swapfile ]; then
+  fallocate -l 2G /swapfile
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  echo '/swapfile swap swap defaults 0 0' >> /etc/fstab
+fi
+
+# 2. Install runtime packages (no secrets stored in user_data)
+dnf install -y docker git amazon-ecr-credential-helper
+systemctl enable --now docker
+usermod -aG docker ec2-user
+
+mkdir -p /root/.docker /opt/cloud-ide/bin /opt/cloud-ide/web /var/lib/cloud-ide /var/lib/cloud-ide/pgdata
+chmod 755 /opt/cloud-ide /var/lib/cloud-ide
+cat >/root/.docker/config.json <<'DOCKERCFG'
+{
+  "credHelpers": {
+    "${ecr_registry}": "ecr-login"
+  }
+}
+DOCKERCFG
+
+# 3. Start PostgreSQL 16 in Docker with persistent EBS data volume
+docker pull postgres:16-alpine
+if ! docker ps -a --format '{{.Names}}' | grep -q '^local-postgres-1$'; then
+  docker run -d \
+    --name local-postgres-1 \
+    --restart unless-stopped \
+    -p 127.0.0.1:5432:5432 \
+    -e POSTGRES_USER=platform \
+    -e POSTGRES_PASSWORD=platform_dev_password \
+    -e POSTGRES_DB=cloud_ide \
+    -v /var/lib/cloud-ide/pgdata:/var/lib/postgresql/data \
+    postgres:16-alpine
+fi
+
+# 4. Pre-pull assessment + platform images using amazon-ecr-credential-helper (IMDSv2 role)
+%{ for tag in assessment_image_tags ~}
+if docker pull "${assessment_repo_url}:${tag}"; then
+  docker tag "${assessment_repo_url}:${tag}" "cloud-ide-env:${tag}"
+fi
+%{ endfor ~}
+
+if docker pull "${platform_repo_url}:${platform_image_tag}"; then
+  rm -rf /tmp/cloud-ide-unpack && mkdir -p /tmp/cloud-ide-unpack
+  docker run --rm -v /tmp/cloud-ide-unpack:/out "${platform_repo_url}:${platform_image_tag}"
+  cp -a /tmp/cloud-ide-unpack/bin/* /opt/cloud-ide/bin/
+  cp -a /tmp/cloud-ide-unpack/web/* /opt/cloud-ide/web/
+  cp /tmp/cloud-ide-unpack/Caddyfile /opt/cloud-ide/Caddyfile
+  chmod +x /opt/cloud-ide/bin/*
+  rm -rf /tmp/cloud-ide-unpack
+fi
+
+# 5. Start Caddy reverse proxy container for static web portals (:80, :5173, :5174, :5175)
+docker pull caddy:2-alpine
+if ! docker ps -a --format '{{.Names}}' | grep -q '^cloud-ide-caddy$'; then
+  docker run -d \
+    --name cloud-ide-caddy \
+    --restart unless-stopped \
+    --network host \
+    -v /opt/cloud-ide/Caddyfile:/etc/caddy/Caddyfile:ro \
+    -v /opt/cloud-ide/web:/srv:ro \
+    caddy:2-alpine
+fi
+
+# 6. Install systemd units for Rust control-plane, edge-gateway, and practice-service
+cat >/etc/systemd/system/cloud-ide-edge-gateway.service <<'EOF'
+[Unit]
+Description=Cloud IDE Edge Preview Gateway
+After=network.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/cloud-ide
+Environment=HOME=/root
+EnvironmentFile=/opt/cloud-ide/.env
+ExecStart=/opt/cloud-ide/bin/edge-gateway
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat >/etc/systemd/system/cloud-ide-control-plane.service <<'EOF'
+[Unit]
+Description=Cloud IDE Control Plane & Docker Sandbox Orchestrator
+After=network.target docker.service cloud-ide-edge-gateway.service
+Requires=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/cloud-ide
+Environment=HOME=/root
+EnvironmentFile=/opt/cloud-ide/.env
+ExecStart=/opt/cloud-ide/bin/control-plane-bootstrap
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat >/etc/systemd/system/cloud-ide-practice.service <<'EOF'
+[Unit]
+Description=Cloud IDE Standalone Practice Service
+After=network.target docker.service cloud-ide-control-plane.service
+Requires=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/cloud-ide
+Environment=HOME=/root
+EnvironmentFile=/opt/cloud-ide/.env
+ExecStart=/opt/cloud-ide/bin/practice-service
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable cloud-ide-edge-gateway cloud-ide-control-plane cloud-ide-practice
+
+# If /opt/cloud-ide/.env has already been provisioned, start services right away
+if [ -f /opt/cloud-ide/.env ]; then
+  systemctl restart cloud-ide-edge-gateway cloud-ide-control-plane cloud-ide-practice
+fi

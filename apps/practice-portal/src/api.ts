@@ -8,11 +8,16 @@ import type {
   PracticeChallengeCatalogItem,
 } from "./types";
 
+const ORIGIN_HOST =
+  typeof window !== "undefined"
+    ? `${window.location.protocol}//${window.location.hostname}`
+    : "http://127.0.0.1";
+
 const BASE_URL =
-  import.meta.env.VITE_PRACTICE_SERVICE_URL?.replace(/\/$/, "") ?? "http://127.0.0.1:8085";
+  import.meta.env.VITE_PRACTICE_SERVICE_URL?.replace(/\/$/, "") ?? `${ORIGIN_HOST}:8085`;
 
 export const CANDIDATE_PORTAL_URL =
-  import.meta.env.VITE_CANDIDATE_PORTAL_URL?.replace(/\/$/, "") ?? "http://127.0.0.1:5174";
+  import.meta.env.VITE_CANDIDATE_PORTAL_URL?.replace(/\/$/, "") ?? `${ORIGIN_HOST}:5174`;
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(`${BASE_URL}${path}`, {
