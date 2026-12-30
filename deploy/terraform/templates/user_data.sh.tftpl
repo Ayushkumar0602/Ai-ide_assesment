@@ -25,7 +25,7 @@ cat >/usr/local/sbin/cloud-ide-netfilter.sh <<'NFEOF'
 #!/usr/bin/env bash
 set -euo pipefail
 iptables -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
-if command -v ip6tables >/dev/null 2>&1; then
+if command -v ip6tables >/dev/null 2>&1 && ip6tables -L DOCKER-USER >/dev/null 2>&1; then
   ip6tables -C DOCKER-USER -d fd00:ec2::254/128 -j DROP 2>/dev/null || ip6tables -I DOCKER-USER 1 -d fd00:ec2::254/128 -j DROP
 fi
 NFEOF
