@@ -2248,8 +2248,10 @@ export function CandidateShell(_props: CandidateShellProps) {
               <li>
                 Terminal &amp; Preview:{" "}
                 <strong>
-                  Terminal {policy.terminal_enabled ? "On" : "Off"} • Live Preview{" "}
-                  {policy.preview_enabled ? "On" : "Off"}
+                  Terminal {policy.terminal_enabled ? "On" : "Off"} •{" "}
+                  {runtime?.preview_supported === false
+                    ? "Preview Not Needed (Unit Tests / CLI)"
+                    : `Live Preview ${policy.preview_enabled ? "On" : "Off"}`}
                 </strong>
               </li>
             </ul>
@@ -2460,10 +2462,24 @@ export function CandidateShell(_props: CandidateShellProps) {
               type="button"
               className="hr-topbar-btn"
               disabled={Boolean(busyAction)}
-              onClick={() => (runtime.preview_active ? setRightTab("preview") : void handleStartPreview())}
+              onClick={() => {
+                if (runtime.preview_supported === false) {
+                  void handleRunTests();
+                } else if (runtime.preview_active) {
+                  setRightTab("preview");
+                } else {
+                  void handleStartPreview();
+                }
+              }}
             >
               <span style={{ color: "#27d96b", fontSize: "10px" }}>▶</span>
-              <span>{runtime.preview_active ? "Running" : "Run"}</span>
+              <span>
+                {runtime.preview_supported === false
+                  ? "Unit Only"
+                  : runtime.preview_active
+                    ? "Running"
+                    : "Run"}
+              </span>
             </button>
             <button
               type="button"
@@ -2481,7 +2497,7 @@ export function CandidateShell(_props: CandidateShellProps) {
                   top: "30px",
                   right: 0,
                   zIndex: 50,
-                  width: "190px",
+                  width: "215px",
                   background: "#141821",
                   border: "1px solid #2a3142",
                   borderRadius: "6px",
@@ -2491,11 +2507,13 @@ export function CandidateShell(_props: CandidateShellProps) {
               >
                 <button
                   type="button"
-                  disabled={!policy.preview_enabled}
+                  disabled={!policy.preview_enabled || runtime.preview_supported === false}
                   onClick={handleStartPreview}
                   style={menuItemStyle}
                 >
-                  ▶ Start App Preview
+                  {runtime.preview_supported === false
+                    ? "▶ Preview N/A (Unit Tests Only)"
+                    : "▶ Start App Preview"}
                 </button>
                 {runtime.preview_active && (
                   <button
@@ -3306,7 +3324,7 @@ export function CandidateShell(_props: CandidateShellProps) {
                   ...(policy.ai_assistant_enabled
                     ? ([{ id: "ai", label: "AI Assistant" }] as const)
                     : []),
-                  ...(policy.preview_enabled
+                  ...(policy.preview_enabled && runtime.preview_supported !== false
                     ? ([{ id: "preview", label: runtime.preview_active ? "Preview ●" : "Preview" }] as const)
                     : []),
                   {

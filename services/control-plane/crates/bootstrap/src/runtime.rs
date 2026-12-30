@@ -1195,6 +1195,7 @@ impl LightweightOnDemandRuntime {
         });
 
         let preview_logs = read_preview_log_tail(&entry.ws_dir);
+        let preview_supported = supports_live_preview(&entry.ws_dir);
         let arch_mode = if self.docker_cfg.enabled {
             format!("docker-on-demand ({})", entry.image_tag)
         } else {
@@ -1210,6 +1211,7 @@ impl LightweightOnDemandRuntime {
             container_running: preview_active || terminal_active,
             terminal_active,
             preview_active,
+            preview_supported,
             hidden_test_count: entry.hidden_test_count,
             architecture_mode: arch_mode,
             assessment_title: derived_title,
@@ -2186,9 +2188,9 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             return Ok(self.build_runtime_info(&entry));
         }
 
-        if entry.ws_dir.join("test.sh").exists() {
+        if !supports_live_preview(&entry.ws_dir) {
             return Err(ApplicationError::Infrastructure(
-                "This C++ CLI challenge has no web server — use Run Tests or Terminal to compile and run the test suite."
+                "This assessment is a unit-test / CLI project with no live HTTP web server — preview mode is not required. Use Run Tests or Terminal instead."
                     .to_string(),
             ));
         }
@@ -3327,9 +3329,15 @@ fn parse_multi_stack_test_counts(
                 .and_then(|r| r.split(',').next())
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .unwrap_or(0);
+            let skip_n = lower
+                .split("skipped:")
+                .nth(1)
+                .and_then(|r| r.split(',').next())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
             if run_n > 0 {
                 return (
-                    run_n.saturating_sub(fail_n + err_n),
+                    run_n.saturating_sub(fail_n + err_n + skip_n),
                     run_n.max(expected_total),
                 );
             }
@@ -3501,14 +3509,14 @@ async fn run_workspace_test_command(
         c.arg("test.sh");
         c.env_clear().env("PATH", safe_node_path());
         c
-    } else if ws_dir.join("mvnw").exists() || ws_dir.join("pom.xml").exists() {
-        let mut c = if ws_dir.join("mvnw").exists() {
-            let mut m = Command::new("sh");
-            m.args(["mvnw", "test"]);
-            m
-        } else {
+    } else if ws_dir.join("pom.xml").exists() || ws_dir.join("mvnw").exists() {
+        let mut c = if ws_dir.join("pom.xml").exists() {
             let mut m = Command::new("mvn");
             m.arg("test");
+            m
+        } else {
+            let mut m = Command::new("sh");
+            m.args(["mvnw", "test"]);
             m
         };
         let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
@@ -3577,6 +3585,38 @@ async fn run_workspace_test_command(
 
 fn shell_escape_single(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\"'\"'"))
+}
+
+fn has_maven_web_server(ws_dir: &Path) -> bool {
+    let Ok(pom) = fs::read_to_string(ws_dir.join("pom.xml")) else {
+        return false;
+    };
+    let lower = pom.to_ascii_lowercase();
+    lower.contains("spring-boot-starter-web")
+        || lower.contains("spring-boot-starter-webflux")
+        || lower.contains("spring-boot-starter-tomcat")
+        || lower.contains("javalin")
+        || lower.contains("ktor")
+        || lower.contains("quarkus")
+        || lower.contains("micronaut")
+        || lower.contains("jetty")
+        || lower.contains("undertow")
+}
+
+pub(crate) fn supports_live_preview(ws_dir: &Path) -> bool {
+    if ws_dir.join("test.sh").exists() {
+        return false;
+    }
+    if ws_dir.join("backend/manage.py").exists()
+        || ws_dir.join("server.js").exists()
+        || ws_dir.join("src/server.js").exists()
+    {
+        return true;
+    }
+    if ws_dir.join("pom.xml").exists() || ws_dir.join("mvnw").exists() {
+        return has_maven_web_server(ws_dir);
+    }
+    false
 }
 
 fn build_container_test_shell_cmd(ws_dir: &Path) -> String {
@@ -4498,6 +4538,14 @@ mod tests {
                 false
             ),
             (2, 6)
+        );
+        assert_eq!(
+            parse_multi_stack_test_counts(
+                "[ERROR] Tests run: 17, Failures: 4, Errors: 0, Skipped: 1",
+                17,
+                false
+            ),
+            (12, 17)
         );
         assert_eq!(
             parse_multi_stack_test_counts("Tests: 2 failed, 4 passed, 6 total", 6, false),

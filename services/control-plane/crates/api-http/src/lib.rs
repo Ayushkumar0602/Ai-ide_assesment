@@ -77,6 +77,10 @@ pub struct DemoBootstrapRequest {
     pub monitoring_policy: Option<MonitoringPolicy>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceRuntimeInfo {
     pub workspace_id: Uuid,
@@ -89,6 +93,8 @@ pub struct WorkspaceRuntimeInfo {
     pub terminal_active: bool,
     #[serde(default)]
     pub preview_active: bool,
+    #[serde(default = "default_true")]
+    pub preview_supported: bool,
     #[serde(default)]
     pub hidden_test_count: usize,
     #[serde(default)]

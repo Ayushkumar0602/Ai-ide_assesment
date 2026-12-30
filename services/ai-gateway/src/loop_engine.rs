@@ -396,13 +396,45 @@ pub(crate) async fn run_agent_loop<A: AgentModelAdapter>(
         }
     }
 
+    let fallback_answer = build_deterministic_summary(&loop_state);
     Ok(AgentLoopOutcome {
         model,
-        answer: "Completed workspace analysis and tool execution.".to_string(),
+        answer: fallback_answer,
         prompt_tokens: loop_state.total_prompt_tokens,
         completion_tokens: loop_state.total_completion_tokens,
         usage_reported: loop_state.usage_reported,
         edits: loop_state.edits,
         steps: loop_state.steps,
     })
+}
+
+fn build_deterministic_summary(state: &AgentLoopState) -> String {
+    let applied: Vec<&str> = state
+        .edits
+        .iter()
+        .filter(|e| e.applied)
+        .map(|e| e.relative_path.as_str())
+        .collect();
+    let edit_part = if applied.is_empty() {
+        "No files were modified in this turn.".to_string()
+    } else {
+        format!("Edited {} file(s): {}.", applied.len(), applied.join(", "))
+    };
+    let test_part = match state.last_test_exit {
+        Some(0) => "Latest public test run passed (exit 0).".to_string(),
+        Some(code) => {
+            let tail = state
+                .last_test_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("\n{s}"))
+                .unwrap_or_default();
+            format!(
+                "Latest public test run still has failures (exit {code}); ask me to continue fixing the remaining failing tests.{tail}"
+            )
+        }
+        None => "Public tests have not been run after the latest edits.".to_string(),
+    };
+    format!("{edit_part} {test_part}")
 }

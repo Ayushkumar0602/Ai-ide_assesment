@@ -17,7 +17,7 @@ function stackBadgeClass(stack: string): string {
   if (s.includes("django")) return "pp-badge django";
   if (s.includes("c++")) return "pp-badge cpp";
   if (s.includes("node")) return "pp-badge node";
-  if (s.includes("spring")) return "pp-badge java";
+  if (s.includes("spring") || s.includes("java")) return "pp-badge java";
   return "pp-badge";
 }
 

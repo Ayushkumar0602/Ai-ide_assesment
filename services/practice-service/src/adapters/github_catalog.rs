@@ -18,10 +18,13 @@ pub const DEFAULT_CHALLENGES_REPO_URL: &str =
     "https://github.com/Anirudhpahwa/ai-assisted-oa-practice.git";
 pub const DEFAULT_SOLUTIONS_REPO_URL: &str =
     "https://github.com/Anirudhpahwa/ai-assisted-oa-practice-solutions.git";
+pub const DEFAULT_INTERVIEW_PREP_REPO_URL: &str =
+    "https://github.com/amigoscode/interview-prep.git";
 
 pub struct GitHubPracticeCatalogAdapter {
     challenges_repo_url: String,
     solutions_repo_url: String,
+    interview_prep_repo_url: String,
     cache_root: PathBuf,
 }
 
@@ -41,9 +44,14 @@ impl GitHubPracticeCatalogAdapter {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_SOLUTIONS_REPO_URL.to_string());
+        let interview_prep_repo_url = std::env::var("PRACTICE_INTERVIEW_PREP_REPO")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_INTERVIEW_PREP_REPO_URL.to_string());
         Self {
             challenges_repo_url,
             solutions_repo_url,
+            interview_prep_repo_url,
             cache_root,
         }
     }
@@ -56,12 +64,25 @@ impl GitHubPracticeCatalogAdapter {
         self.cache_root.join("solutions")
     }
 
+    fn interview_prep_dir(&self) -> PathBuf {
+        self.cache_root.join("interview-prep")
+    }
+
+    fn prepared_dir(&self) -> PathBuf {
+        self.cache_root.join("prepared")
+    }
+
     fn ensure_cloned_blocking(&self) -> Result<(), PracticeServiceError> {
         fs::create_dir_all(&self.cache_root).map_err(|e| {
             PracticeServiceError::Storage(format!("failed creating practice cache dir: {e}"))
         })?;
         sync_git_repo(&self.challenges_repo_url, &self.challenges_dir())?;
         sync_git_repo(&self.solutions_repo_url, &self.solutions_dir())?;
+        if let Err(err) = sync_git_repo(&self.interview_prep_repo_url, &self.interview_prep_dir()) {
+            tracing::warn!(error = %err, "failed syncing interview-prep repo; keeping existing cache");
+        } else {
+            fetch_interview_prep_solution_branches(&self.interview_prep_dir());
+        }
         Ok(())
     }
 }
@@ -74,6 +95,9 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
         let challenges_url = self.challenges_repo_url.clone();
         let challenges_dir = self.challenges_dir();
         let solutions_dir = self.solutions_dir();
+        let interview_url = self.interview_prep_repo_url.clone();
+        let interview_dir = self.interview_prep_dir();
+        let prepared_dir = self.prepared_dir();
         let cache_root = self.cache_root.clone();
         let solutions_url = self.solutions_repo_url.clone();
 
@@ -99,7 +123,7 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
                 .collect();
             entries.sort();
 
-            let mut out = Vec::with_capacity(entries.len());
+            let mut out = Vec::with_capacity(entries.len() + 7);
             for mock_dir in entries {
                 let Some(slug) = mock_dir
                     .file_name()
@@ -139,6 +163,20 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
                     zip_bytes,
                 });
             }
+
+            if let Err(err) = sync_git_repo(&interview_url, &interview_dir) {
+                tracing::warn!(error = %err, "skipping interview-prep sync failure");
+            } else {
+                fetch_interview_prep_solution_branches(&interview_dir);
+            }
+            if interview_dir.is_dir() {
+                out.extend(build_interview_prep_challenges(
+                    &interview_dir,
+                    &prepared_dir,
+                    &interview_url,
+                )?);
+            }
+
             Ok(out)
         })
         .await
@@ -147,35 +185,56 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
 
     async fn package_challenge_zip(&self, slug: &str) -> Result<Vec<u8>, PracticeServiceError> {
         let dir = self.challenges_dir().join(slug);
-        if !dir.is_dir() {
-            let challenges_url = self.challenges_repo_url.clone();
-            let solutions_url = self.solutions_repo_url.clone();
-            let cache_root = self.cache_root.clone();
-            let cdir = self.challenges_dir();
-            let sdir = self.solutions_dir();
-            let slug_owned = slug.to_string();
-            return tokio::task::spawn_blocking(move || {
-                fs::create_dir_all(&cache_root).map_err(|e| {
-                    PracticeServiceError::Storage(format!("failed creating practice cache: {e}"))
-                })?;
-                sync_git_repo(&challenges_url, &cdir)?;
-                sync_git_repo(&solutions_url, &sdir)?;
-                let target = cdir.join(&slug_owned);
-                if !target.is_dir() {
-                    return Err(PracticeServiceError::Upstream(format!(
-                        "challenge directory '{slug_owned}' not found in repository"
-                    )));
-                }
-                zip_directory(&target)
-            })
-            .await
-            .map_err(|e| PracticeServiceError::Storage(format!("zip task failed: {e}")))?;
+        if dir.is_dir() {
+            let _ = self.ensure_cloned_blocking();
+            return tokio::task::spawn_blocking(move || zip_directory(&dir))
+                .await
+                .map_err(|e| PracticeServiceError::Storage(format!("zip worker failed: {e}")))?;
+        }
+        let prepared = self.prepared_dir().join(slug);
+        if prepared.is_dir() {
+            return tokio::task::spawn_blocking(move || zip_directory(&prepared))
+                .await
+                .map_err(|e| PracticeServiceError::Storage(format!("zip worker failed: {e}")))?;
         }
 
-        let _ = self.ensure_cloned_blocking();
-        tokio::task::spawn_blocking(move || zip_directory(&dir))
-            .await
-            .map_err(|e| PracticeServiceError::Storage(format!("zip worker failed: {e}")))?
+        let challenges_url = self.challenges_repo_url.clone();
+        let solutions_url = self.solutions_repo_url.clone();
+        let interview_url = self.interview_prep_repo_url.clone();
+        let cache_root = self.cache_root.clone();
+        let cdir = self.challenges_dir();
+        let sdir = self.solutions_dir();
+        let idir = self.interview_prep_dir();
+        let pdir = self.prepared_dir();
+        let slug_owned = slug.to_string();
+        tokio::task::spawn_blocking(move || {
+            fs::create_dir_all(&cache_root).map_err(|e| {
+                PracticeServiceError::Storage(format!("failed creating practice cache: {e}"))
+            })?;
+            sync_git_repo(&challenges_url, &cdir)?;
+            sync_git_repo(&solutions_url, &sdir)?;
+            let target = cdir.join(&slug_owned);
+            if target.is_dir() {
+                return zip_directory(&target);
+            }
+            if let Err(err) = sync_git_repo(&interview_url, &idir) {
+                tracing::warn!(error = %err, "interview-prep sync failed during zip lookup");
+            } else {
+                fetch_interview_prep_solution_branches(&idir);
+            }
+            if idir.is_dir() {
+                let _ = build_interview_prep_challenges(&idir, &pdir, &interview_url)?;
+            }
+            let prep_target = pdir.join(&slug_owned);
+            if prep_target.is_dir() {
+                return zip_directory(&prep_target);
+            }
+            Err(PracticeServiceError::Upstream(format!(
+                "challenge directory '{slug_owned}' not found in repository"
+            )))
+        })
+        .await
+        .map_err(|e| PracticeServiceError::Storage(format!("zip task failed: {e}")))?
     }
 }
 
@@ -262,7 +321,14 @@ fn parse_readme_title_and_summary(slug: &str, readme: &str) -> (String, String) 
 
 fn detect_stack(dir: &Path) -> String {
     if dir.join("pom.xml").exists() || dir.join("mvnw").exists() {
-        "Spring Boot".to_string()
+        let pom = fs::read_to_string(dir.join("pom.xml"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if pom.contains("spring-boot") || pom.contains("spring-web") || pom.contains("javalin") {
+            "Spring Boot".to_string()
+        } else {
+            "Java 21".to_string()
+        }
     } else if dir.join("test.sh").exists() {
         "C++".to_string()
     } else if dir.join("requirements.txt").exists() || dir.join("pytest.ini").exists() {
@@ -300,8 +366,11 @@ fn estimate_test_count(dir: &Path, stack: &str) -> u32 {
                 "Django" if name.starts_with("test") && name.ends_with(".py") => {
                     count += u32::try_from(text.matches("def test_").count()).unwrap_or(0);
                 }
-                "Spring Boot" if name.ends_with(".java") && name.contains("Test") => {
-                    count += u32::try_from(text.matches("@Test").count()).unwrap_or(0);
+                "Spring Boot" | "Java 21" if name.ends_with(".java") && name.contains("Test") => {
+                    count += u32::try_from(
+                        text.matches("@Test").count() + text.matches("@ParameterizedTest").count(),
+                    )
+                    .unwrap_or(0);
                 }
                 "Node.js" if name.contains(".test.") => {
                     count += u32::try_from(text.matches("test(").count()).unwrap_or(0);
@@ -370,4 +439,447 @@ fn write_dir_recursive(
             .map_err(|e| PracticeServiceError::Storage(format!("zip write failed: {e}")))?;
     }
     Ok(())
+}
+
+fn fetch_interview_prep_solution_branches(repo_dir: &Path) {
+    let _ = Command::new("git")
+        .args([
+            "-C",
+            &repo_dir.to_string_lossy(),
+            "fetch",
+            "--depth",
+            "1",
+            "origin",
+            "solutions/fix-the-service:refs/remotes/origin/solutions/fix-the-service",
+            "solutions/tenancy-application:refs/remotes/origin/solutions/tenancy-application",
+            "solutions/karat-drills:refs/remotes/origin/solutions/karat-drills",
+        ])
+        .output();
+}
+
+struct KaratPackSpec<'a> {
+    slug: &'a str,
+    title: &'a str,
+    summary: &'a str,
+    drills: &'a [&'a str],
+    duration_minutes: u32,
+}
+
+const KARAT_PACKS: &[KaratPackSpec<'_>] = &[
+    KaratPackSpec {
+        slug: "java-karat-01-core",
+        title: "Java 21 Karat I: Access, Banking & Licenses",
+        summary: "Four real Karat backend drills (`access`, `bank`, `licenses`, `payments`): fix precision, balance accounting, rank checks, and license allocation bugs, then implement Part 2 methods.",
+        drills: &["access", "bank", "licenses", "payments"],
+        duration_minutes: 60,
+    },
+    KaratPackSpec {
+        slug: "java-karat-02-ops",
+        title: "Java 21 Karat II: Clinic, Devices, Equipment & Gym",
+        summary: "Four stateful backend drills (`clinic`, `devices`, `equipment`, `gym`): repair conversion rates, appointment filtering, slot collisions, and state transition validation.",
+        drills: &["clinic", "devices", "equipment", "gym"],
+        duration_minutes: 60,
+    },
+    KaratPackSpec {
+        slug: "java-karat-03-platforms",
+        title: "Java 21 Karat III: Alerts, Delivery, Games & Music",
+        summary: "Four backend domain drills (`alerts`, `fooddelivery`, `games`, `music`): fix alert predicates, order lifecycle statuses, match scoring, and unique playback statistics.",
+        drills: &["alerts", "fooddelivery", "games", "music"],
+        duration_minutes: 50,
+    },
+    KaratPackSpec {
+        slug: "java-karat-04-data",
+        title: "Java 21 Karat IV: Compute, CRM & Stock Ledger",
+        summary: "Four data-intensive backend drills (`compute`, `crm`, `stockledger`, `stocks`): fix empty-stream guards, timestamp staleness, deduplication, and capacity tracking bugs.",
+        drills: &["compute", "crm", "stockledger", "stocks"],
+        duration_minutes: 60,
+    },
+    KaratPackSpec {
+        slug: "java-karat-05-messaging",
+        title: "Java 21 Karat V: Notifications, Snippets & Sync Queue",
+        summary: "Three backend reliability drills (`notifications`, `snippets`, `syncqueue`): resolve stream mapping bugs, comparator/record edge cases, and async sync queue ordering.",
+        drills: &["notifications", "snippets", "syncqueue"],
+        duration_minutes: 45,
+    },
+];
+
+fn build_interview_prep_challenges(
+    interview_dir: &Path,
+    prepared_dir: &Path,
+    source_repo_url: &str,
+) -> Result<Vec<LoadedChallengePackage>, PracticeServiceError> {
+    fs::create_dir_all(prepared_dir)
+        .map_err(|e| PracticeServiceError::Storage(format!("failed creating prepared dir: {e}")))?;
+    let mut packages = Vec::new();
+    let default_rules = "You are assisting a candidate on a timed Java 21 + Maven assessment.\n\
+        - Read the README, specs, and failing tests before suggesting fixes.\n\
+        - Keep edits clean and localized under `src/main/java`.\n\
+        - Do not edit files under `src/test/java` or `pom.xml` (locked grading assets).\n\
+        - Verify fixes with `run_public_tests` (`mvn test`).\n";
+
+    // 1. java-fix-the-service
+    let fix_src = interview_dir.join("java/fix-the-service");
+    if fix_src.is_dir() {
+        let dest = prepared_dir.join("java-fix-the-service");
+        prepare_clean_java_dir(&fix_src, &dest)?;
+        let readme = prepend_java_runtime_banner(
+            "Java 21: Fix the Delivery Service (Glovo Round)",
+            &fs::read_to_string(dest.join("README.md")).unwrap_or_default(),
+        );
+        fs::write(dest.join("README.md"), &readme).map_err(|e| {
+            PracticeServiceError::Storage(format!("write fix-the-service README: {e}"))
+        })?;
+        fs::write(dest.join("AI_ASSISTANT_RULES.md"), default_rules).map_err(|e| {
+            PracticeServiceError::Storage(format!("write fix-the-service rules: {e}"))
+        })?;
+        let sol = extract_git_branch_solution(
+            interview_dir,
+            "origin/solutions/fix-the-service",
+            "java/fix-the-service/src/main",
+        );
+        packages.push(LoadedChallengePackage {
+            descriptor: ChallengeDescriptor {
+                slug: "java-fix-the-service".to_string(),
+                title: "Java 21: Delivery Fee Service Bugfix (Glovo)".to_string(),
+                domain_summary: "Fix 4 intentional pricing, rounding, peak-window, and discount bugs in DeliveryFeeService (Java 21 + JUnit 5, unit tests only — no preview needed).".to_string(),
+                stack: "Java 21".to_string(),
+                test_count: estimate_test_count(&dest, "Java 21"),
+                duration_minutes: 45,
+                source_repo: source_repo_url.to_string(),
+                readme_markdown: readme,
+                ai_rules_markdown: default_rules.to_string(),
+                solution_markdown: sol,
+                control_plane_assessment_id: None,
+                control_plane_version_id: None,
+                repo_digest: String::new(),
+                synced_at: Utc::now(),
+            },
+            zip_bytes: zip_directory(&dest)?,
+        });
+    }
+
+    // 2. java-tenancy-application
+    let ten_src = interview_dir.join("java/tenancy-application");
+    if ten_src.is_dir() {
+        let dest = prepared_dir.join("java-tenancy-application");
+        prepare_clean_java_dir(&ten_src, &dest)?;
+        let readme = prepend_java_runtime_banner(
+            "Java 21: UK Lettings Tenancy Application Workflow",
+            &fs::read_to_string(dest.join("README.md")).unwrap_or_default(),
+        );
+        fs::write(dest.join("README.md"), &readme)
+            .map_err(|e| PracticeServiceError::Storage(format!("write tenancy README: {e}")))?;
+        fs::write(dest.join("AI_ASSISTANT_RULES.md"), default_rules)
+            .map_err(|e| PracticeServiceError::Storage(format!("write tenancy rules: {e}")))?;
+        let sol_doc = git_show_file(
+            interview_dir,
+            "origin/solutions/tenancy-application:java/tenancy-application/SOLUTION.md",
+        );
+        let sol_diff = extract_git_branch_solution(
+            interview_dir,
+            "origin/solutions/tenancy-application",
+            "java/tenancy-application/src/main",
+        );
+        let solution = if sol_doc.is_empty() {
+            sol_diff
+        } else {
+            format!("{sol_doc}\n\n---\n\n{sol_diff}")
+        };
+        packages.push(LoadedChallengePackage {
+            descriptor: ChallengeDescriptor {
+                slug: "java-tenancy-application".to_string(),
+                title: "Java 21: Tenancy Application Domain & State Machine".to_string(),
+                domain_summary: "UK lettings workflow exercise: fix 4 failing validation tests (date bounds, duplicate/invalid email, age), repair transition logic, and pass all 22 JUnit 5 tests.".to_string(),
+                stack: "Java 21".to_string(),
+                test_count: estimate_test_count(&dest, "Java 21"),
+                duration_minutes: 90,
+                source_repo: source_repo_url.to_string(),
+                readme_markdown: readme,
+                ai_rules_markdown: default_rules.to_string(),
+                solution_markdown: solution,
+                control_plane_assessment_id: None,
+                control_plane_version_id: None,
+                repo_digest: String::new(),
+                synced_at: Utc::now(),
+            },
+            zip_bytes: zip_directory(&dest)?,
+        });
+    }
+
+    // 3. Five focused Karat Backend Java 21 packs (from java/karat-drills)
+    let karat_src = interview_dir.join("java/karat-drills");
+    if karat_src.is_dir() && karat_src.join("pom.xml").is_file() {
+        let tasks_md = fs::read_to_string(karat_src.join("INTERVIEW_TASKS.md")).unwrap_or_default();
+        for spec in KARAT_PACKS {
+            let dest = prepared_dir.join(spec.slug);
+            if dest.exists() {
+                let _ = fs::remove_dir_all(&dest);
+            }
+            fs::create_dir_all(&dest).map_err(|e| {
+                PracticeServiceError::Storage(format!("create karat pack dir failed: {e}"))
+            })?;
+            fs::copy(karat_src.join("pom.xml"), dest.join("pom.xml")).map_err(|e| {
+                PracticeServiceError::Storage(format!("copy karat pom.xml failed: {e}"))
+            })?;
+            for drill in spec.drills {
+                let main_src = karat_src
+                    .join("src/main/java/com/amigoscode/karat")
+                    .join(drill);
+                let main_dst = dest.join("src/main/java/com/amigoscode/karat").join(drill);
+                if main_src.is_dir() {
+                    copy_dir_all(&main_src, &main_dst)?;
+                }
+                let test_src = karat_src
+                    .join("src/test/java/com/amigoscode/karat")
+                    .join(drill);
+                let test_dst = dest.join("src/test/java/com/amigoscode/karat").join(drill);
+                if test_src.is_dir() {
+                    copy_dir_all(&test_src, &test_dst)?;
+                    strip_disabled_in_dir(&test_dst)?;
+                }
+            }
+            let drill_list = spec
+                .drills
+                .iter()
+                .map(|d| format!("- `src/main/java/com/amigoscode/karat/{d}/` (tests under `src/test/java/com/amigoscode/karat/{d}/`)"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let spec_excerpt = extract_karat_tasks_for_drills(&tasks_md, spec.drills);
+            let readme = format!(
+                "# {}\n\n\
+                 **Runtime:** Java 21 + Maven (`mvn test`) • **Preview:** Not required (unit-test backend suite)\n\n\
+                 {}\n\n\
+                 ## Packages Included\n\n{}\n\n\
+                 ## Goal\n\n\
+                 1. Run tests (`Run Tests` button or `mvn test` in Terminal) — Part 1 tests fail due to planted bugs, and Part 2 tests fail where stub methods throw `UnsupportedOperationException`.\n\
+                 2. Read each service Javadoc & test file, fix Part 1 bugs, and implement the Part 2 methods cleanly under `src/main/java`.\n\
+                 3. Do not modify files under `src/test/java` or `pom.xml`.\n\n\
+                 {}",
+                spec.title, spec.summary, drill_list, spec_excerpt
+            );
+            fs::write(dest.join("README.md"), &readme).map_err(|e| {
+                PracticeServiceError::Storage(format!("write karat README failed: {e}"))
+            })?;
+            fs::write(dest.join("AI_ASSISTANT_RULES.md"), default_rules).map_err(|e| {
+                PracticeServiceError::Storage(format!("write karat rules failed: {e}"))
+            })?;
+
+            let mut sol_sections = Vec::new();
+            for drill in spec.drills {
+                let prefix =
+                    format!("java/karat-drills/src/main/java/com/amigoscode/karat/{drill}");
+                let diff = extract_git_branch_solution(
+                    interview_dir,
+                    "origin/solutions/karat-drills",
+                    &prefix,
+                );
+                if !diff.is_empty() {
+                    sol_sections.push(format!("### Drill: `{drill}`\n\n{diff}"));
+                }
+            }
+            packages.push(LoadedChallengePackage {
+                descriptor: ChallengeDescriptor {
+                    slug: spec.slug.to_string(),
+                    title: spec.title.to_string(),
+                    domain_summary: spec.summary.to_string(),
+                    stack: "Java 21".to_string(),
+                    test_count: estimate_test_count(&dest, "Java 21"),
+                    duration_minutes: spec.duration_minutes,
+                    source_repo: source_repo_url.to_string(),
+                    readme_markdown: readme,
+                    ai_rules_markdown: default_rules.to_string(),
+                    solution_markdown: sol_sections.join("\n\n"),
+                    control_plane_assessment_id: None,
+                    control_plane_version_id: None,
+                    repo_digest: String::new(),
+                    synced_at: Utc::now(),
+                },
+                zip_bytes: zip_directory(&dest)?,
+            });
+        }
+    }
+
+    Ok(packages)
+}
+
+fn prepare_clean_java_dir(src: &Path, dest: &Path) -> Result<(), PracticeServiceError> {
+    if dest.exists() {
+        let _ = fs::remove_dir_all(dest);
+    }
+    copy_dir_all(src, dest)?;
+    for rel in [".mvn", "mvnw", "mvnw.cmd", "SOLUTION.md"] {
+        let p = dest.join(rel);
+        if p.is_dir() {
+            let _ = fs::remove_dir_all(p);
+        } else if p.is_file() {
+            let _ = fs::remove_file(p);
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), PracticeServiceError> {
+    fs::create_dir_all(dst).map_err(|e| {
+        PracticeServiceError::Storage(format!("mkdir {} failed: {e}", dst.display()))
+    })?;
+    let entries = fs::read_dir(src).map_err(|e| {
+        PracticeServiceError::Storage(format!("readdir {} failed: {e}", src.display()))
+    })?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if matches!(name, ".git" | "target" | ".DS_Store") {
+            continue;
+        }
+        let target = dst.join(name);
+        if p.is_dir() {
+            copy_dir_all(&p, &target)?;
+        } else {
+            fs::copy(&p, &target).map_err(|e| {
+                PracticeServiceError::Storage(format!("copy {} failed: {e}", p.display()))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn strip_disabled_annotations(src: &str) -> String {
+    src.lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("@Disabled")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+fn strip_disabled_in_dir(dir: &Path) -> Result<(), PracticeServiceError> {
+    let entries = fs::read_dir(dir).map_err(|e| {
+        PracticeServiceError::Storage(format!("readdir {} failed: {e}", dir.display()))
+    })?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            strip_disabled_in_dir(&p)?;
+        } else if p.extension().and_then(|e| e.to_str()) == Some("java") {
+            let content = fs::read_to_string(&p).map_err(|e| {
+                PracticeServiceError::Storage(format!("read {} failed: {e}", p.display()))
+            })?;
+            let cleaned = strip_disabled_annotations(&content);
+            fs::write(&p, cleaned).map_err(|e| {
+                PracticeServiceError::Storage(format!("write {} failed: {e}", p.display()))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn prepend_java_runtime_banner(title: &str, readme: &str) -> String {
+    format!(
+        "> **Platform Runtime:** Java 21 + Maven (`mvn test`) • **Preview Mode:** Not required (unit-test assessment)\n\n# {title}\n\n{readme}"
+    )
+}
+
+fn extract_karat_tasks_for_drills(tasks_md: &str, drills: &[&str]) -> String {
+    if tasks_md.trim().is_empty() {
+        return String::new();
+    }
+    let mut sections = Vec::new();
+    let mut keep = false;
+    let mut cur = String::new();
+    for line in tasks_md.lines() {
+        if line.starts_with("## ") {
+            if keep && !cur.trim().is_empty() {
+                sections.push(cur.trim().to_string());
+            }
+            cur.clear();
+            let lower = line.to_ascii_lowercase();
+            keep = drills
+                .iter()
+                .any(|d| lower.contains(&format!("`{d}`")) || lower.contains(d));
+        }
+        if keep {
+            cur.push_str(line);
+            cur.push('\n');
+        }
+    }
+    if keep && !cur.trim().is_empty() {
+        sections.push(cur.trim().to_string());
+    }
+    if sections.is_empty() {
+        String::new()
+    } else {
+        format!("## Specifications\n\n{}", sections.join("\n\n"))
+    }
+}
+
+fn git_show_file(repo_dir: &Path, rev_path: &str) -> String {
+    Command::new("git")
+        .args(["-C", &repo_dir.to_string_lossy(), "show", rev_path])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+fn extract_git_branch_solution(repo_dir: &Path, branch: &str, path_prefix: &str) -> String {
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &repo_dir.to_string_lossy(),
+            "diff",
+            &format!("HEAD..{branch}"),
+            "--",
+            path_prefix,
+        ])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let diff = String::from_utf8_lossy(&o.stdout);
+            if diff.trim().is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "```diff\n{}\n```",
+                    diff.chars().take(12_000).collect::<String>()
+                )
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_stack, strip_disabled_annotations};
+    use std::fs;
+    use uuid::Uuid;
+
+    #[test]
+    fn strips_disabled_annotations_and_distinguishes_plain_java21_from_spring() {
+        let src = "@Disabled(\"part 1\")\nclass FooTest {\n    @Test\n    void ok() {}\n    @Disabled(\"part 2\")\n    @Test\n    void p2() {}\n}\n";
+        let out = strip_disabled_annotations(src);
+        assert!(!out.contains("@Disabled"));
+        assert_eq!(out.matches("@Test").count(), 2);
+
+        let root = std::env::temp_dir().join(format!("stack-detect-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("pom.xml"),
+            "<project><properties><maven.compiler.release>21</maven.compiler.release></properties></project>",
+        )
+        .unwrap();
+        assert_eq!(detect_stack(&root), "Java 21");
+        fs::write(
+            root.join("pom.xml"),
+            "<project><dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>",
+        )
+        .unwrap();
+        assert_eq!(detect_stack(&root), "Spring Boot");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

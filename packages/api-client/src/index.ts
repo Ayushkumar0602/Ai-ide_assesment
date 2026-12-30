@@ -96,6 +96,7 @@ export interface WorkspaceRuntimeInfo {
   container_running: boolean;
   terminal_active?: boolean;
   preview_active?: boolean;
+  preview_supported?: boolean;
   hidden_test_count?: number;
   architecture_mode?: string;
   assessment_title?: string | null;

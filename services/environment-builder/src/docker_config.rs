@@ -289,7 +289,13 @@ pub fn build_docker_plan(
             .iter()
             .any(|r| r.name == "java" && r.version == "21")
             || get_file("pom.xml")
-                .map(|b| String::from_utf8_lossy(&b).contains("<java.version>21"))
+                .map(|b| {
+                    let s = String::from_utf8_lossy(&b);
+                    s.contains("<java.version>21")
+                        || s.contains("<maven.compiler.source>21")
+                        || s.contains("<maven.compiler.target>21")
+                        || s.contains("<maven.compiler.release>21")
+                })
                 .unwrap_or(false);
         let (stack_kind, img_tmpl) = if java21 {
             (DockerStackKind::Java21Maven, cfg.java21_base_image.as_str())
@@ -311,7 +317,7 @@ pub fn build_docker_plan(
                  WORKDIR /workspace\n\
                  COPY pom.xml /opt/deps/pom.xml\n\
                  RUN mkdir -p /opt/m2 \\\n\
-                     && mvn -B -f /opt/deps/pom.xml -Dmaven.repo.local=/opt/m2 dependency:go-offline || true \\\n\
+                     && mvn -B -f /opt/deps/pom.xml -Dmaven.repo.local=/opt/m2 dependency:go-offline dependency:resolve-plugins test -DfailIfNoTests=false || true \\\n\
                      && chmod -R a+rX /opt/m2\n"
             )
         } else {

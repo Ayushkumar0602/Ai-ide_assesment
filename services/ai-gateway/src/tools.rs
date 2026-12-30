@@ -367,6 +367,7 @@ pub(crate) struct AgentLoopState {
     pub(crate) seen_calls: HashMap<String, u32>,
     pub(crate) tests_dirty: bool,
     pub(crate) last_test_exit: Option<i32>,
+    pub(crate) last_test_summary: Option<String>,
     pub(crate) verified_nudge_sent: bool,
     pub(crate) stalled_turns: u32,
     pub(crate) total_prompt_tokens: u32,
@@ -383,6 +384,7 @@ impl AgentLoopState {
             seen_calls: HashMap::new(),
             tests_dirty: true,
             last_test_exit: None,
+            last_test_summary: None,
             verified_nudge_sent: false,
             stalled_turns: 0,
             total_prompt_tokens: 0,
@@ -680,6 +682,7 @@ pub(crate) async fn dispatch_agent_tool(
                         state.last_test_exit = Some(code);
                         turn_made_progress = true;
                         let compact = compact_test_output(&out, 4500);
+                        state.last_test_summary = Some(compact_test_output(&out, 420));
                         let ui_detail = compact_test_output(&out, 1800);
                         let status_label = if code == 0 {
                             "ALL_TESTS_PASSED"
@@ -1626,7 +1629,7 @@ async fn dispatch_read_files_batch(
             plans.push(BatchItemPlan::Ready(serde_json::json!({
                 "path": p,
                 "already_read": true,
-                "note": "Lines already in context above and unchanged."
+                "note": "Already read in this turn and unchanged — do NOT re-read; call edit_file, search_code, or run_public_tests next."
             })));
         } else {
             local_seen
