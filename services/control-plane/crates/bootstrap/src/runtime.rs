@@ -3712,7 +3712,8 @@ fn build_container_test_shell_cmd(ws_dir: &Path) -> String {
             .map(|s| s.contains("\"jest\""))
             .unwrap_or(false);
     if is_jest {
-        return "/opt/deps/node_modules/.bin/jest".to_string();
+        return "NODE_ENV=test /opt/deps/node_modules/.bin/jest --runInBand --forceExit"
+            .to_string();
     }
     let test_files = discover_public_test_files(ws_dir);
     if !test_files.is_empty() {

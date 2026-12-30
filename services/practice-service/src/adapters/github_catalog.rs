@@ -1053,6 +1053,11 @@ fn build_taskflow_challenge(
     })?;
     if let Some(obj) = pkg_val.as_object_mut() {
         obj.remove("jest");
+        obj.insert("name".to_string(), serde_json::json!("taskflow-workspace"));
+        obj.insert(
+            "name".to_string(),
+            serde_json::json!("taskflow-workspace"),
+        );
         obj.insert("main".to_string(), serde_json::json!("server.js"));
         obj.insert(
             "scripts".to_string(),
