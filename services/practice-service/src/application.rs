@@ -7,7 +7,7 @@ use crate::{
     domain::{
         AttemptAnalysisReport, AttemptStatus, ChallengeDescriptor, LearnerAnalyticsSummary,
         PracticeAiCoachReview, PracticeAiMode, PracticeAttempt, PracticeChallengeCatalogItem,
-        PracticeDomainError, build_learner_summary, compute_attempt_metrics,
+        PracticeDomainError, build_learner_summary, classify_challenge, compute_attempt_metrics,
     },
     ports::{
         AssessmentIdeEnginePort, ChallengeCatalogPort, PostTestCoachPort, PracticeAttemptStorePort,
@@ -80,11 +80,19 @@ impl PracticeService {
                     })
                     .max();
                 let latest_status = mine.first().map(|a| a.status.as_str().to_string());
+                let cls = classify_challenge(&c);
                 PracticeChallengeCatalogItem {
                     slug: c.slug,
                     title: c.title,
                     domain_summary: c.domain_summary,
                     stack: c.stack,
+                    category: cls.category,
+                    difficulty: cls.difficulty,
+                    preview_supported: cls.preview_supported,
+                    has_hidden_tests: cls.has_hidden_tests,
+                    hidden_test_count: cls.hidden_test_count,
+                    source_collection: cls.source_collection,
+                    solve_guidance: cls.solve_guidance,
                     test_count: c.test_count,
                     duration_minutes: c.duration_minutes,
                     published_ready: c.control_plane_assessment_id.is_some(),

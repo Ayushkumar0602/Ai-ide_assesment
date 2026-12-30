@@ -105,12 +105,198 @@ pub struct PracticeChallengeCatalogItem {
     pub title: String,
     pub domain_summary: String,
     pub stack: String,
+    pub category: String,
+    pub difficulty: String,
+    pub preview_supported: bool,
+    pub has_hidden_tests: bool,
+    pub hidden_test_count: u32,
+    pub source_collection: String,
+    pub solve_guidance: String,
     pub test_count: u32,
     pub duration_minutes: u32,
     pub published_ready: bool,
     pub attempts_count: u32,
     pub best_score_pct: Option<u32>,
     pub latest_status: Option<String>,
+}
+
+pub struct ChallengeClassification {
+    pub category: String,
+    pub difficulty: String,
+    pub preview_supported: bool,
+    pub has_hidden_tests: bool,
+    pub hidden_test_count: u32,
+    pub source_collection: String,
+    pub solve_guidance: String,
+}
+
+#[must_use]
+pub fn classify_challenge(c: &ChallengeDescriptor) -> ChallengeClassification {
+    let readme_lower = c.readme_markdown.to_ascii_lowercase();
+    let hidden_count = parse_hidden_count_marker(&c.readme_markdown)
+        .unwrap_or_else(|| if c.slug.starts_with("mock-") { 4 } else { 0 });
+    let has_hidden = hidden_count > 0 || readme_lower.contains("hidden test");
+
+    if c.slug.starts_with("python-bugbash-") {
+        let diff = if readme_lower.contains("**difficulty:** easy") {
+            "Easy"
+        } else if readme_lower.contains("**difficulty:** hard") {
+            "Hard"
+        } else {
+            "Medium"
+        };
+        return ChallengeClassification {
+            category: "Python Bug-Bash + Hidden Grading".to_string(),
+            difficulty: diff.to_string(),
+            preview_supported: false,
+            has_hidden_tests: true,
+            hidden_test_count: hidden_count.max(2),
+            source_collection: "Bug-Bash Exercises (technoadnan)".to_string(),
+            solve_guidance: format!(
+                "Pure Python + pytest ({} public + {} hidden on Submit). No Live Preview needed.",
+                c.test_count,
+                hidden_count.max(2)
+            ),
+        };
+    }
+
+    if c.slug.starts_with("python-prolly-") {
+        let preview = readme_lower.contains("live http flask api preview supported");
+        let diff = if c.duration_minutes >= 60 {
+            "Hard"
+        } else {
+            "Medium"
+        };
+        return ChallengeClassification {
+            category: if preview {
+                "Web Apps & APIs (Live Preview)".to_string()
+            } else {
+                "Systems, Concurrency & State".to_string()
+            },
+            difficulty: diff.to_string(),
+            preview_supported: preview,
+            has_hidden_tests: false,
+            hidden_test_count: 0,
+            source_collection: "Illegal Prolly (LeetCode Projects)".to_string(),
+            solve_guidance: if preview {
+                "Flask REST API with Live Preview + pytest suite (API & persistence bugs)."
+                    .to_string()
+            } else {
+                "Pure Python systems/concurrency debugging (rate limiter, memory budget, security). No preview needed."
+                    .to_string()
+            },
+        };
+    }
+
+    if c.slug == "node-taskflow-mongo" {
+        return ChallengeClassification {
+            category: "Web Apps & APIs (Live Preview)".to_string(),
+            difficulty: "Medium".to_string(),
+            preview_supported: true,
+            has_hidden_tests: false,
+            hidden_test_count: 0,
+            source_collection: "TaskFlow (Node + MongoDB)".to_string(),
+            solve_guidance:
+                "Node.js + Express + MongoMemoryServer (`jest`) with `/api/health` Live Preview."
+                    .to_string(),
+        };
+    }
+
+    if c.slug == "python-bananagram-pricing" {
+        return ChallengeClassification {
+            category: "Systems, Concurrency & State".to_string(),
+            difficulty: "Medium".to_string(),
+            preview_supported: false,
+            has_hidden_tests: false,
+            hidden_test_count: 0,
+            source_collection: "Bananagram Pricing (FastAPI)".to_string(),
+            solve_guidance:
+                "FastAPI + SQLAlchemy pricing service bug (`pytest` unit suite, no Live Preview)."
+                    .to_string(),
+        };
+    }
+
+    if c.slug.starts_with("django-") {
+        return ChallengeClassification {
+            category: "Web Apps & APIs (Live Preview)".to_string(),
+            difficulty: "Medium".to_string(),
+            preview_supported: true,
+            has_hidden_tests: false,
+            hidden_test_count: 0,
+            source_collection: "AI Interview (Django DRF)".to_string(),
+            solve_guidance:
+                "Full Django REST backend (`manage.py runserver`) with Live Preview + pytest."
+                    .to_string(),
+        };
+    }
+
+    if c.slug.starts_with("java-") {
+        let preview = c.stack.to_ascii_lowercase().contains("spring");
+        let diff = if c.slug.contains("03-") || c.duration_minutes >= 60 {
+            "Hard"
+        } else {
+            "Medium"
+        };
+        return ChallengeClassification {
+            category: if preview {
+                "Web Apps & APIs (Live Preview)".to_string()
+            } else {
+                "Core Java OOP & C++".to_string()
+            },
+            difficulty: diff.to_string(),
+            preview_supported: preview,
+            has_hidden_tests: false,
+            hidden_test_count: 0,
+            source_collection: "Interview Prep (Java / Spring)".to_string(),
+            solve_guidance: if preview {
+                "Spring Boot REST API with Live Preview + Maven JUnit suite.".to_string()
+            } else {
+                "Core Java 21 OOP & design drills (Maven JUnit, no Live Preview).".to_string()
+            },
+        };
+    }
+
+    let is_cpp = c.stack.eq_ignore_ascii_case("C++");
+    let preview = !is_cpp && c.stack.to_ascii_lowercase().contains("node");
+    ChallengeClassification {
+        category: if preview {
+            "Web Apps & APIs (Live Preview)".to_string()
+        } else {
+            "Core Java OOP & C++".to_string()
+        },
+        difficulty: if c.duration_minutes >= 60 {
+            "Hard"
+        } else {
+            "Medium"
+        }
+        .to_string(),
+        preview_supported: preview,
+        has_hidden_tests: has_hidden,
+        hidden_test_count: hidden_count,
+        source_collection: "OA Full-Stack Mocks (Anirudh)".to_string(),
+        solve_guidance: if preview {
+            "Multi-layer Express/UI/DB assessment with Live Preview + hidden grading.".to_string()
+        } else {
+            "Low-level C++ concurrency & systems mock (`test.sh` runner, no preview).".to_string()
+        },
+    }
+}
+
+fn parse_hidden_count_marker(readme: &str) -> Option<u32> {
+    for line in readme.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(idx) = lower.find("hidden tests:") {
+            let tail = &lower[idx + "hidden tests:".len()..];
+            if let Some(num_str) = tail.split_whitespace().next()
+                && let Ok(n) = num_str
+                    .trim_matches(|c: char| !c.is_ascii_digit())
+                    .parse::<u32>()
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

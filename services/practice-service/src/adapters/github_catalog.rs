@@ -25,6 +25,7 @@ pub const DEFAULT_TASKFLOW_REPO_URL: &str =
     "https://github.com/kamlesh0928/interview-assignment.git";
 pub const DEFAULT_BANANAGRAM_REPO_URL: &str = "https://github.com/jmdann/bug-fix-interview.git";
 pub const DEFAULT_ILLEGAL_PROLLY_REPO_URL: &str = "https://github.com/AmanBanik/Illegal_prolly.git";
+pub const DEFAULT_BUGBASH_REPO_URL: &str = "https://github.com/technoadnan/project.git";
 
 pub struct GitHubPracticeCatalogAdapter {
     challenges_repo_url: String,
@@ -34,6 +35,7 @@ pub struct GitHubPracticeCatalogAdapter {
     taskflow_repo_url: String,
     bananagram_repo_url: String,
     illegal_prolly_repo_url: String,
+    bugbash_repo_url: String,
     cache_root: PathBuf,
 }
 
@@ -73,6 +75,10 @@ impl GitHubPracticeCatalogAdapter {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_ILLEGAL_PROLLY_REPO_URL.to_string());
+        let bugbash_repo_url = std::env::var("PRACTICE_BUGBASH_REPO")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BUGBASH_REPO_URL.to_string());
         Self {
             challenges_repo_url,
             solutions_repo_url,
@@ -81,6 +87,7 @@ impl GitHubPracticeCatalogAdapter {
             taskflow_repo_url,
             bananagram_repo_url,
             illegal_prolly_repo_url,
+            bugbash_repo_url,
             cache_root,
         }
     }
@@ -113,6 +120,10 @@ impl GitHubPracticeCatalogAdapter {
         self.cache_root.join("illegal-prolly")
     }
 
+    fn bugbash_dir(&self) -> PathBuf {
+        self.cache_root.join("bug-bash-project")
+    }
+
     fn prepared_dir(&self) -> PathBuf {
         self.cache_root.join("prepared")
     }
@@ -140,6 +151,11 @@ impl GitHubPracticeCatalogAdapter {
         if let Err(err) = sync_git_repo(&self.illegal_prolly_repo_url, &self.illegal_prolly_dir()) {
             tracing::warn!(error = %err, "failed syncing Illegal_prolly repo; keeping existing cache");
         }
+        if let Err(err) =
+            sync_sparse_git_repo(&self.bugbash_repo_url, &self.bugbash_dir(), "bug-bash")
+        {
+            tracing::warn!(error = %err, "failed syncing Bug-Bash repo; keeping existing cache");
+        }
         Ok(())
     }
 }
@@ -162,6 +178,8 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
         let bananagram_dir = self.bananagram_dir();
         let illegal_prolly_url = self.illegal_prolly_repo_url.clone();
         let illegal_prolly_dir = self.illegal_prolly_dir();
+        let bugbash_url = self.bugbash_repo_url.clone();
+        let bugbash_dir = self.bugbash_dir();
         let prepared_dir = self.prepared_dir();
         let cache_root = self.cache_root.clone();
         let solutions_url = self.solutions_repo_url.clone();
@@ -284,6 +302,17 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
                 )?);
             }
 
+            if let Err(err) = sync_sparse_git_repo(&bugbash_url, &bugbash_dir, "bug-bash") {
+                tracing::warn!(error = %err, "skipping Bug-Bash sync failure");
+            }
+            if bugbash_dir.join("bug-bash/exercises").is_dir() {
+                out.extend(build_bugbash_exercises(
+                    &bugbash_dir,
+                    &prepared_dir,
+                    &bugbash_url,
+                )?);
+            }
+
             Ok(out)
         })
         .await
@@ -312,6 +341,7 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
         let taskflow_url = self.taskflow_repo_url.clone();
         let bananagram_url = self.bananagram_repo_url.clone();
         let illegal_prolly_url = self.illegal_prolly_repo_url.clone();
+        let bugbash_url = self.bugbash_repo_url.clone();
         let cache_root = self.cache_root.clone();
         let cdir = self.challenges_dir();
         let sdir = self.solutions_dir();
@@ -320,6 +350,7 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
         let tdir = self.taskflow_dir();
         let bdir = self.bananagram_dir();
         let ipdir = self.illegal_prolly_dir();
+        let bbdir = self.bugbash_dir();
         let pdir = self.prepared_dir();
         let slug_owned = slug.to_string();
         tokio::task::spawn_blocking(move || {
@@ -364,6 +395,12 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
             if ipdir.is_dir() {
                 let _ = build_illegal_prolly_challenges(&ipdir, &pdir, &illegal_prolly_url)?;
             }
+            if let Err(err) = sync_sparse_git_repo(&bugbash_url, &bbdir, "bug-bash") {
+                tracing::warn!(error = %err, "Bug-Bash sync failed during zip lookup");
+            }
+            if bbdir.join("bug-bash/exercises").is_dir() {
+                let _ = build_bugbash_exercises(&bbdir, &pdir, &bugbash_url)?;
+            }
             let prep_target = pdir.join(&slug_owned);
             if prep_target.is_dir() {
                 return zip_directory(&prep_target);
@@ -402,6 +439,62 @@ fn sync_git_repo(repo_url: &str, dest: &Path) -> Result<(), PracticeServiceError
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(PracticeServiceError::Upstream(format!(
             "git clone '{repo_url}' failed: {stderr}"
+        )));
+    }
+    Ok(())
+}
+
+fn sync_sparse_git_repo(
+    repo_url: &str,
+    dest: &Path,
+    subdir: &str,
+) -> Result<(), PracticeServiceError> {
+    if dest.join(".git").exists() {
+        let fetch = Command::new("git")
+            .args(["-C", &dest.to_string_lossy(), "pull", "--ff-only"])
+            .output();
+        if let Ok(out) = fetch
+            && out.status.success()
+        {
+            return Ok(());
+        }
+        return Ok(());
+    }
+    if dest.exists() {
+        let _ = fs::remove_dir_all(dest);
+    }
+    let out = Command::new("git")
+        .args([
+            "clone",
+            "--depth",
+            "1",
+            "--filter=blob:none",
+            "--sparse",
+            repo_url,
+            &dest.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|e| PracticeServiceError::Upstream(format!("git sparse clone failed: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(PracticeServiceError::Upstream(format!(
+            "git sparse clone '{repo_url}' failed: {stderr}"
+        )));
+    }
+    let sp = Command::new("git")
+        .args([
+            "-C",
+            &dest.to_string_lossy(),
+            "sparse-checkout",
+            "set",
+            subdir,
+        ])
+        .output()
+        .map_err(|e| PracticeServiceError::Upstream(format!("sparse-checkout failed: {e}")))?;
+    if !sp.status.success() {
+        let stderr = String::from_utf8_lossy(&sp.stderr);
+        return Err(PracticeServiceError::Upstream(format!(
+            "sparse-checkout '{subdir}' failed: {stderr}"
         )));
     }
     Ok(())
@@ -493,7 +586,10 @@ fn estimate_test_count(dir: &Path, stack: &str) -> u32 {
             let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if matches!(name, ".git" | "node_modules" | "target" | "__pycache__") {
+            if matches!(
+                name,
+                ".git" | "node_modules" | "target" | "__pycache__" | "hidden"
+            ) {
                 continue;
             }
             if p.is_dir() {
@@ -1638,6 +1734,185 @@ fn build_illegal_prolly_challenges(
     Ok(out)
 }
 
+fn build_bugbash_exercises(
+    repo_dir: &Path,
+    prepared_dir: &Path,
+    source_repo_url: &str,
+) -> Result<Vec<LoadedChallengePackage>, PracticeServiceError> {
+    let exercises_dir = repo_dir.join("bug-bash/exercises");
+    if !exercises_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    fs::create_dir_all(prepared_dir)
+        .map_err(|e| PracticeServiceError::Storage(format!("failed creating prepared dir: {e}")))?;
+
+    let mut ex_dirs: Vec<PathBuf> = fs::read_dir(&exercises_dir)
+        .map_err(|e| PracticeServiceError::Storage(format!("readdir bug-bash failed: {e}")))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.join("exercise.json").is_file() && p.join("tests").is_dir())
+        .collect();
+    ex_dirs.sort();
+
+    let mut out = Vec::with_capacity(ex_dirs.len());
+    for ex_dir in ex_dirs {
+        let Some(folder) = ex_dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let meta_raw = fs::read_to_string(ex_dir.join("exercise.json")).unwrap_or_default();
+        let meta: serde_json::Value = serde_json::from_str(&meta_raw).map_err(|e| {
+            PracticeServiceError::Storage(format!("parse {folder}/exercise.json failed: {e}"))
+        })?;
+
+        let slug = format!("python-bugbash-{folder}");
+        let dest = prepared_dir.join(&slug);
+        if dest.exists() {
+            let _ = fs::remove_dir_all(&dest);
+        }
+        copy_dir_all(&ex_dir, &dest)?;
+        remove_binary_media_assets(&dest);
+
+        // Strip spoiler & agent files so candidates and workspace AI cannot view embedded fixes or quiz answers.
+        for spoiler in ["exercise.json", "agent.py"] {
+            let sp = dest.join(spoiler);
+            if sp.is_file() {
+                let _ = fs::remove_file(sp);
+            }
+        }
+
+        fs::write(
+            dest.join("pytest.ini"),
+            "[pytest]\npythonpath = .\ntestpaths = tests\n",
+        )
+        .map_err(|e| PracticeServiceError::Storage(format!("write pytest.ini for {slug}: {e}")))?;
+        fs::write(dest.join("requirements.txt"), "pytest>=8.0.0\n").map_err(|e| {
+            PracticeServiceError::Storage(format!("write requirements.txt for {slug}: {e}"))
+        })?;
+
+        let title = meta["title"].as_str().unwrap_or(folder).to_string();
+        let raw_diff = meta["difficulty"].as_str().unwrap_or("medium");
+        let diff_label = match raw_diff.to_ascii_lowercase().as_str() {
+            "easy" => "Easy",
+            "hard" => "Hard",
+            _ => "Medium",
+        };
+        let minutes = meta["minutes"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(30);
+        let summary = meta["summary"].as_str().unwrap_or("").to_string();
+        let brief = meta["brief"].as_str().unwrap_or("").to_string();
+        let spec_task = meta["spec"]["task"].as_str().unwrap_or("").to_string();
+        let spec_rules = meta["spec"]["rules"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| format!("- {s}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+
+        let public_count = estimate_test_count(&dest, "Python");
+        let hidden_dir = dest.join("hidden");
+        let hidden_count = if hidden_dir.is_dir() {
+            estimate_test_count(&hidden_dir, "Python")
+        } else {
+            0
+        };
+
+        let mut readme = format!(
+            "# {title}\n\n\
+             > **Platform Runtime:** Python 3.12 (`pytest`) • **Difficulty:** {diff_label} • **Preview Mode:** Not required (CLI & Python module suite) • **Hidden Tests:** {hidden_count} hidden grading check(s) run on Submit\n\n\
+             ## Overview\n\n\
+             {summary}\n\n\
+             {brief}\n\n"
+        );
+        if !spec_task.is_empty() || !spec_rules.is_empty() {
+            readme.push_str("## Specification\n\n");
+            if !spec_task.is_empty() {
+                readme.push_str(&spec_task);
+                readme.push_str("\n\n");
+            }
+            if !spec_rules.is_empty() {
+                readme.push_str(&spec_rules);
+                readme.push_str("\n\n");
+            }
+        }
+        readme.push_str(&format!(
+            "## Workflow\n\n\
+             1. Click **Run Tests** (or run `pytest` in Terminal) to inspect the {public_count} public checks.\n\
+             2. Optionally run `python main.py` in Terminal for an interactive CLI walkthrough.\n\
+             3. Fix all failing behavior cleanly so both public tests and hidden edge-case grading pass on **Submit**.\n"
+        ));
+        fs::write(dest.join("README.md"), &readme)
+            .map_err(|e| PracticeServiceError::Storage(format!("write README for {slug}: {e}")))?;
+
+        let rules = format!(
+            "You are assisting a candidate on a timed Python debugging exercise ({title}).\n\
+             - Inspect the module files listed in `README.md` and run `run_public_tests`.\n\
+             - Do not modify files under `tests/`, `conftest.py`, `pytest.ini`, or `requirements.txt`.\n\
+             - Note: additional hidden grading tests run on final Submit, so verify edge cases carefully.\n"
+        );
+        fs::write(dest.join("AI_ASSISTANT_RULES.md"), &rules)
+            .map_err(|e| PracticeServiceError::Storage(format!("write rules for {slug}: {e}")))?;
+
+        let mut solution_md = format!("# Official Solution Notes — {title}\n\n");
+        if let Some(bugs) = meta["bugs"].as_array() {
+            for (idx, bug) in bugs.iter().enumerate() {
+                let b_title = bug["title"].as_str().unwrap_or("Bug");
+                let b_file = bug["file"].as_str().unwrap_or("");
+                let b_explain = bug["explain"].as_str().unwrap_or("");
+                solution_md.push_str(&format!(
+                    "### {}. {} (`{}`)\n\n{}\n\n",
+                    idx + 1,
+                    b_title,
+                    b_file,
+                    b_explain
+                ));
+                if let Some(fixes) = bug["fix"].as_array() {
+                    for fx in fixes {
+                        let find = fx["find"].as_str().unwrap_or("");
+                        let rep = fx["replace"].as_str().unwrap_or("");
+                        if !find.is_empty() || !rep.is_empty() {
+                            solution_md.push_str(&format!(
+                                "```python\n# Replace:\n{find}\n\n# With:\n{rep}\n```\n\n"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        out.push(LoadedChallengePackage {
+            descriptor: ChallengeDescriptor {
+                slug,
+                title,
+                domain_summary: if hidden_count > 0 {
+                    format!("{summary} ({public_count} public + {hidden_count} hidden tests)")
+                } else {
+                    summary
+                },
+                stack: "Python".to_string(),
+                test_count: public_count,
+                duration_minutes: minutes,
+                source_repo: source_repo_url.to_string(),
+                readme_markdown: readme,
+                ai_rules_markdown: rules,
+                solution_markdown: solution_md,
+                control_plane_assessment_id: None,
+                control_plane_version_id: None,
+                repo_digest: String::new(),
+                synced_at: Utc::now(),
+            },
+            zip_bytes: zip_directory(&dest)?,
+        });
+    }
+
+    Ok(out)
+}
+
 fn extract_karat_tasks_for_drills(tasks_md: &str, drills: &[&str]) -> String {
     if tasks_md.trim().is_empty() {
         return String::new();
@@ -1711,8 +1986,9 @@ fn extract_git_branch_solution(repo_dir: &Path, branch: &str, path_prefix: &str)
 #[cfg(test)]
 mod tests {
     use super::{
-        build_bananagram_challenge, build_illegal_prolly_challenges, build_taskflow_challenge,
-        detect_stack, estimate_test_count, strip_disabled_annotations, to_django_slug,
+        build_bananagram_challenge, build_bugbash_exercises, build_illegal_prolly_challenges,
+        build_taskflow_challenge, detect_stack, estimate_test_count, strip_disabled_annotations,
+        to_django_slug,
     };
     use std::fs;
     use uuid::Uuid;
@@ -1868,6 +2144,52 @@ mod tests {
         )
         .unwrap();
         assert!(p1_sw.contains("< boundary:"));
+
+        // Bug-Bash fixture: strips exercise.json + agent.py, preserves hidden/test_hidden.py in zip, counts only public tests
+        let bb_repo = root.join("bugbash-repo");
+        let card_ex = bb_repo.join("bug-bash/exercises/card-game");
+        fs::create_dir_all(card_ex.join("tests")).unwrap();
+        fs::create_dir_all(card_ex.join("hidden")).unwrap();
+        fs::write(
+            card_ex.join("exercise.json"),
+            r#"{"title":"Card Game","difficulty":"medium","minutes":30,"summary":"Fifteen game.","brief":"Brief","spec":{"task":"Task","rules":["Rule 1"]},"bugs":[{"title":"Rank","file":"cards.py","explain":"Use card[:-1].","fix":[{"find":"card[0]","replace":"card[:-1]"}]}]}"#,
+        )
+        .unwrap();
+        fs::write(card_ex.join("agent.py"), "SECRET_RULES = []\n").unwrap();
+        fs::write(card_ex.join("cards.py"), "def rank(c): return c[0]\n").unwrap();
+        fs::write(
+            card_ex.join("tests/test_fifteen.py"),
+            "def test_a():\n    assert True\ndef test_b():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            card_ex.join("hidden/test_hidden.py"),
+            "def test_secret():\n    assert True\n",
+        )
+        .unwrap();
+
+        let bb_pkgs =
+            build_bugbash_exercises(&bb_repo, &prepared, "https://example.com/bb").unwrap();
+        assert_eq!(bb_pkgs.len(), 1);
+        assert_eq!(bb_pkgs[0].descriptor.slug, "python-bugbash-card-game");
+        assert_eq!(bb_pkgs[0].descriptor.test_count, 2);
+        assert!(
+            bb_pkgs[0]
+                .descriptor
+                .solution_markdown
+                .contains("Use card[:-1].")
+        );
+        assert!(
+            !prepared
+                .join("python-bugbash-card-game/exercise.json")
+                .exists()
+        );
+        assert!(!prepared.join("python-bugbash-card-game/agent.py").exists());
+        assert!(
+            prepared
+                .join("python-bugbash-card-game/hidden/test_hidden.py")
+                .is_file()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

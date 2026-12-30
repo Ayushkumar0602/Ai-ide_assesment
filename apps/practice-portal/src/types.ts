@@ -7,6 +7,13 @@ export interface PracticeChallengeCatalogItem {
   title: string;
   domain_summary: string;
   stack: string;
+  category: string;
+  difficulty: string;
+  preview_supported: boolean;
+  has_hidden_tests: boolean;
+  hidden_test_count: number;
+  source_collection: string;
+  solve_guidance: string;
   test_count: number;
   duration_minutes: number;
   published_ready: boolean;

@@ -204,6 +204,7 @@ pub fn is_locked_ai_edit_path(path: &str) -> bool {
         || lower == "package-lock.json"
         || lower == "requirements.txt"
         || lower == "pytest.ini"
+        || lower == "conftest.py"
         || lower == "jest.config.js"
         || lower == "pom.xml"
         || lower == "mvnw"

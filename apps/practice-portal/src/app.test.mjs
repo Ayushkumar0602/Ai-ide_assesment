@@ -16,4 +16,7 @@ test("practice-portal components enforce clean post-test debrief & launch contra
   assert.match(analysisSrc, /solution_unlocked/);
   assert.match(analysisSrc, /Run AI Coaching Debrief/);
   assert.match(catalogSrc, /Start Practice/);
+  assert.match(catalogSrc, /Solve \/ Skip Guide/);
+  assert.match(catalogSrc, /Hidden/);
+  assert.match(catalogSrc, /Live Preview/);
 });

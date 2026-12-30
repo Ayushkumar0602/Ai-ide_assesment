@@ -733,8 +733,11 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
             } else {
                 hidden_files
                     .iter()
-                    .filter_map(|f| fs::read_to_string(grading_cleanup.join(f)).ok())
-                    .map(|src| extract_test_names_from_js(&src).len())
+                    .filter_map(|f| {
+                        fs::read_to_string(grading_cleanup.join(f))
+                            .ok()
+                            .map(|src| LightweightOnDemandRuntime::count_tests_in_file(f, &src))
+                    })
                     .sum::<usize>()
             };
             restore_writable_permissions(&grading_cleanup);
@@ -923,6 +926,56 @@ impl LightweightOnDemandRuntime {
         })
     }
 
+    fn count_tests_in_file(path_or_name: &str, content: &str) -> usize {
+        let lower = path_or_name.to_ascii_lowercase();
+        if lower.ends_with(".py") {
+            let defs = content
+                .lines()
+                .filter(|line| {
+                    let t = line.trim_start();
+                    t.starts_with("def test_") || t.starts_with("async def test_")
+                })
+                .count();
+            return defs.max(1);
+        }
+        if lower.ends_with(".java") {
+            return content.matches("@Test").count()
+                + content.matches("@ParameterizedTest").count();
+        }
+        extract_test_names_from_js(content).len()
+    }
+
+    fn extract_hidden_files_from_unpacked(
+        unpacked: &mut UnpackedRepo,
+        hidden_tests: &mut Vec<(String, String)>,
+    ) {
+        let hidden_keys: Vec<PathBuf> = unpacked
+            .files
+            .keys()
+            .filter(|rel| {
+                let norm = rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
+                let base = norm.rsplit('/').next().unwrap_or(&norm);
+                norm.starts_with("hidden/")
+                    || norm.contains("/hidden/")
+                    || base == "test_hidden.py"
+                    || base == "hidden_test.py"
+            })
+            .cloned()
+            .collect();
+        for key in hidden_keys {
+            if let Some(bytes) = unpacked.files.remove(&key)
+                && let Some(fname) = key.file_name().and_then(|s| s.to_str())
+                && let Ok(text) = String::from_utf8(bytes)
+                && !hidden_tests.iter().any(|(existing, _)| existing == fname)
+            {
+                hidden_tests.push((fname.to_string(), text));
+            }
+        }
+    }
+
     fn persist_repo_and_hidden(
         &self,
         digest: &str,
@@ -973,9 +1026,16 @@ impl LightweightOnDemandRuntime {
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("js"))
-            .filter_map(|e| fs::read_to_string(e.path()).ok())
-            .map(|src| extract_test_names_from_js(&src).len())
+            .filter_map(|e| {
+                let p = e.path();
+                let ext = p.extension().and_then(|s| s.to_str())?.to_ascii_lowercase();
+                if !matches!(ext.as_str(), "js" | "mjs" | "ts" | "py" | "java") {
+                    return None;
+                }
+                let fname = p.file_name().and_then(|s| s.to_str())?.to_string();
+                let src = fs::read_to_string(&p).ok()?;
+                Some(Self::count_tests_in_file(&fname, &src))
+            })
             .sum()
     }
 
@@ -1790,8 +1850,9 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             pkg.workspace_zip
         };
 
-        let unpacked = SafeUnpacker::unpack_zip(&zip_bytes, None, ArchiveLimits::default())
+        let mut unpacked = SafeUnpacker::unpack_zip(&zip_bytes, None, ArchiveLimits::default())
             .map_err(|e| ApplicationError::Infrastructure(format!("unsafe archive: {e}")))?;
+        Self::extract_hidden_files_from_unpacked(&mut unpacked, &mut hidden_tests);
         let proposal = RepoAnalyzer::analyze(&unpacked, req.name, None);
         let digest = unpacked.archive_digest.to_string();
 
@@ -1799,7 +1860,7 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         let public_cases = parse_public_cases_from_map(&unpacked.files);
         let hidden_count: usize = hidden_tests
             .iter()
-            .map(|(_, s)| extract_test_names_from_js(s).len())
+            .map(|(fname, s)| Self::count_tests_in_file(fname, s))
             .sum();
         let file_paths: Vec<String> = unpacked
             .files
@@ -1897,10 +1958,12 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
                 base_dir
             } else {
                 let pkg = build_template_package("shopsphere-fullstack-sqlite");
-                let unpacked =
+                let mut unpacked =
                     SafeUnpacker::unpack_zip(&pkg.workspace_zip, None, ArchiveLimits::default())
                         .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
-                self.persist_repo_and_hidden(&digest_str, &unpacked, &pkg.hidden_tests)?
+                let mut hidden_tests = pkg.hidden_tests;
+                Self::extract_hidden_files_from_unpacked(&mut unpacked, &mut hidden_tests);
+                self.persist_repo_and_hidden(&digest_str, &unpacked, &hidden_tests)?
             };
             cow_link_or_copy_dir(&source_dir, &ws_dir).map_err(|e| {
                 ApplicationError::Infrastructure(format!("CoW workspace init failed: {e}"))
@@ -4244,6 +4307,7 @@ fn is_locked_workspace_file(relative_path: &str) -> bool {
         || lower == "package-lock.json"
         || lower == "requirements.txt"
         || lower == "pytest.ini"
+        || lower == "conftest.py"
         || lower == "jest.config.js"
         || lower == "pom.xml"
         || lower == "mvnw"
@@ -4684,10 +4748,39 @@ mod tests {
         assert!(is_locked_workspace_file("AI_ASSISTANT_RULES.md"));
         assert!(is_locked_workspace_file("backend/tests/test_returns.py"));
         assert!(is_locked_workspace_file("Proj_03/tests/test_url.py"));
+        assert!(is_locked_workspace_file("conftest.py"));
         assert!(is_locked_workspace_file("src/test/java/AppTest.java"));
         assert!(is_locked_workspace_file("test.sh"));
         assert!(!is_locked_workspace_file("backend/returns/service.py"));
         assert!(abs_data_root(Path::new(".platform-data")).is_absolute());
+
+        let mut unpacked = UnpackedRepo {
+            archive_digest: compute_sha256_digest(b"hidden-extract-test"),
+            files: std::collections::BTreeMap::from([
+                (PathBuf::from("app.py"), b"x = 1\n".to_vec()),
+                (
+                    PathBuf::from("hidden/test_hidden.py"),
+                    b"def test_secret_edge():\n    assert True\ndef test_two():\n    assert True\n"
+                        .to_vec(),
+                ),
+            ]),
+        };
+        let mut extracted = Vec::new();
+        LightweightOnDemandRuntime::extract_hidden_files_from_unpacked(
+            &mut unpacked,
+            &mut extracted,
+        );
+        assert!(
+            !unpacked
+                .files
+                .contains_key(Path::new("hidden/test_hidden.py"))
+        );
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].0, "test_hidden.py");
+        assert_eq!(
+            LightweightOnDemandRuntime::count_tests_in_file(&extracted[0].0, &extracted[0].1),
+            2
+        );
 
         let pv_temp = std::env::temp_dir().join(format!("pv-support-{}", Uuid::new_v4()));
         fs::create_dir_all(&pv_temp).unwrap();
