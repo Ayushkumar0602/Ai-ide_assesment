@@ -22,22 +22,33 @@ pub async fn clone_github_repo_to_package(
     github_url: &str,
 ) -> Result<PackagedTemplate, ApplicationError> {
     let trimmed = github_url.trim().trim_end_matches('/');
-    if !trimmed.starts_with("https://github.com/")
-        || trimmed.len() <= "https://github.com/a/b".len()
-    {
+    let rest = trimmed.strip_prefix("https://github.com/").ok_or_else(|| {
+        ApplicationError::Infrastructure(
+            "github_url must be a valid public https://github.com/<owner>/<repo> URL".to_string(),
+        )
+    })?;
+    let mut parts = rest.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
         return Err(ApplicationError::Infrastructure(
             "github_url must be a valid public https://github.com/<owner>/<repo> URL".to_string(),
         ));
-    }
-    if trimmed.chars().any(|c| c.is_whitespace() || c == ';') {
+    };
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && !s.starts_with('.')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    if !valid_seg(owner) || !valid_seg(repo) {
         return Err(ApplicationError::Infrastructure(
-            "invalid characters in github_url".to_string(),
+            "invalid owner or repo name in github_url".to_string(),
         ));
     }
 
     let tmp_dir = std::env::temp_dir().join(format!("gh-import-{}", Uuid::new_v4()));
     let mut cmd = Command::new("git");
-    cmd.args(["clone", "--depth", "1", "--single-branch", trimmed])
+    cmd.args(["clone", "--depth", "1", "--single-branch", "--", trimmed])
         .arg(&tmp_dir)
         .env_clear()
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
@@ -60,11 +71,21 @@ pub async fn clone_github_repo_to_package(
 
     let mut cursor = Cursor::new(Vec::new());
     let mut hidden_tests = Vec::new();
+    let mut file_count = 0usize;
+    let mut total_bytes = 0usize;
     {
         let mut zw = ZipWriter::new(&mut cursor);
         let opts = SimpleFileOptions::default();
-        collect_cloned_files(&tmp_dir, &tmp_dir, &mut zw, opts, &mut hidden_tests)
-            .map_err(|e| ApplicationError::Infrastructure(format!("packing repo failed: {e}")))?;
+        collect_cloned_files(
+            &tmp_dir,
+            &tmp_dir,
+            &mut zw,
+            opts,
+            &mut hidden_tests,
+            &mut file_count,
+            &mut total_bytes,
+        )
+        .map_err(|e| ApplicationError::Infrastructure(format!("packing repo failed: {e}")))?;
         let _ = zw.finish();
     }
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -81,7 +102,11 @@ fn collect_cloned_files(
     zw: &mut ZipWriter<&mut Cursor<Vec<u8>>>,
     opts: SimpleFileOptions,
     hidden_tests: &mut Vec<(String, String)>,
+    file_count: &mut usize,
+    total_bytes: &mut usize,
 ) -> std::io::Result<()> {
+    const MAX_FILES: usize = 5_000;
+    const MAX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -90,7 +115,7 @@ fn collect_cloned_files(
             continue;
         }
         if path.is_dir() {
-            collect_cloned_files(base, &path, zw, opts, hidden_tests)?;
+            collect_cloned_files(base, &path, zw, opts, hidden_tests, file_count, total_bytes)?;
             continue;
         }
         let Ok(rel_path) = path.strip_prefix(base) else {
@@ -100,6 +125,14 @@ fn collect_cloned_files(
         let bytes = fs::read(&path)?;
         if bytes.len() > 2 * 1024 * 1024 {
             continue;
+        }
+        *file_count += 1;
+        *total_bytes += bytes.len();
+        if *file_count > MAX_FILES || *total_bytes > MAX_TOTAL_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "imported repository exceeds archive limits",
+            ));
         }
         if rel.starts_with("hidden-tests/")
             || rel.contains(".hidden.")

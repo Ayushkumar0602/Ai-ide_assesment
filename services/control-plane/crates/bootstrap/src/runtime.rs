@@ -37,9 +37,12 @@ use grading_worker::{
     EvaluationRun, EvaluationState, HiddenGraderSandbox, SubmissionAndGradingService,
     SubmissionRecord,
 };
-use platform_security::AuthContext;
+use platform_security::{AuthContext, is_prod_runtime, normalize_workspace_relative_path};
 use platform_types::{IdempotencyKey, RuntimeId, Sha256Digest, WorkspaceId};
-use tokio::process::{Child, Command};
+use tokio::{
+    process::{Child, Command},
+    sync::Semaphore,
+};
 use tracing::{info, warn};
 use uuid::Uuid;
 use workspace_agent::{
@@ -325,26 +328,11 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
     }
 
     async fn read_file(&self, relative_path: &str) -> Result<String, String> {
-        if relative_path == ".ws_meta.json" || relative_path == ".preview.log" {
-            return Err("restricted file".to_string());
-        }
+        let (clean, full) = resolve_safe_workspace_path(&self.entry.ws_dir, relative_path)?;
         let _ = self.entry.agent.files.sync_from_disk();
-        match self.entry.agent.files.read(relative_path) {
+        match self.entry.agent.files.read(&clean) {
             Ok(read) => Ok(String::from_utf8_lossy(&read.bytes).into_owned()),
-            Err(e) => {
-                // Fallback direct read for unlocked workspace files newly written on disk
-                let clean = relative_path.trim_start_matches("./");
-                if clean.contains("..")
-                    || clean.starts_with('/')
-                    || clean.contains(".hidden")
-                    || clean.contains("grading")
-                    || clean.ends_with(".env")
-                {
-                    return Err(e.to_string());
-                }
-                let full = self.entry.ws_dir.join(clean);
-                fs::read_to_string(full).map_err(|_| e.to_string())
-            }
+            Err(_) => fs::read_to_string(full).map_err(|e| format!("failed reading {clean}: {e}")),
         }
     }
 
@@ -355,14 +343,12 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
         }
         let mut hits = Vec::new();
         for rel in list_relative_files(&self.entry.ws_dir) {
-            if rel.contains(".hidden")
-                || rel.contains("grading")
-                || rel.ends_with(".env")
-                || rel == "AI_ASSISTANT_RULES.md"
-            {
+            if ai_gateway::is_hidden_or_restricted_path(&rel) || rel == "AI_ASSISTANT_RULES.md" {
                 continue;
             }
-            if let Ok(text) = fs::read_to_string(self.entry.ws_dir.join(&rel)) {
+            if let Ok((_, full)) = resolve_safe_workspace_path(&self.entry.ws_dir, &rel)
+                && let Ok(text) = fs::read_to_string(full)
+            {
                 for (idx, line) in text.lines().enumerate() {
                     if line.to_ascii_lowercase().contains(&q) {
                         let snippet: String = line.trim().chars().take(150).collect();
@@ -378,6 +364,7 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
     }
 
     async fn run_public_tests(&self) -> Result<(i32, String), String> {
+        let _ = overlay_pristine_locked_for_ws(&self.data_root, &self.entry.ws_dir);
         let image_tag = ensure_workspace_image_tag(
             &self.data_root,
             &self.entry.ws_dir,
@@ -401,79 +388,29 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
         if trimmed.is_empty() {
             return Err("command must not be empty".to_string());
         }
-        let lower = trimmed.to_ascii_lowercase();
-        for forbidden in [
-            ".hidden",
-            "hidden-suites",
-            "hidden_tests",
-            "/grading",
-            "secrets",
-            ".env",
-            "/etc/passwd",
-            "/etc/shadow",
-            "sudo ",
-            "rm -rf /",
-            "curl ",
-            "wget ",
-            "ssh ",
-        ] {
-            if lower.contains(forbidden) {
-                return Err(format!("command contains restricted pattern '{forbidden}'"));
-            }
+        if !self.docker_cfg.enabled {
+            return Err(
+                "command execution requires isolated Docker execution (DOCKER_EXECUTION_ENABLED=true)"
+                    .to_string(),
+            );
         }
 
-        let out = if self.docker_cfg.enabled {
-            let image_tag = ensure_workspace_image_tag(
-                &self.data_root,
-                &self.entry.ws_dir,
-                &self.docker_cfg,
-                Some(&self.entry.image_tag),
-            )
-            .await?;
-            run_docker_ephemeral(
-                &self.docker_cfg,
-                &self.entry.ws_dir,
-                &image_tag,
-                trimmed,
-                60,
-            )
-            .await?
-        } else {
-            let abs_root = abs_data_root(&self.data_root);
-            let venv_dir = abs_root.join("toolchains").join("django-venv");
-            let venv_bin = venv_dir.join("bin");
-            let path_env = if venv_bin.exists() {
-                format!("{}:{}", venv_bin.display(), safe_node_path())
-            } else {
-                safe_node_path()
-            };
-            let mongo_cache = abs_root.join("toolchains").join("mongodb-cache");
-            let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        let image_tag = ensure_workspace_image_tag(
+            &self.data_root,
+            &self.entry.ws_dir,
+            &self.docker_cfg,
+            Some(&self.entry.image_tag),
+        )
+        .await?;
+        let (code, stdout, stderr) = run_docker_ephemeral(
+            &self.docker_cfg,
+            &self.entry.ws_dir,
+            &image_tag,
+            trimmed,
+            60,
+        )
+        .await?;
 
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", trimmed])
-                .current_dir(&self.entry.ws_dir)
-                .env_clear()
-                .env("PATH", path_env)
-                .env("HOME", home_dir)
-                .env("MONGOMS_DOWNLOAD_DIR", mongo_cache)
-                .kill_on_drop(true);
-            if venv_dir.exists() {
-                cmd.env("VIRTUAL_ENV", &venv_dir);
-            }
-
-            let res = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-                .await
-                .map_err(|_| "command timed out after 60s".to_string())?
-                .map_err(|e| format!("failed spawning command: {e}"))?;
-            (
-                res.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&res.stdout).into_owned(),
-                String::from_utf8_lossy(&res.stderr).into_owned(),
-            )
-        };
-
-        let (code, stdout, stderr) = out;
         let combined = if stderr.trim().is_empty() {
             stdout
         } else if stdout.trim().is_empty() {
@@ -490,11 +427,9 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
         relative_path: &str,
         updated_content: &str,
     ) -> Result<String, String> {
-        if relative_path == ".ws_meta.json"
-            || relative_path == ".preview.log"
-            || is_locked_workspace_file(relative_path)
-        {
-            return Err(format!("'{relative_path}' is locked read-only"));
+        let (clean, _) = resolve_safe_workspace_path(&self.entry.ws_dir, relative_path)?;
+        if is_locked_workspace_file(&clean) {
+            return Err(format!("'{clean}' is locked read-only"));
         }
         self.entry
             .agent
@@ -504,16 +439,16 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
         let bytes = updated_content.as_bytes().to_vec();
         let digest = sha256_digest(&bytes);
         let op_seq = self.entry.op_seq.fetch_add(1, Ordering::SeqCst);
-        let op = match self.entry.agent.files.read(relative_path) {
+        let op = match self.entry.agent.files.read(&clean) {
             Ok(curr) => FileSyncOperation::Update {
-                relative_path: relative_path.to_string(),
+                relative_path: clean.clone(),
                 op_seq,
                 expected_revision: curr.revision,
                 bytes,
                 sha256: digest,
             },
             Err(FileSyncError::NotFound(_)) => FileSyncOperation::Create {
-                relative_path: relative_path.to_string(),
+                relative_path: clean.clone(),
                 op_seq,
                 bytes,
                 sha256: digest,
@@ -525,38 +460,27 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
             .files
             .apply(op)
             .map_err(|e| e.to_string())?;
-        Ok(format!("Updated {relative_path}"))
+        Ok(format!("Updated {clean}"))
     }
 
     async fn delete_file(&self, relative_path: &str) -> Result<String, String> {
-        if relative_path == ".ws_meta.json"
-            || relative_path == ".preview.log"
-            || is_locked_workspace_file(relative_path)
-        {
-            return Err(format!("'{relative_path}' is locked read-only"));
+        let (clean, target) = resolve_safe_workspace_path(&self.entry.ws_dir, relative_path)?;
+        if is_locked_workspace_file(&clean) {
+            return Err(format!("'{clean}' is locked read-only"));
         }
-        let clean = relative_path.trim_start_matches("./");
-        if clean.contains("..")
-            || clean.starts_with('/')
-            || clean.contains(".hidden")
-            || clean.contains("grading")
-            || clean.ends_with(".env")
-        {
-            return Err("restricted path".to_string());
-        }
-        let target = self.entry.ws_dir.join(clean);
         if !target.exists() {
-            return Err(format!("file '{relative_path}' does not exist"));
+            return Err(format!("file '{clean}' does not exist"));
         }
-        fs::remove_file(&target).map_err(|e| format!("failed removing {relative_path}: {e}"))?;
+        fs::remove_file(&target).map_err(|e| format!("failed removing {clean}: {e}"))?;
         let _ = self.entry.agent.files.sync_from_disk();
-        Ok(format!("Deleted {relative_path}"))
+        Ok(format!("Deleted {clean}"))
     }
 }
 
 struct IsolatedHiddenGrader {
     data_root: PathBuf,
     docker_cfg: DockerRuntimeConfig,
+    sandbox_permits: Arc<Semaphore>,
 }
 
 #[async_trait]
@@ -578,6 +502,14 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
             .join(submission.submission_id.to_string());
         fs::create_dir_all(&grading_dir).map_err(|e| e.to_string())?;
         copy_dir_recursive(&ws_dir, &grading_dir).map_err(|e| e.to_string())?;
+        // Always restore pristine locked files from base-repos before grading so tampered locked tests cannot pass.
+        if let Some(meta_raw) = fs::read_to_string(ws_dir.join(".ws_meta.json")).ok()
+            && let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_raw)
+            && let Some(dig) = meta["repository_digest"].as_str()
+        {
+            let _ = overlay_pristine_locked_files(&self.data_root, dig, &grading_dir);
+        }
+        enforce_locked_os_permissions(&grading_dir);
 
         let suite_dir = self
             .data_root
@@ -590,10 +522,28 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
         {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("js")
-                    && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                if p.symlink_metadata()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(true)
                 {
-                    let dst = grading_dir.join(fname);
+                    continue;
+                }
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase);
+                if matches!(
+                    ext.as_deref(),
+                    Some("js" | "mjs" | "ts" | "py" | "java" | "cpp" | "cc" | "h" | "hpp" | "sh")
+                ) && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                {
+                    let dst = if ext.as_deref() == Some("java")
+                        && grading_dir.join("src/test/java").exists()
+                    {
+                        grading_dir.join("src/test/java").join(fname)
+                    } else {
+                        grading_dir.join(fname)
+                    };
                     fs::copy(&p, &dst).map_err(|e| e.to_string())?;
                     hidden_files.push(fname.to_string());
                 }
@@ -601,10 +551,20 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
         }
         hidden_files.sort();
 
+        let _permit = self
+            .sandbox_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "sandbox concurrency limiter closed".to_string())?;
+
         let image_tag =
             ensure_workspace_image_tag(&self.data_root, &ws_dir, &self.docker_cfg, None).await?;
 
         let (exit_code_opt, combined) = if hidden_files.is_empty() {
+            if is_prod_runtime() && !self.docker_cfg.enabled {
+                return Err("sandbox Docker execution is required in production".to_string());
+            }
             let (code, stdout, stderr) = run_workspace_test_command(
                 &grading_dir,
                 &self.data_root,
@@ -615,11 +575,33 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
             .await?;
             (Some(code), format!("{stdout}\n{stderr}"))
         } else if self.docker_cfg.enabled {
-            let mut shell_cmd = String::from("node --no-warnings --test");
-            for f in &hidden_files {
-                shell_cmd.push(' ');
-                shell_cmd.push_str(&shell_escape_single(f));
-            }
+            let has_py = hidden_files.iter().any(|f| f.ends_with(".py"));
+            let has_java = hidden_files.iter().any(|f| f.ends_with(".java"));
+            let has_sh = hidden_files.iter().any(|f| f.ends_with(".sh"));
+            let shell_cmd = if has_py {
+                let mut cmd = String::from("/opt/venv/bin/pytest -v");
+                for f in hidden_files.iter().filter(|f| f.ends_with(".py")) {
+                    cmd.push(' ');
+                    cmd.push_str(&shell_escape_single(f));
+                }
+                cmd
+            } else if has_sh {
+                let script = hidden_files
+                    .iter()
+                    .find(|f| f.ends_with(".sh"))
+                    .cloned()
+                    .unwrap_or_default();
+                format!("sh {}", shell_escape_single(&script))
+            } else if has_java {
+                "mvn -o -Dmaven.repo.local=/opt/m2 test".to_string()
+            } else {
+                let mut cmd = String::from("node --no-warnings --test");
+                for f in &hidden_files {
+                    cmd.push(' ');
+                    cmd.push_str(&shell_escape_single(f));
+                }
+                cmd
+            };
             let (code, stdout, stderr) = run_docker_ephemeral(
                 &self.docker_cfg,
                 &grading_dir,
@@ -629,6 +611,10 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
             )
             .await?;
             (Some(code), format!("{stdout}\n{stderr}"))
+        } else if is_prod_runtime() {
+            return Err(
+                "hidden grading requires DOCKER_EXECUTION_ENABLED=true in production".to_string(),
+            );
         } else {
             let mut cmd = Command::new("node");
             cmd.arg("--no-warnings").arg("--test");
@@ -664,7 +650,17 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
         };
 
         let (passed, total) = parse_multi_stack_test_counts(&combined, expected_total, succeeded);
-        let summary = if succeeded {
+        let summary = if hidden_files.is_empty() {
+            if succeeded {
+                format!(
+                    "All {passed}/{total} public grading checks passed (no separate hidden tests configured)."
+                )
+            } else {
+                format!(
+                    "{passed}/{total} public grading checks passed (exit {exit_code_opt:?}; no separate hidden tests configured)."
+                )
+            }
+        } else if succeeded {
             format!("All {passed}/{total} grading checks passed.")
         } else {
             format!(
@@ -786,6 +782,7 @@ pub struct LightweightOnDemandRuntime {
     data_root: PathBuf,
     gateway_url: String,
     docker_cfg: DockerRuntimeConfig,
+    sandbox_permits: Arc<Semaphore>,
     http: reqwest::Client,
     repos: Mutex<HashMap<String, UnpackedRepo>>,
     workspaces: Mutex<HashMap<WorkspaceId, Arc<WorkspaceEntry>>>,
@@ -812,10 +809,12 @@ impl LightweightOnDemandRuntime {
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| e.to_string())?;
+        let sandbox_permits = Arc::new(Semaphore::new(docker_cfg.max_concurrent_containers.max(1)));
         Ok(Self {
             data_root: data_root.clone(),
             gateway_url: gateway_url.into(),
             docker_cfg: docker_cfg.clone(),
+            sandbox_permits: Arc::clone(&sandbox_permits),
             http,
             repos: Mutex::new(HashMap::new()),
             workspaces: Mutex::new(HashMap::new()),
@@ -823,6 +822,7 @@ impl LightweightOnDemandRuntime {
             grading: SubmissionAndGradingService::new(IsolatedHiddenGrader {
                 data_root,
                 docker_cfg,
+                sandbox_permits,
             }),
         })
     }
@@ -1270,7 +1270,7 @@ impl LightweightOnDemandRuntime {
         workspace_id: WorkspaceId,
         ai_cfg: AiRuntimeConfig,
         req: AiQuestionRequest,
-        stream_tx: Option<tokio::sync::mpsc::UnboundedSender<AiStreamChunkDto>>,
+        stream_tx: Option<tokio::sync::mpsc::Sender<AiStreamChunkDto>>,
     ) -> Result<AiQuestionResponse, ApplicationError> {
         let mode = if ai_cfg.mode.eq_ignore_ascii_case("disabled") {
             AiPolicyMode::Disabled
@@ -1486,7 +1486,7 @@ impl LightweightOnDemandRuntime {
                             }),
                         },
                     };
-                    if dto_tx.send(mapped).is_err() {
+                    if dto_tx.send(mapped).await.is_err() {
                         break;
                     }
                 }
@@ -1897,13 +1897,10 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         workspace_id: WorkspaceId,
         relative_path: &str,
     ) -> Result<WorkspaceFileContent, ApplicationError> {
-        if relative_path == ".ws_meta.json" {
-            return Err(ApplicationError::Domain(DomainError::Forbidden(
-                "restricted metadata file".to_string(),
-            )));
-        }
         let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
-        let res = entry.agent.files.read(relative_path).map_err(|e| match e {
+        let (clean_path, _) = resolve_safe_workspace_path(&entry.ws_dir, relative_path)
+            .map_err(|e| ApplicationError::Domain(DomainError::Forbidden(e)))?;
+        let res = entry.agent.files.read(&clean_path).map_err(|e| match e {
             FileSyncError::NotFound(p) => ApplicationError::Domain(DomainError::NotFound(format!(
                 "workspace file not found: {p}"
             ))),
@@ -1928,18 +1925,15 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         workspace_id: WorkspaceId,
         req: WriteWorkspaceFileRequest,
     ) -> Result<WorkspaceFileContent, ApplicationError> {
-        if req.relative_path == ".ws_meta.json" {
-            return Err(ApplicationError::Domain(DomainError::Forbidden(
-                "restricted metadata file".to_string(),
-            )));
-        }
-        if is_locked_workspace_file(&req.relative_path) {
+        let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
+        let (clean_path, _) = resolve_safe_workspace_path(&entry.ws_dir, &req.relative_path)
+            .map_err(|e| ApplicationError::Domain(DomainError::Forbidden(e)))?;
+        if is_locked_workspace_file(&clean_path) {
             return Err(ApplicationError::Domain(DomainError::Forbidden(format!(
                 "file '{}' is locked read-only and cannot be modified",
-                req.relative_path
+                clean_path
             ))));
         }
-        let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
         entry
             .agent
             .files
@@ -1949,17 +1943,17 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         let digest = sha256_digest(&bytes);
         let op_seq = entry.op_seq.fetch_add(1, Ordering::SeqCst);
 
-        let existing = entry.agent.files.read(&req.relative_path);
+        let existing = entry.agent.files.read(&clean_path);
         let op = match existing {
             Ok(curr) => FileSyncOperation::Update {
-                relative_path: req.relative_path.clone(),
+                relative_path: clean_path.clone(),
                 op_seq,
                 expected_revision: req.expected_revision.unwrap_or(curr.revision),
                 bytes: bytes.clone(),
                 sha256: digest.clone(),
             },
             Err(FileSyncError::NotFound(_)) => FileSyncOperation::Create {
-                relative_path: req.relative_path.clone(),
+                relative_path: clean_path.clone(),
                 op_seq,
                 bytes: bytes.clone(),
                 sha256: digest.clone(),
@@ -1984,8 +1978,8 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         })?;
 
         Ok(WorkspaceFileContent {
-            readonly: is_locked_workspace_file(&req.relative_path),
-            relative_path: req.relative_path,
+            readonly: is_locked_workspace_file(&clean_path),
+            relative_path: clean_path,
             content: String::from_utf8_lossy(&bytes).into_owned(),
             revision: outcome.revision,
             sha256: digest.to_string(),
@@ -2013,6 +2007,16 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         workspace_id: WorkspaceId,
     ) -> Result<TestRunOutput, ApplicationError> {
         let entry = self.ensure_workspace_entry(workspace_id, None, None, None, None)?;
+        let _ = overlay_pristine_locked_for_ws(&self.data_root, &entry.ws_dir);
+        enforce_locked_os_permissions(&entry.ws_dir);
+        let _permit = self
+            .sandbox_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                ApplicationError::Infrastructure("sandbox concurrency limiter closed".to_string())
+            })?;
         let image_tag = ensure_workspace_image_tag(
             &self.data_root,
             &entry.ws_dir,
@@ -2085,6 +2089,16 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
         drop(listener);
 
         if self.docker_cfg.enabled {
+            let _permit = self
+                .sandbox_permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| {
+                    ApplicationError::Infrastructure(
+                        "sandbox concurrency limiter closed".to_string(),
+                    )
+                })?;
             let image_tag = ensure_workspace_image_tag(
                 &self.data_root,
                 &entry.ws_dir,
@@ -2146,50 +2160,71 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
                 .output()
                 .await;
 
+            let ws_label = format!("cloud-ide.workspace={workspace_id}");
+            let mut dargs: Vec<String> = vec![
+                "run".into(),
+                "-d".into(),
+                "--init".into(),
+                "--name".into(),
+                cname.clone(),
+                "--label".into(),
+                ws_label,
+                "--user".into(),
+                "65532:65532".into(),
+                "--read-only".into(),
+                "--tmpfs".into(),
+                "/tmp:rw,nosuid,nodev,size=256m".into(),
+                "--add-host=metadata.google.internal:127.0.0.1".into(),
+                "--cap-drop=ALL".into(),
+                "--security-opt=no-new-privileges".into(),
+                "--pids-limit".into(),
+                self.docker_cfg.run_pids_limit.to_string(),
+                "--memory".into(),
+                self.docker_cfg.run_memory_limit.clone(),
+                "--cpus".into(),
+                self.docker_cfg.run_cpu_limit.clone(),
+                "-p".into(),
+                format!("127.0.0.1:{app_port}:{app_port}"),
+            ];
+            if let Ok(net) = std::env::var("DOCKER_PREVIEW_NETWORK")
+                && !net.trim().is_empty()
+            {
+                dargs.push("--network".into());
+                dargs.push(net.trim().to_string());
+            }
+            dargs.extend([
+                "-e".into(),
+                "HOME=/tmp".into(),
+                "-e".into(),
+                "HOST=0.0.0.0".into(),
+                "-e".into(),
+                format!("PORT={app_port}"),
+                "-e".into(),
+                "NODE_PATH=/opt/deps/node_modules".into(),
+                "-e".into(),
+                "MONGOMS_DOWNLOAD_DIR=/opt/mongo-cache".into(),
+                "-e".into(),
+                "MAVEN_OPTS=-Dmaven.repo.local=/opt/m2".into(),
+                "-e".into(),
+                "PATH=/opt/venv/bin:/opt/deps/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+                "-v".into(),
+                format!("{}:/workspace", abs_ws.display()),
+                "-w".into(),
+                "/workspace".into(),
+                image_tag.clone(),
+                "/bin/sh".into(),
+                "-c".into(),
+                preview_cmd.clone(),
+            ]);
+
             let out = Command::new(&docker_bin)
-                .args([
-                    "run",
-                    "-d",
-                    "--init",
-                    "--name",
-                    &cname,
-                    "--cap-drop=ALL",
-                    "--security-opt=no-new-privileges",
-                    "--pids-limit",
-                    &self.docker_cfg.run_pids_limit.to_string(),
-                    "--memory",
-                    &self.docker_cfg.run_memory_limit,
-                    "--cpus",
-                    &self.docker_cfg.run_cpu_limit,
-                    "-p",
-                    &format!("127.0.0.1:{app_port}:{app_port}"),
-                    "-e",
-                    "HOME=/tmp",
-                    "-e",
-                    "HOST=0.0.0.0",
-                    "-e",
-                    &format!("PORT={app_port}"),
-                    "-e",
-                    "NODE_PATH=/opt/deps/node_modules",
-                    "-e",
-                    "MONGOMS_DOWNLOAD_DIR=/opt/mongo-cache",
-                    "-e",
-                    "MAVEN_OPTS=-Dmaven.repo.local=/opt/m2",
-                    "-e",
-                    "PATH=/opt/venv/bin:/opt/deps/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                    "-v",
-                    &format!("{}:/workspace", abs_ws.display()),
-                    "-w",
-                    "/workspace",
-                    &image_tag,
-                    "/bin/sh",
-                    "-c",
-                    &preview_cmd,
-                ])
+                .args(&dargs)
                 .output()
                 .await
                 .map_err(|e| {
-                    ApplicationError::Infrastructure(format!("failed starting preview container: {e}"))
+                    ApplicationError::Infrastructure(format!(
+                        "failed starting preview container: {e}"
+                    ))
                 })?;
             if !out.status.success() {
                 return Err(ApplicationError::Infrastructure(format!(
@@ -2455,7 +2490,7 @@ const { MongoMemoryServer } = require("mongodb-memory-server");
         workspace_id: WorkspaceId,
         ai_cfg: AiRuntimeConfig,
         req: AiQuestionRequest,
-        tx: tokio::sync::mpsc::UnboundedSender<AiStreamChunkDto>,
+        tx: tokio::sync::mpsc::Sender<AiStreamChunkDto>,
     ) -> Result<AiQuestionResponse, ApplicationError> {
         self.run_ai_internal(auth, workspace_id, ai_cfg, req, Some(tx))
             .await
@@ -2550,33 +2585,54 @@ const { MongoMemoryServer } = require("mongodb-memory-server");
     }
 
     async fn purge_workspace(&self, workspace_id: WorkspaceId) -> Result<(), ApplicationError> {
-        self.reset_workspace(workspace_id).await?;
         if self.docker_cfg.enabled
             && let Some(docker_bin) = resolve_docker_bin()
         {
             let prefix = workspace_id.as_uuid().simple().to_string();
-            if let Ok(out) = Command::new(&docker_bin)
-                .args(["ps", "-a", "-q", "--filter", &format!("name={prefix}")])
-                .output()
-                .await
-            {
-                let ids: Vec<&str> = std::str::from_utf8(&out.stdout)
-                    .unwrap_or_default()
-                    .lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !ids.is_empty() {
-                    let mut rm_cmd = Command::new(&docker_bin);
-                    rm_cmd.args(["rm", "-f"]);
-                    for id in ids {
-                        rm_cmd.arg(id);
+            let mut ids: Vec<String> = Vec::new();
+            for filter_arg in [
+                format!("label=cloud-ide.workspace={workspace_id}"),
+                format!("name={prefix}"),
+            ] {
+                if let Ok(out) = Command::new(&docker_bin)
+                    .args(["ps", "-a", "-q", "--filter", &filter_arg])
+                    .output()
+                    .await
+                {
+                    for id in std::str::from_utf8(&out.stdout)
+                        .unwrap_or_default()
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !ids.iter().any(|existing| existing == id) {
+                            ids.push(id.to_string());
+                        }
                     }
-                    let _ = rm_cmd.output().await;
+                }
+            }
+            if !ids.is_empty() {
+                let mut rm_cmd = Command::new(&docker_bin);
+                rm_cmd.args(["rm", "-f"]);
+                for id in &ids {
+                    rm_cmd.arg(id);
+                }
+                match rm_cmd.output().await {
+                    Ok(out) if !out.status.success() => {
+                        warn!(
+                            workspace_id = %workspace_id,
+                            stderr = %String::from_utf8_lossy(&out.stderr),
+                            "docker container cleanup reported non-zero status"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(workspace_id = %workspace_id, error = %err, "docker container cleanup failed");
+                    }
+                    _ => {}
                 }
             }
         }
-        Ok(())
+        self.reset_workspace(workspace_id).await
     }
 
     async fn reset_workspace_code(
@@ -2758,6 +2814,7 @@ const { MongoMemoryServer } = require("mongodb-memory-server");
         let grader = IsolatedHiddenGrader {
             data_root: self.data_root.clone(),
             docker_cfg: self.docker_cfg.clone(),
+            sandbox_permits: Arc::clone(&self.sandbox_permits),
         };
         let eval = grader
             .run_hidden_tests(&temp_sub, &ver.repository_digest, Duration::from_secs(30))
@@ -3076,6 +3133,18 @@ fn parse_multi_stack_test_counts(
 ) -> (usize, usize) {
     for line in combined.lines().rev() {
         let lower = line.to_ascii_lowercase();
+        if lower.contains("% tests passed") && lower.contains(" out of ") {
+            let total_n = lower
+                .split(" out of ")
+                .nth(1)
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let fail_n = parse_trailing_number_before(&lower, " tests failed").unwrap_or(0);
+            if total_n > 0 {
+                return (total_n.saturating_sub(fail_n), total_n.max(expected_total));
+            }
+        }
         if lower.contains("tests:") && lower.contains(" total") {
             let total_n = parse_trailing_number_before(&lower, " total").unwrap_or(0);
             let pass_n = parse_trailing_number_before(&lower, " passed").unwrap_or(0);
@@ -3123,7 +3192,7 @@ fn parse_multi_stack_test_counts(
                 );
             }
         }
-        if lower.contains("passed") && (lower.contains("failed") || lower.contains("====")) {
+        if lower.contains(" passed") {
             let p = parse_trailing_number_before(&lower, " passed").unwrap_or(0);
             let f = parse_trailing_number_before(&lower, " failed").unwrap_or(0);
             if p + f > 0 {
@@ -3134,17 +3203,35 @@ fn parse_multi_stack_test_counts(
 
     let mut pass_count = 0usize;
     let mut fail_count = 0usize;
+    let mut tap_total = 0usize;
+    let mut tap_pass = 0usize;
     for line in combined.lines() {
         let t = line.trim();
-        if t.starts_with("✔ ") || t.starts_with("✓ ") || t.starts_with("ok ") {
+        if let Some(rest) = t.strip_prefix("# tests ") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                tap_total = tap_total.max(n);
+            }
+        } else if let Some(rest) = t.strip_prefix("# pass ") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                tap_pass = tap_pass.max(n);
+            }
+        } else if t.starts_with("✔ ") || t.starts_with("✓ ") || t.starts_with("ok ") {
             pass_count += 1;
         } else if t.starts_with("✖ ") || t.starts_with("✕ ") || t.starts_with("not ok ") {
             fail_count += 1;
         }
     }
+    if tap_total > 0 {
+        let eff_total = tap_total.max(expected_total);
+        return (tap_pass.min(eff_total), eff_total);
+    }
     let observed = pass_count + fail_count;
-    let total = expected_total.max(observed).max(1);
-    let passed = if succeeded && observed == 0 {
+    let total = expected_total.max(observed);
+    let lower_all = combined.to_ascii_lowercase();
+    let explicit_all_ok = succeeded
+        && (lower_all.contains("all ")
+            && (lower_all.contains("passed") || lower_all.contains("succeeded")));
+    let passed = if explicit_all_ok && observed == 0 && total > 0 {
         total
     } else {
         pass_count.min(total)
@@ -3497,11 +3584,22 @@ async fn run_docker_ephemeral(
     let docker_bin = resolve_docker_bin()
         .ok_or_else(|| "docker CLI not found while DOCKER_EXECUTION_ENABLED=true".to_string())?;
     let abs_ws = abs_data_root(ws_dir);
+    let ws_label = abs_ws
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ephemeral");
     let mut cmd = Command::new(docker_bin);
     cmd.args([
         "run",
         "--rm",
         "--init",
+        "--label",
+        &format!("cloud-ide.workspace={ws_label}"),
+        "--user",
+        "65532:65532",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,nosuid,nodev,size=256m",
         "--network=none",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
@@ -3543,6 +3641,100 @@ async fn run_docker_ephemeral(
     Ok((exit_code, stdout, stderr))
 }
 
+fn resolve_safe_workspace_path(
+    ws_dir: &Path,
+    relative_path: &str,
+) -> Result<(String, PathBuf), String> {
+    let clean = normalize_workspace_relative_path(relative_path)
+        .map_err(|_| "invalid workspace relative path".to_string())?;
+    let clean_str = clean.to_string_lossy().replace('\\', "/");
+    if ai_gateway::is_hidden_or_restricted_path(&clean_str) {
+        return Err("restricted path".to_string());
+    }
+    let canon_ws = fs::canonicalize(ws_dir).unwrap_or_else(|_| abs_data_root(ws_dir));
+    let mut cur = canon_ws.clone();
+    for comp in clean.components() {
+        cur.push(comp);
+        if let Ok(meta) = cur.symlink_metadata()
+            && meta.file_type().is_symlink()
+        {
+            return Err("symbolic links inside workspace are disallowed".to_string());
+        }
+    }
+    if cur.exists() {
+        let canon_target = fs::canonicalize(&cur).map_err(|_| "invalid path".to_string())?;
+        if !canon_target.starts_with(&canon_ws) {
+            return Err("path escapes workspace root".to_string());
+        }
+    }
+    Ok((clean_str, ws_dir.join(&clean)))
+}
+
+fn overlay_pristine_locked_for_ws(data_root: &Path, ws_dir: &Path) -> Result<(), String> {
+    let raw = fs::read_to_string(ws_dir.join(".ws_meta.json")).map_err(|e| e.to_string())?;
+    let meta: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let digest = meta["repository_digest"]
+        .as_str()
+        .ok_or_else(|| "missing repository_digest".to_string())?;
+    overlay_pristine_locked_files(data_root, digest, ws_dir)
+}
+
+fn overlay_pristine_locked_files(
+    data_root: &Path,
+    digest: &str,
+    target_dir: &Path,
+) -> Result<(), String> {
+    let base_dir = data_root.join("base-repos").join(sanitize_digest(digest));
+    if !base_dir.exists() {
+        return Ok(());
+    }
+    for rel in list_relative_files(&base_dir) {
+        if is_locked_workspace_file(&rel) {
+            let src = base_dir.join(&rel);
+            let dst = target_dir.join(&rel);
+            if let Some(parent) = dst.parent() {
+                let _ = set_dir_mode_rw(parent);
+                let _ = fs::create_dir_all(parent);
+            }
+            if dst.exists() {
+                let _ = restore_writable_file(&dst);
+            }
+            fs::copy(&src, &dst).map_err(|e| format!("failed restoring locked {rel}: {e}"))?;
+        }
+    }
+    enforce_locked_os_permissions(target_dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_dir_mode_rw(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if dir.exists() {
+        let mut perms = fs::metadata(dir)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(dir, perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_dir_mode_rw(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restore_writable_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(path, perms)
+}
+
+#[cfg(not(unix))]
+fn restore_writable_file(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 fn cow_link_or_copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     cow_link_or_copy_dir_inner(src, dst, src)
 }
@@ -3551,6 +3743,9 @@ fn cow_link_or_copy_dir_inner(src: &Path, dst: &Path, root: &Path) -> std::io::R
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -3591,15 +3786,72 @@ fn restrict_hidden_dir_permissions(_dir: &Path) {}
 #[cfg(unix)]
 fn enforce_locked_os_permissions(ws_dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
+    // Sticky bit + writable unlocked dirs allow UID 65532 sandbox writes while blocking unlink/rename of owner-locked root files.
+    if let Ok(meta) = fs::metadata(ws_dir) {
+        let mut perms = meta.permissions();
+        perms.set_mode(0o1777);
+        let _ = fs::set_permissions(ws_dir, perms);
+    }
     for rel in list_relative_files(ws_dir) {
-        if is_locked_workspace_file(&rel) {
-            let full = ws_dir.join(&rel);
-            if let Ok(meta) = fs::metadata(&full) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o444);
-                let _ = fs::set_permissions(&full, perms);
+        let full = ws_dir.join(&rel);
+        if let Ok(meta) = full.symlink_metadata() {
+            if meta.file_type().is_symlink() {
+                continue;
             }
+            let mut perms = meta.permissions();
+            if is_locked_workspace_file(&rel) {
+                perms.set_mode(0o444);
+            } else {
+                perms.set_mode(0o666);
+            }
+            let _ = fs::set_permissions(&full, perms);
         }
+    }
+    for dir_rel in ["test", "tests", "backend/tests", "src/test"] {
+        let d = ws_dir.join(dir_rel);
+        if d.exists()
+            && d.is_dir()
+            && let Ok(meta) = fs::metadata(&d)
+        {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o555);
+            let _ = fs::set_permissions(&d, perms);
+        }
+    }
+    enforce_unlocked_dirs_writable(ws_dir, ws_dir);
+}
+
+#[cfg(unix)]
+fn enforce_unlocked_dirs_writable(base: &Path, dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) || !p.is_dir() {
+            continue;
+        }
+        let Ok(rel) = p.strip_prefix(base) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if matches!(
+            rel_str.as_str(),
+            "test" | "tests" | "backend/tests" | "src/test"
+        ) || rel_str.starts_with("test/")
+            || rel_str.starts_with("tests/")
+            || rel_str.starts_with("backend/tests/")
+            || rel_str.starts_with("src/test/")
+        {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&p) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o1777);
+            let _ = fs::set_permissions(&p, perms);
+        }
+        enforce_unlocked_dirs_writable(base, &p);
     }
 }
 
@@ -3659,6 +3911,9 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
         return;
     };
     for entry in entries.flatten() {
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -3684,24 +3939,38 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
 }
 
 fn is_locked_workspace_file(relative_path: &str) -> bool {
-    let norm = relative_path.trim_start_matches("./");
-    norm == "README.md"
-        || norm == "AI_ASSISTANT_RULES.md"
-        || norm == "package.json"
-        || norm == "package-lock.json"
-        || norm == "requirements.txt"
-        || norm == "pytest.ini"
-        || norm == "pom.xml"
-        || norm == "mvnw"
-        || norm == "test.sh"
-        || norm == "db/schema.sql"
-        || norm == "db/seed.sql"
-        || norm.starts_with("test/")
-        || norm.starts_with("tests/")
-        || norm.starts_with("backend/tests/")
-        || norm.starts_with("src/test/")
-        || norm.ends_with(".test.js")
-        || norm.ends_with(".spec.js")
+    let Ok(clean) = normalize_workspace_relative_path(relative_path) else {
+        return true;
+    };
+    let norm = clean.to_string_lossy().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    let base_name = lower.rsplit('/').next().unwrap_or(&lower);
+    lower == "readme.md"
+        || lower == "ai_assistant_rules.md"
+        || lower == "package.json"
+        || lower == "package-lock.json"
+        || lower == "requirements.txt"
+        || lower == "pytest.ini"
+        || lower == "pom.xml"
+        || lower == "mvnw"
+        || lower == "test.sh"
+        || lower == "cmakelists.txt"
+        || lower == "makefile"
+        || lower == "build.gradle"
+        || lower == "db/schema.sql"
+        || lower == "db/seed.sql"
+        || lower.starts_with("test/")
+        || lower.starts_with("tests/")
+        || lower.contains("/tests/")
+        || lower.starts_with("backend/tests/")
+        || lower.starts_with("src/test/")
+        || base_name.starts_with("test_") && base_name.ends_with(".py")
+        || base_name.ends_with("_test.py")
+        || lower.ends_with(".test.js")
+        || lower.ends_with(".spec.js")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".test.mjs")
 }
 
 fn is_binary_runtime_artifact(name: &str) -> bool {
@@ -3726,6 +3995,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -4090,8 +4362,20 @@ mod tests {
             (6, 6)
         );
         assert_eq!(
+            parse_multi_stack_test_counts("100% tests passed, 0 tests failed out of 5", 5, true),
+            (5, 5)
+        );
+        assert_eq!(
+            parse_multi_stack_test_counts("# tests 4\n# pass 3\n# fail 1", 4, false),
+            (3, 4)
+        );
+        assert_eq!(
             parse_multi_stack_test_counts("All 6 checks succeeded", 6, true),
             (6, 6)
+        );
+        assert_eq!(
+            parse_multi_stack_test_counts("done cleanly", 6, true),
+            (0, 6)
         );
         assert!(is_locked_workspace_file("AI_ASSISTANT_RULES.md"));
         assert!(is_locked_workspace_file("backend/tests/test_returns.py"));
@@ -4114,6 +4398,60 @@ mod tests {
 
         rt.purge_workspace(ws_id).await.unwrap();
         assert!(!ws_dir.exists());
+
+        restore_writable_permissions(&temp_root);
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn sandbox_path_guard_blocks_symlinks_metadata_and_host_shell_fallback() {
+        let temp_root = std::env::temp_dir().join(format!("ws-sec-{}", Uuid::new_v4()));
+        let ws_id = WorkspaceId::new_v4();
+        let ws_dir = temp_root.join("workspaces").join(ws_id.to_string());
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(ws_dir.join(".ws_meta.json"), "{}").unwrap();
+        fs::write(ws_dir.join("index.js"), "console.log(1);").unwrap();
+
+        assert!(resolve_safe_workspace_path(&ws_dir, "./.ws_meta.json").is_err());
+        assert!(resolve_safe_workspace_path(&ws_dir, "../escape").is_err());
+        assert_eq!(
+            resolve_safe_workspace_path(&ws_dir, "./index.js")
+                .unwrap()
+                .0,
+            "index.js"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = temp_root.join("host_secret.txt");
+            fs::write(&outside, "secret").unwrap();
+            std::os::unix::fs::symlink(&outside, ws_dir.join("leak.txt")).unwrap();
+            assert!(resolve_safe_workspace_path(&ws_dir, "leak.txt").is_err());
+        }
+
+        // Verify RuntimeWorkspaceTools fails closed when Docker execution is disabled.
+        let rt = LightweightOnDemandRuntime::new_with_docker(
+            temp_root.clone(),
+            "http://127.0.0.1:8090",
+            DockerRuntimeConfig::disabled(),
+        )
+        .unwrap();
+        let entry = rt
+            .ensure_workspace_entry(
+                ws_id,
+                Some(OrganizationId::new_v4()),
+                Some(CandidateId::new_v4()),
+                Some(0),
+                None,
+            )
+            .unwrap();
+        let tools = RuntimeWorkspaceTools {
+            entry,
+            data_root: temp_root.clone(),
+            docker_cfg: DockerRuntimeConfig::disabled(),
+        };
+        let cmd_err = tools.run_command("echo hello").await.unwrap_err();
+        assert!(cmd_err.contains("Docker execution"));
 
         restore_writable_permissions(&temp_root);
         let _ = fs::remove_dir_all(&temp_root);

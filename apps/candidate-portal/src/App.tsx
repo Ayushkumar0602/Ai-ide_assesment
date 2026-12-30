@@ -453,6 +453,10 @@ export function CandidateShell(_props: CandidateShellProps) {
 
   const finalizeToCompletedState = useCallback(
     (conc: CandidateConclusionSummary, sub?: SubmissionResult | null) => {
+      for (const [tKey, timer] of Object.entries(autoSaveTimersRef.current)) {
+        clearTimeout(timer);
+        delete autoSaveTimersRef.current[tKey];
+      }
       if (aiSocketRef.current) {
         aiSocketRef.current.close();
         aiSocketRef.current = null;
@@ -594,6 +598,17 @@ export function CandidateShell(_props: CandidateShellProps) {
       }
     };
 
+    const handleWindowBlur = () => {
+      if (policy.track_tab_switches) {
+        const now = Date.now();
+        if (now - lastBlurAtRef.current < 2000) return;
+        lastBlurAtRef.current = now;
+        void sendMonitoringEvent("tab_blur", "Candidate window lost focus");
+        setMonitoringNotice("Window focus loss detected and logged to session monitoring.");
+        setTimeout(() => setMonitoringNotice(null), 4000);
+      }
+    };
+
     const handlePaste = (ev: ClipboardEvent) => {
       if (policy.track_copy_paste) {
         const len = ev.clipboardData?.getData("text")?.length ?? 0;
@@ -604,6 +619,7 @@ export function CandidateShell(_props: CandidateShellProps) {
     };
 
     document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("blur", handleWindowBlur);
     window.addEventListener("paste", handlePaste);
     const hb = setInterval(() => {
       void sendMonitoringEvent("heartbeat", "Candidate session active");
@@ -611,6 +627,7 @@ export function CandidateShell(_props: CandidateShellProps) {
 
     return () => {
       document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("blur", handleWindowBlur);
       window.removeEventListener("paste", handlePaste);
       clearInterval(hb);
     };
@@ -871,12 +888,14 @@ export function CandidateShell(_props: CandidateShellProps) {
           setStage(parsed.invite.status === "STARTED" ? "ide" : "lobby");
           void loadWorkspaceData(parsed.invite.workspace_id, parsed.bearer_token).catch(() => {
             sessionStorage.removeItem("candidate_session");
+            sessionStorage.removeItem("candidate_ws");
             setStage("login");
           });
           return;
         }
       } catch {
         sessionStorage.removeItem("candidate_session");
+        sessionStorage.removeItem("candidate_ws");
       }
     }
 
@@ -3481,7 +3500,11 @@ export function CandidateShell(_props: CandidateShellProps) {
                         Refresh Logs
                       </button>
                       <a
-                        href={runtime.preview_url}
+                        href={
+                          token && runtime.preview_url
+                            ? `${runtime.preview_url}${runtime.preview_url.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`
+                            : runtime.preview_url
+                        }
                         target="_blank"
                         rel="noreferrer"
                         style={{ color: "#4f9cf9", textDecoration: "none", flexShrink: 0 }}
@@ -3493,7 +3516,11 @@ export function CandidateShell(_props: CandidateShellProps) {
                   <iframe
                     key={previewKey}
                     title="Application Preview"
-                    src={runtime.preview_url}
+                    src={
+                      token && runtime.preview_url
+                        ? `${runtime.preview_url}${runtime.preview_url.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`
+                        : runtime.preview_url
+                    }
                     style={{ flex: 1, border: "none", width: "100%", background: "#ffffff" }}
                   />
                   {runtime.preview_logs && (

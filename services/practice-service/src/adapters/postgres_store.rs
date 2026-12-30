@@ -22,8 +22,12 @@ impl PostgresPracticeStore {
         sqlx::raw_sql(include_str!("../../migrations/0001_practice_schema.sql"))
             .execute(&self.pool)
             .await
+            .map_err(|e| PracticeServiceError::Storage(format!("migration 0001 failed: {e}")))?;
+        sqlx::raw_sql(include_str!("../../migrations/0002_practice_security.sql"))
+            .execute(&self.pool)
+            .await
             .map(|_| ())
-            .map_err(|e| PracticeServiceError::Storage(format!("migration failed: {e}")))
+            .map_err(|e| PracticeServiceError::Storage(format!("migration 0002 failed: {e}")))
     }
 }
 
@@ -161,7 +165,7 @@ impl PracticeAttemptStorePort for PostgresPracticeStore {
         .bind(attempt.control_plane_invite_id)
         .bind(&attempt.control_plane_invite_code)
         .bind(attempt.control_plane_workspace_id)
-        .bind(&attempt.control_plane_bearer_token)
+        .bind(None::<&str>)
         .bind(i32::try_from(attempt.passed_tests).unwrap_or(0))
         .bind(i32::try_from(attempt.total_tests).unwrap_or(0))
         .bind(attempt.duration_seconds.and_then(|d| i32::try_from(d).ok()))
@@ -197,13 +201,14 @@ impl PracticeAttemptStorePort for PostgresPracticeStore {
                 candidate_modified_files = $10,
                 tab_switch_count = $11,
                 paste_event_count = $12,
-                submitted_at = $13
+                submitted_at = $13,
+                state_version = state_version + 1
             WHERE attempt_id = $1
             "#,
         )
         .bind(attempt.attempt_id)
         .bind(attempt.status.as_str())
-        .bind(&attempt.control_plane_bearer_token)
+        .bind(None::<&str>)
         .bind(i32::try_from(attempt.passed_tests).unwrap_or(0))
         .bind(i32::try_from(attempt.total_tests).unwrap_or(0))
         .bind(attempt.duration_seconds.and_then(|d| i32::try_from(d).ok()))
@@ -289,20 +294,28 @@ impl PracticeAttemptStorePort for PostgresPracticeStore {
         &self,
         attempt_id: Uuid,
     ) -> Result<Option<PracticeAttempt>, PracticeServiceError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| PracticeServiceError::Storage(format!("begin tx error: {e}")))?;
         let existing = self.get_attempt(attempt_id).await?;
         if existing.is_none() {
             return Ok(None);
         }
         sqlx::query("DELETE FROM practice_ai_reviews WHERE attempt_id = $1")
             .bind(attempt_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| PracticeServiceError::Storage(format!("delete review error: {e}")))?;
         sqlx::query("DELETE FROM practice_attempts WHERE attempt_id = $1")
             .bind(attempt_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| PracticeServiceError::Storage(format!("delete_attempt error: {e}")))?;
+        tx.commit()
+            .await
+            .map_err(|e| PracticeServiceError::Storage(format!("commit tx error: {e}")))?;
         Ok(existing)
     }
 

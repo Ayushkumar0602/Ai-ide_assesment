@@ -973,10 +973,38 @@ impl InviteMonitoringRepository for PostgresControlPlaneStore {
     ) -> Result<(), PortError> {
         sqlx::query(
             "UPDATE candidate_invites
-             SET status = 'SUBMITTED', submission_score = $2, submitted_at = $3, last_heartbeat_at = $3
-             WHERE workspace_id = $1",
+             SET status = 'SUBMITTED',
+                 submission_score = $2,
+                 submitted_at = COALESCE(submitted_at, $3),
+                 last_heartbeat_at = $3,
+                 state_version = state_version + 1
+             WHERE workspace_id = $1 AND status <> 'SUBMITTED'",
         )
         .bind(workspace_id.as_uuid())
+        .bind(score)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn mark_invite_submitted_by_id(
+        &self,
+        invite_id: Uuid,
+        score: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), PortError> {
+        sqlx::query(
+            "UPDATE candidate_invites
+             SET status = 'SUBMITTED',
+                 submission_score = $2,
+                 submitted_at = COALESCE(submitted_at, $3),
+                 last_heartbeat_at = $3,
+                 state_version = state_version + 1
+             WHERE invite_id = $1 AND status <> 'SUBMITTED'",
+        )
+        .bind(invite_id)
         .bind(score)
         .bind(now)
         .execute(&self.pool)
@@ -1288,7 +1316,7 @@ impl InviteMonitoringRepository for PostgresControlPlaneStore {
                 content_digest, passed_tests, total_tests, duration_ms, candidate_visible_summary,
                 hidden_report_json, code_diff_json, submitted_at
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-            ON CONFLICT (submission_id) DO NOTHING",
+            ON CONFLICT (workspace_id) DO NOTHING",
         )
         .bind(record.submission_id)
         .bind(record.invite_id)
@@ -1441,7 +1469,6 @@ impl InviteMonitoringRepository for PostgresControlPlaneStore {
             "SELECT * FROM candidate_invites
              WHERE status NOT IN ('SUBMITTED', 'LOCKED')
                AND started_at IS NOT NULL
-               AND workspace_id IS NOT NULL
                AND COALESCE((monitoring_policy->>'enforce_timer_expiry')::boolean, true) = true
                AND (started_at + make_interval(mins => duration_minutes)) <= $1
              ORDER BY started_at ASC

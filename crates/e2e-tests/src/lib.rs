@@ -719,8 +719,9 @@ mod tests {
             GatewayState::new(preview_reg, "https://portal.platform.example").unwrap(),
         );
 
-        let auth_a_hdr = serde_json::to_string(&auth_a).unwrap();
-        let auth_b_hdr = serde_json::to_string(&auth_b).unwrap();
+        let codec = platform_security::SignedTokenCodec::from_env();
+        let auth_a_hdr = codec.issue(&auth_a);
+        let auth_b_hdr = codec.issue(&auth_b);
 
         let pv_ok = gw
             .clone()

@@ -11,6 +11,10 @@ pub enum PracticeDomainError {
     AttemptNotFound(Uuid),
     #[error("invalid learner handle or request: {0}")]
     Validation(String),
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     #[error("solution and post-test debrief unlock only after submission")]
     SolutionLockedUntilSubmitted,
 }
@@ -119,7 +123,7 @@ pub struct PracticeAttempt {
     pub control_plane_invite_id: Uuid,
     pub control_plane_invite_code: String,
     pub control_plane_workspace_id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub control_plane_bearer_token: Option<String>,
     pub passed_tests: u32,
     pub total_tests: u32,

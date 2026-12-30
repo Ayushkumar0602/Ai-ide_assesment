@@ -51,6 +51,7 @@ pub struct DockerRuntimeConfig {
     pub run_memory_limit: String,
     pub run_cpu_limit: String,
     pub run_pids_limit: u32,
+    pub max_concurrent_containers: usize,
     pub node_base_image: String,
     pub node_mongo_base_image: String,
     pub python_base_image: String,
@@ -66,9 +67,10 @@ impl Default for DockerRuntimeConfig {
             pull_policy: DockerPullPolicy::IfNotPresent,
             registry_prefix: String::new(),
             assessment_repo: String::new(),
-            run_memory_limit: "1536m".to_string(),
-            run_cpu_limit: "1.5".to_string(),
-            run_pids_limit: 256,
+            run_memory_limit: "768m".to_string(),
+            run_cpu_limit: "1.0".to_string(),
+            run_pids_limit: 128,
+            max_concurrent_containers: 4,
             node_base_image: "node:22-alpine".to_string(),
             node_mongo_base_image: "node:22-bookworm-slim".to_string(),
             python_base_image: "python:3.12-slim".to_string(),
@@ -111,6 +113,12 @@ impl DockerRuntimeConfig {
             && pids >= 32
         {
             cfg.run_pids_limit = pids;
+        }
+        if let Ok(v) = std::env::var("MAX_CONCURRENT_SANDBOX_CONTAINERS")
+            && let Ok(max_c) = v.trim().parse::<usize>()
+            && max_c >= 1
+        {
+            cfg.max_concurrent_containers = max_c.min(64);
         }
         for (env_key, field) in [
             ("DOCKER_NODE_BASE_IMAGE", &mut cfg.node_base_image),

@@ -132,6 +132,20 @@ struct SignedTokenClaims {
     ctx: AuthContext,
 }
 
+/// Returns true when running in a non-local staging/production environment.
+#[must_use]
+pub fn is_prod_runtime() -> bool {
+    std::env::var("RUNTIME_ENV")
+        .ok()
+        .or_else(|| std::env::var("CLOUD_IDE_ENV").ok())
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "prod" | "production" | "staging"
+            )
+        })
+}
+
 /// Cryptographic HMAC-SHA256 token codec (`v1.<payload_b64>.<sig_b64>`) preventing unsigned token forgery.
 #[derive(Clone)]
 pub struct SignedTokenCodec {
@@ -148,13 +162,42 @@ impl SignedTokenCodec {
         }
     }
 
+    pub fn from_env_strict(require_configured: bool) -> Result<Self, String> {
+        let configured = std::env::var("AUTH_SIGNING_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match configured {
+            Some(secret) => {
+                if require_configured
+                    && (secret == "dev-only-change-in-prod-signing-key-32bytes"
+                        || secret.len() < 32)
+                {
+                    return Err(
+                        "AUTH_SIGNING_SECRET must be a non-default secret (>=32 chars) in production"
+                            .to_string(),
+                    );
+                }
+                Ok(Self::new(secret.into_bytes(), 12 * 3600))
+            }
+            None if require_configured => Err(
+                "AUTH_SIGNING_SECRET is required when running in production/staging".to_string(),
+            ),
+            None => Ok(Self::new(
+                b"dev-only-change-in-prod-signing-key-32bytes".to_vec(),
+                12 * 3600,
+            )),
+        }
+    }
+
     #[must_use]
     pub fn from_env() -> Self {
-        let secret = std::env::var("AUTH_SIGNING_SECRET")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "dev-only-change-in-prod-signing-key-32bytes".to_string());
-        Self::new(secret.into_bytes(), 12 * 3600)
+        Self::from_env_strict(false).unwrap_or_else(|_| {
+            Self::new(
+                b"dev-only-change-in-prod-signing-key-32bytes".to_vec(),
+                12 * 3600,
+            )
+        })
     }
 
     #[must_use]
@@ -199,10 +242,65 @@ impl SignedTokenCodec {
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        if claims.exp < now_secs {
+        if claims.exp <= now_secs {
             return Err("token expired".to_string());
         }
         Ok(claims.ctx)
+    }
+
+    #[must_use]
+    pub fn issue_scoped_claim(&self, scope: &str, subject: &str) -> String {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let payload = serde_json::json!({
+            "v": 1,
+            "scope": scope,
+            "sub": subject,
+            "exp": now_secs.saturating_add(self.ttl_secs),
+        });
+        let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap_or_default());
+        let mac = hmac_sha256(&self.secret, payload_b64.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(mac);
+        format!("c1.{payload_b64}.{sig_b64}")
+    }
+
+    pub fn verify_scoped_claim(&self, expected_scope: &str, token: &str) -> Result<String, String> {
+        let mut parts = token.split('.');
+        let (Some(ver), Some(payload_b64), Some(sig_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err("invalid claim token envelope".to_string());
+        };
+        if ver != "c1" {
+            return Err("unsupported claim token version".to_string());
+        }
+        let provided_sig = URL_SAFE_NO_PAD
+            .decode(sig_b64)
+            .map_err(|_| "invalid claim token signature encoding".to_string())?;
+        let expected_sig = hmac_sha256(&self.secret, payload_b64.as_bytes());
+        if !constant_time_eq(&provided_sig, &expected_sig) {
+            return Err("invalid claim token signature".to_string());
+        }
+        let payload_bytes = URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .map_err(|_| "invalid claim token payload".to_string())?;
+        let val: serde_json::Value = serde_json::from_slice(&payload_bytes)
+            .map_err(|_| "malformed claim token json".to_string())?;
+        if val.get("scope").and_then(|v| v.as_str()) != Some(expected_scope) {
+            return Err("claim token scope mismatch".to_string());
+        }
+        let exp = val.get("exp").and_then(|v| v.as_u64()).unwrap_or(0);
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if exp <= now_secs {
+            return Err("claim token expired".to_string());
+        }
+        val.get("sub")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .ok_or_else(|| "missing claim subject".to_string())
     }
 }
 
@@ -321,5 +419,22 @@ mod tests {
         let tampered: String = chars.into_iter().collect();
         assert!(codec.verify(&tampered).is_err());
         assert!(codec.verify("raw:unsigned:token").is_err());
+    }
+
+    #[test]
+    fn scoped_claim_tokens_verify_scope_and_signature() {
+        let codec = SignedTokenCodec::new(b"test-secret-key-32-bytes-minimum".to_vec(), 300);
+        let tok = codec.issue_scoped_claim("practice-learner", "alice");
+        assert!(tok.starts_with("c1."));
+        assert_eq!(
+            codec.verify_scoped_claim("practice-learner", &tok).unwrap(),
+            "alice"
+        );
+        assert!(codec.verify_scoped_claim("other-scope", &tok).is_err());
+        assert!(
+            codec
+                .verify_scoped_claim("practice-learner", "c1.tampered.sig")
+                .is_err()
+        );
     }
 }

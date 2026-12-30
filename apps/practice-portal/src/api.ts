@@ -19,14 +19,78 @@ const BASE_URL =
 export const CANDIDATE_PORTAL_URL =
   import.meta.env.VITE_CANDIDATE_PORTAL_URL?.replace(/\/$/, "") ?? `${ORIGIN_HOST}:5174`;
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(`${BASE_URL}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
+const SESSION_TOKENS_KEY = "practice_session_tokens";
+
+function loadTokenMap(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(SESSION_TOKENS_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveTokenForHandle(handle: string, token: string): void {
+  try {
+    const map = loadTokenMap();
+    map[handle] = token;
+    localStorage.setItem(SESSION_TOKENS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function normalizeHandle(handle?: string): string {
+  return (handle ?? localStorage.getItem("practice_handle") ?? "guest").trim().toLowerCase() || "guest";
+}
+
+async function ensureSessionToken(handle?: string, forceRefresh = false): Promise<string> {
+  const clean = normalizeHandle(handle);
+  if (!forceRefresh) {
+    const cached = loadTokenMap()[clean];
+    if (cached) return cached;
+  }
+  const resp = await fetch(`${BASE_URL}/v1/practice/session`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ learner_handle: clean }),
   });
+  const data = (await resp.json()) as { token?: string; message?: string; error?: string };
+  if (!resp.ok || !data.token) {
+    throw new Error(data.message || data.error || `Failed creating practice session (${resp.status})`);
+  }
+  saveTokenForHandle(clean, data.token);
+  return data.token;
+}
+
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit & { learnerHandle?: string; authOptional?: boolean },
+): Promise<T> {
+  const handle = normalizeHandle(init?.learnerHandle);
+  let token = init?.authOptional
+    ? loadTokenMap()[handle]
+    : await ensureSessionToken(handle);
+
+  const doFetch = async (tok?: string) => {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...((init?.headers as Record<string, string>) ?? {}),
+    };
+    if (tok) {
+      headers.Authorization = `Bearer ${tok}`;
+    }
+    return fetch(`${BASE_URL}${path}`, {
+      ...init,
+      headers,
+    });
+  };
+
+  let resp = await doFetch(token);
+  if (resp.status === 401 && !init?.authOptional) {
+    token = await ensureSessionToken(handle, true);
+    resp = await doFetch(token);
+  }
   const text = await resp.text();
   let parsed: unknown = null;
   try {
@@ -63,9 +127,9 @@ export function buildCandidateIdeLaunchUrl(attempt: PracticeAttempt): string {
 
 export const practiceApi = {
   listChallenges(learnerHandle: string) {
-    return requestJson<PracticeChallengeCatalogItem[]>(
-      `/v1/practice/challenges?learner_handle=${encodeURIComponent(learnerHandle)}`,
-    );
+    return requestJson<PracticeChallengeCatalogItem[]>("/v1/practice/challenges", {
+      learnerHandle,
+    });
   },
   syncChallenges() {
     return requestJson<ChallengeDescriptor[]>("/v1/practice/challenges/sync", {
@@ -77,17 +141,17 @@ export const practiceApi = {
       `/v1/practice/challenges/${encodeURIComponent(slug)}/start`,
       {
         method: "POST",
+        learnerHandle,
         body: JSON.stringify({
-          learner_handle: learnerHandle,
           ai_mode: aiMode,
         }),
       },
     );
   },
   listAttempts(learnerHandle: string) {
-    return requestJson<PracticeAttempt[]>(
-      `/v1/practice/attempts?learner_handle=${encodeURIComponent(learnerHandle)}`,
-    );
+    return requestJson<PracticeAttempt[]>("/v1/practice/attempts", {
+      learnerHandle,
+    });
   },
   getAttemptAnalysis(attemptId: string) {
     return requestJson<AttemptAnalysisReport>(
@@ -101,9 +165,9 @@ export const practiceApi = {
     );
   },
   getLearnerSummary(learnerHandle: string) {
-    return requestJson<LearnerAnalyticsSummary>(
-      `/v1/practice/analytics/summary?learner_handle=${encodeURIComponent(learnerHandle)}`,
-    );
+    return requestJson<LearnerAnalyticsSummary>("/v1/practice/analytics/summary", {
+      learnerHandle,
+    });
   },
   deleteAttempt(attemptId: string) {
     return requestJson<void>(`/v1/practice/attempts/${encodeURIComponent(attemptId)}`, {

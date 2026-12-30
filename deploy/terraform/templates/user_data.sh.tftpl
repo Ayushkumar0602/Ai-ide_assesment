@@ -11,13 +11,60 @@ if [ ! -f /swapfile ]; then
   echo '/swapfile swap swap defaults 0 0' >> /etc/fstab
 fi
 
-# 2. Install runtime packages (no secrets stored in user_data)
-dnf install -y docker git amazon-ecr-credential-helper
+# 2. Install runtime packages and create dedicated unprivileged service user
+dnf install -y docker git amazon-ecr-credential-helper iptables-nft openssl
 systemctl enable --now docker
 usermod -aG docker ec2-user
 
-mkdir -p /root/.docker /opt/cloud-ide/bin /opt/cloud-ide/web /var/lib/cloud-ide /var/lib/cloud-ide/pgdata
-chmod 755 /opt/cloud-ide /var/lib/cloud-ide
+if ! id -u cloudide >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /sbin/nologin cloudide
+fi
+
+# Block all Docker containers from reaching EC2 IMDSv2 (169.254.169.254 / fd00:ec2::254)
+cat >/usr/local/sbin/cloud-ide-netfilter.sh <<'NFEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+iptables -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
+if command -v ip6tables >/dev/null 2>&1; then
+  ip6tables -C DOCKER-USER -d fd00:ec2::254/128 -j DROP 2>/dev/null || ip6tables -I DOCKER-USER 1 -d fd00:ec2::254/128 -j DROP
+fi
+NFEOF
+chmod 750 /usr/local/sbin/cloud-ide-netfilter.sh
+/usr/local/sbin/cloud-ide-netfilter.sh
+
+cat >/etc/systemd/system/cloud-ide-netfilter.service <<'NFUNIT'
+[Unit]
+Description=Enforce DOCKER-USER IMDS isolation rules
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloud-ide-netfilter.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+NFUNIT
+
+if ! docker network inspect cloud-ide-preview >/dev/null 2>&1; then
+  docker network create --driver bridge --opt com.docker.network.bridge.enable_icc=false cloud-ide-preview
+fi
+
+mkdir -p /root/.docker /opt/cloud-ide/bin /opt/cloud-ide/web /var/lib/cloud-ide /var/lib/cloud-ide/pgdata /var/lib/cloud-ide/backups
+# Mount persistent encrypted pgdata EBS volume when attached
+PG_DEV=""
+if [ -b /dev/nvme1n1 ]; then PG_DEV=/dev/nvme1n1; elif [ -b /dev/xvdf ]; then PG_DEV=/dev/xvdf; fi
+if [ -n "$PG_DEV" ] && ! mountpoint -q /var/lib/cloud-ide/pgdata; then
+  if ! blkid "$PG_DEV" >/dev/null 2>&1; then
+    mkfs.xfs -f "$PG_DEV"
+  fi
+  UUID_VAL="$(blkid -s UUID -o value "$PG_DEV")"
+  grep -q "$UUID_VAL" /etc/fstab || echo "UUID=$UUID_VAL /var/lib/cloud-ide/pgdata xfs defaults,nofail 0 2" >> /etc/fstab
+  mount /var/lib/cloud-ide/pgdata
+fi
+chown -R cloudide:cloudide /opt/cloud-ide /var/lib/cloud-ide
+chmod 750 /opt/cloud-ide /var/lib/cloud-ide
 cat >/root/.docker/config.json <<'DOCKERCFG'
 {
   "credHelpers": {
@@ -26,21 +73,47 @@ cat >/root/.docker/config.json <<'DOCKERCFG'
 }
 DOCKERCFG
 
+# Generate random DB & signing secrets on first boot (never hardcoded)
+if [ ! -f /opt/cloud-ide/.env ]; then
+  PG_PASS="$(openssl rand -hex 24)"
+  SIGN_SECRET="$(openssl rand -hex 32)"
+  GW_SECRET="$(openssl rand -hex 24)"
+  REC_KEY="$(openssl rand -hex 20)"
+  cat >/opt/cloud-ide/.env <<ENVEOF
+RUNTIME_ENV=production
+DATABASE_URL=postgres://platform:$PG_PASS@127.0.0.1:5432/cloud_ide
+POSTGRES_PASSWORD=$PG_PASS
+AUTH_SIGNING_SECRET=$SIGN_SECRET
+INTERNAL_GATEWAY_SECRET=$GW_SECRET
+RECRUITER_ACCESS_KEY=$REC_KEY
+GATEWAY_REQUIRE_AUTH=true
+GATEWAY_ALLOW_LOOPBACK=true
+DOCKER_PREVIEW_NETWORK=cloud-ide-preview
+DOCKER_EXECUTION_ENABLED=true
+TRUST_PROXY_HEADERS=true
+HTTP_REQUEST_TIMEOUT_MS=120000
+ENVEOF
+  chown cloudide:cloudide /opt/cloud-ide/.env
+  chmod 600 /opt/cloud-ide/.env
+fi
+
+PG_PASS="$(grep '^POSTGRES_PASSWORD=' /opt/cloud-ide/.env | cut -d= -f2- || openssl rand -hex 24)"
+
 # 3. Start PostgreSQL 16 in Docker with persistent EBS data volume
-docker pull postgres:16-alpine
+docker pull postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
 if ! docker ps -a --format '{{.Names}}' | grep -q '^local-postgres-1$'; then
   docker run -d \
     --name local-postgres-1 \
     --restart unless-stopped \
     -p 127.0.0.1:5432:5432 \
     -e POSTGRES_USER=platform \
-    -e POSTGRES_PASSWORD=platform_dev_password \
+    -e "POSTGRES_PASSWORD=$PG_PASS" \
     -e POSTGRES_DB=cloud_ide \
     -v /var/lib/cloud-ide/pgdata:/var/lib/postgresql/data \
-    postgres:16-alpine
+    postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
 fi
 
-# 4. Pre-pull assessment + platform images using amazon-ecr-credential-helper (IMDSv2 role)
+# 4. Pre-pull assessment + platform images using amazon-ecr-credential-helper (IMDSv2 host role)
 %{ for tag in assessment_image_tags ~}
 if docker pull "${assessment_repo_url}:${tag}"; then
   docker tag "${assessment_repo_url}:${tag}" "cloud-ide-env:${tag}"
@@ -53,12 +126,13 @@ if docker pull "${platform_repo_url}:${platform_image_tag}"; then
   cp -a /tmp/cloud-ide-unpack/bin/* /opt/cloud-ide/bin/
   cp -a /tmp/cloud-ide-unpack/web/* /opt/cloud-ide/web/
   cp /tmp/cloud-ide-unpack/Caddyfile /opt/cloud-ide/Caddyfile
-  chmod +x /opt/cloud-ide/bin/*
+  chown -R cloudide:cloudide /opt/cloud-ide
+  chmod 750 /opt/cloud-ide/bin/*
   rm -rf /tmp/cloud-ide-unpack
 fi
 
 # 5. Start Caddy reverse proxy container for static web portals (:80, :5173, :5174, :5175)
-docker pull caddy:2-alpine
+docker pull caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
 if ! docker ps -a --format '{{.Names}}' | grep -q '^cloud-ide-caddy$'; then
   docker run -d \
     --name cloud-ide-caddy \
@@ -66,20 +140,25 @@ if ! docker ps -a --format '{{.Names}}' | grep -q '^cloud-ide-caddy$'; then
     --network host \
     -v /opt/cloud-ide/Caddyfile:/etc/caddy/Caddyfile:ro \
     -v /opt/cloud-ide/web:/srv:ro \
-    caddy:2-alpine
+    caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
 fi
 
-# 6. Install systemd units for Rust control-plane, edge-gateway, and practice-service
+# 6. Install hardened unprivileged systemd units (non-root user `cloudide`)
 cat >/etc/systemd/system/cloud-ide-edge-gateway.service <<'EOF'
 [Unit]
 Description=Cloud IDE Edge Preview Gateway
-After=network.target docker.service
+After=network.target docker.service cloud-ide-netfilter.service
 Requires=docker.service
 
 [Service]
 Type=simple
+User=cloudide
+Group=cloudide
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
 WorkingDirectory=/opt/cloud-ide
-Environment=HOME=/root
 EnvironmentFile=/opt/cloud-ide/.env
 ExecStart=/opt/cloud-ide/bin/edge-gateway
 Restart=always
@@ -97,8 +176,15 @@ Requires=docker.service
 
 [Service]
 Type=simple
+User=cloudide
+Group=cloudide
+SupplementaryGroups=docker
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/cloud-ide /opt/cloud-ide /run
 WorkingDirectory=/opt/cloud-ide
-Environment=HOME=/root
 EnvironmentFile=/opt/cloud-ide/.env
 ExecStart=/opt/cloud-ide/bin/control-plane-bootstrap
 Restart=always
@@ -116,8 +202,14 @@ Requires=docker.service
 
 [Service]
 Type=simple
+User=cloudide
+Group=cloudide
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/cloud-ide
 WorkingDirectory=/opt/cloud-ide
-Environment=HOME=/root
 EnvironmentFile=/opt/cloud-ide/.env
 ExecStart=/opt/cloud-ide/bin/practice-service
 Restart=always
@@ -128,6 +220,7 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
+systemctl enable --now cloud-ide-netfilter
 systemctl enable cloud-ide-edge-gateway cloud-ide-control-plane cloud-ide-practice
 
 # If /opt/cloud-ide/.env has already been provisioned, start services right away

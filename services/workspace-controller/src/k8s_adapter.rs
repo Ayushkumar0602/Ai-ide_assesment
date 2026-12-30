@@ -17,16 +17,15 @@ use crate::ports::{
 
 mod sha2_digest_helper {
     use platform_types::Sha256Digest;
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
+    use sha2::{Digest, Sha256};
 
     pub fn digest_from_str(input: &str) -> Sha256Digest {
+        let mut hasher = Sha256::new();
+        hasher.update(input.as_bytes());
+        let digest = hasher.finalize();
         let mut hex = String::with_capacity(64);
-        for round in 0..4u64 {
-            let mut h = DefaultHasher::new();
-            input.hash(&mut h);
-            round.hash(&mut h);
-            hex.push_str(&format!("{:016x}", h.finish()));
+        for b in digest {
+            hex.push_str(&format!("{b:02x}"));
         }
         Sha256Digest::parse(format!("sha256:{hex}")).unwrap_or_else(|_| unreachable!())
     }

@@ -2,6 +2,7 @@ use std::{net::SocketAddr, process::ExitCode};
 
 use edge_gateway::{GatewayState, PreviewRouteRegistry, build_preview_router};
 use platform_config::TelemetryConfig;
+use platform_security::{SignedTokenCodec, is_prod_runtime};
 use platform_telemetry::init_tracing;
 use tokio::net::TcpListener;
 use tracing::{error, info};
@@ -23,17 +24,54 @@ async fn main() -> ExitCode {
         }
     };
 
-    let internal_secret = std::env::var("INTERNAL_GATEWAY_SECRET")
+    let is_prod = is_prod_runtime();
+    let token_codec = match SignedTokenCodec::from_env_strict(is_prod) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("edge-gateway configuration error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let configured_secret = std::env::var("INTERNAL_GATEWAY_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let internal_secret = match configured_secret {
+        Some(s) if !is_prod || (s != "local-dev-gateway-secret" && s.len() >= 16) => s,
+        Some(_) => {
+            eprintln!(
+                "edge-gateway configuration error: INTERNAL_GATEWAY_SECRET must be non-default (>=16 chars) in production"
+            );
+            return ExitCode::FAILURE;
+        }
+        None if is_prod => {
+            eprintln!(
+                "edge-gateway configuration error: INTERNAL_GATEWAY_SECRET required in production"
+            );
+            return ExitCode::FAILURE;
+        }
+        None => "local-dev-gateway-secret".to_string(),
+    };
+
+    let local_browser_mode = if is_prod {
+        false
+    } else {
+        std::env::var("GATEWAY_REQUIRE_AUTH").as_deref() != Ok("true")
+    };
+    let allow_loopback =
+        std::env::var("GATEWAY_ALLOW_LOOPBACK").as_deref() == Ok("true") || !is_prod;
+    let portal_origin = std::env::var("PORTAL_ORIGIN")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "local-dev-gateway-secret".to_string());
-    let local_browser_mode = std::env::var("GATEWAY_REQUIRE_AUTH").as_deref() != Ok("true");
+        .unwrap_or_else(|| "http://127.0.0.1:5174".to_string());
 
-    let registry = PreviewRouteRegistry::new("127.0.0.1:8090", true);
-    let state = match GatewayState::new(registry, "http://localhost:5174") {
+    let registry = PreviewRouteRegistry::new("127.0.0.1:8090", allow_loopback);
+    let state = match GatewayState::new(registry, portal_origin) {
         Ok(s) => s
             .with_local_browser_mode(local_browser_mode)
-            .with_internal_secret(internal_secret),
+            .with_internal_secret(internal_secret)
+            .with_token_codec(token_codec),
         Err(e) => {
             eprintln!("failed to build gateway client: {e}");
             return ExitCode::FAILURE;

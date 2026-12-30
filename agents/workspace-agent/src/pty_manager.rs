@@ -134,6 +134,11 @@ impl PtyManager {
                     .unwrap_or_else(|_| self.workspace_root.clone());
                 let short_id = &id.to_string()[..12];
                 let cname = format!("ws-term-{short_id}");
+                let ws_label = self
+                    .workspace_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unknown");
                 let mut c = CommandBuilder::new(docker_bin);
                 c.args([
                     "run",
@@ -142,6 +147,13 @@ impl PtyManager {
                     "--init",
                     "--name",
                     &cname,
+                    "--label",
+                    &format!("cloud-ide.workspace={ws_label}"),
+                    "--user",
+                    "65532:65532",
+                    "--read-only",
+                    "--tmpfs",
+                    "/tmp:rw,nosuid,nodev,size=256m",
                     "--network=none",
                     "--cap-drop=ALL",
                     "--security-opt=no-new-privileges",

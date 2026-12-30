@@ -27,13 +27,15 @@ struct SignedBearerAuthenticator {
 }
 
 impl SignedBearerAuthenticator {
-    fn from_env() -> Self {
+    fn from_env_checked() -> Result<Self, String> {
+        let is_prod = platform_security::is_prod_runtime();
+        let codec = SignedTokenCodec::from_env_strict(is_prod)?;
         let allow_legacy_unverified =
-            std::env::var("ALLOW_LEGACY_UNVERIFIED_TOKENS").as_deref() == Ok("true");
-        Self {
-            codec: SignedTokenCodec::from_env(),
+            !is_prod && std::env::var("ALLOW_LEGACY_UNVERIFIED_TOKENS").as_deref() == Ok("true");
+        Ok(Self {
+            codec,
             allow_legacy_unverified,
-        }
+        })
     }
 }
 
@@ -147,10 +149,18 @@ async fn main() -> ExitCode {
         config.cell_id.clone(),
     ));
 
+    let authenticator = match SignedBearerAuthenticator::from_env_checked() {
+        Ok(a) => Arc::new(a),
+        Err(err) => {
+            error!(error = %err, "authentication codec initialization error");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let api_state = ApiState {
         health,
         control_plane,
-        authenticator: Arc::new(SignedBearerAuthenticator::from_env()),
+        authenticator,
         runtime: Some(runtime),
         invites: Some(pg_store),
     };

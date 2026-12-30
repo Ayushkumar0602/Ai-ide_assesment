@@ -393,12 +393,14 @@ pub trait InteractiveRuntimePort: Send + Sync {
         workspace_id: WorkspaceId,
         ai_config: AiRuntimeConfig,
         req: AiQuestionRequest,
-        tx: tokio::sync::mpsc::UnboundedSender<AiStreamChunkDto>,
+        tx: tokio::sync::mpsc::Sender<AiStreamChunkDto>,
     ) -> Result<AiQuestionResponse, ApplicationError> {
-        let _ = tx.send(AiStreamChunkDto::Status {
-            phase: "thinking".to_string(),
-            message: "Processing agent request...".to_string(),
-        });
+        let _ = tx
+            .send(AiStreamChunkDto::Status {
+                phase: "thinking".to_string(),
+                message: "Processing agent request...".to_string(),
+            })
+            .await;
         self.ask_ai(auth, workspace_id, ai_config, req).await
     }
 
@@ -676,14 +678,19 @@ impl FixedWindowRateLimiter {
 }
 
 fn client_rate_key(headers: &HeaderMap, scope: &str, extra: Option<&str>) -> String {
-    let ip = headers
-        .get("x-forwarded-for")
-        .or_else(|| headers.get("x-real-ip"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("direct");
+    let trust_proxy = std::env::var("TRUST_PROXY_HEADERS").as_deref() == Ok("true");
+    let ip = if trust_proxy {
+        headers
+            .get("x-real-ip")
+            .or_else(|| headers.get("x-forwarded-for"))
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next_back())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("direct")
+    } else {
+        "direct"
+    };
     match extra {
         Some(tag) => format!("{scope}:{ip}:{tag}"),
         None => format!("{scope}:{ip}"),
@@ -1379,7 +1386,7 @@ async fn get_workspace(
     Path(workspace_id): Path<Uuid>,
 ) -> Response {
     let req_id = request_id_from(&headers);
-    match state
+    let ws = match state
         .control_plane
         .get_workspace_ref(
             &auth,
@@ -1388,23 +1395,27 @@ async fn get_workspace(
         )
         .await
     {
-        Ok(w) => {
-            if let Some(rt) = &state.runtime
-                && let Ok(info) = rt.get_workspace_runtime(w.workspace_id).await
-            {
-                return (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "workspace": WorkspaceViewDto::from(w),
-                        "runtime": info,
-                    })),
-                )
-                    .into_response();
-            }
-            (StatusCode::OK, Json(WorkspaceViewDto::from(w))).into_response()
-        }
-        Err(e) => map_app_error(e, &req_id),
+        Ok(w) => w,
+        Err(e) => return map_app_error(e, &req_id),
+    };
+    if let Err(resp) =
+        enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::Access, &req_id).await
+    {
+        return resp;
     }
+    if let Some(rt) = &state.runtime
+        && let Ok(info) = rt.get_workspace_runtime(ws.workspace_id).await
+    {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "workspace": WorkspaceViewDto::from(ws),
+                "runtime": info,
+            })),
+        )
+            .into_response();
+    }
+    (StatusCode::OK, Json(WorkspaceViewDto::from(ws))).into_response()
 }
 
 async fn authorize_workspace_runtime(
@@ -1646,13 +1657,14 @@ async fn auto_finalize_expired_invite(
         let _ = rt.purge_workspace(ws_id).await;
     }
     let score = format!("{}/{}", invite.last_test_passed, invite.last_test_total);
-    let _ = inv_repo
-        .mark_submitted(
-            invite.workspace_id.unwrap_or_else(WorkspaceId::new_v4),
-            &score,
-            chrono::Utc::now(),
-        )
-        .await;
+    let now = chrono::Utc::now();
+    if let Some(ws_id) = invite.workspace_id {
+        let _ = inv_repo.mark_submitted(ws_id, &score, now).await;
+    } else {
+        let _ = inv_repo
+            .mark_invite_submitted_by_id(invite.invite_id, &score, now)
+            .await;
+    }
     if let Ok(Some(updated)) = inv_repo.get_invite(invite.invite_id).await {
         return Some(
             build_conclusion_summary(
@@ -1725,7 +1737,7 @@ async fn enforce_workspace_policy(
         && let Some(started_at) = invite.started_at
     {
         let deadline = started_at + chrono::Duration::minutes(i64::from(invite.duration_minutes));
-        if chrono::Utc::now() > deadline {
+        if chrono::Utc::now() >= deadline {
             if state.runtime.is_some()
                 && let Some(conclusion) = auto_finalize_expired_invite(state, &invite).await
             {
@@ -1928,6 +1940,11 @@ async fn stop_workspace_preview(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
+    if let Err(resp) =
+        enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::Access, &req_id).await
+    {
+        return resp;
+    }
     match rt.stop_preview(ws.workspace_id).await {
         Ok(info) => (StatusCode::OK, Json(info)).into_response(),
         Err(e) => map_app_error(e, &req_id),
@@ -1956,7 +1973,9 @@ async fn workspace_terminal_ws(
     Path(workspace_id): Path<Uuid>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle_terminal_socket(state, workspace_id, socket))
+    ws.max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| handle_terminal_socket(state, workspace_id, socket))
 }
 
 async fn handle_terminal_socket(state: ApiState, workspace_id: Uuid, mut socket: WebSocket) {
@@ -2084,6 +2103,7 @@ async fn handle_terminal_socket(state: ApiState, workspace_id: Uuid, mut socket:
 
     let mut cursor = 0u64;
     let mut poll_tick = tokio::time::interval(Duration::from_millis(25));
+    let mut policy_tick = tokio::time::interval(Duration::from_secs(5));
     let idle_deadline = tokio::time::sleep(Duration::from_secs(1800));
     tokio::pin!(idle_deadline);
 
@@ -2094,6 +2114,24 @@ async fn handle_terminal_socket(state: ApiState, workspace_id: Uuid, mut socket:
                     serde_json::json!({ "type": "output", "data": "\r\n[terminal closed due to idle timeout to reclaim compute]\r\n" }).to_string().into()
                 )).await;
                 break;
+            }
+            _ = policy_tick.tick() => {
+                if enforce_workspace_policy(
+                    &state,
+                    ws_meta.workspace_id,
+                    WorkspaceAction::OpenTerminal,
+                    "ws-terminal-tick",
+                )
+                .await
+                .is_err()
+                {
+                    let _ = socket.send(Message::Text(
+                        serde_json::json!({ "type": "error", "message": "terminal closed: assessment submitted, expired, or locked" })
+                            .to_string()
+                            .into(),
+                    )).await;
+                    break;
+                }
             }
             _ = poll_tick.tick() => {
                 match pty.poll_output(cursor).await {
@@ -2115,6 +2153,7 @@ async fn handle_terminal_socket(state: ApiState, workspace_id: Uuid, mut socket:
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
+                        idle_deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1800));
                         if let Ok(msg) = serde_json::from_str::<TerminalClientMsg>(&txt) {
                             match msg {
                                 TerminalClientMsg::Input { data } => {
@@ -2263,11 +2302,22 @@ async fn workspace_ai_ws(
     State(state): State<ApiState>,
     Path(workspace_id): Path<Uuid>,
 ) -> Response {
-    ws_upgrade.on_upgrade(move |socket| handle_ai_ws(socket, state, workspace_id))
+    ws_upgrade
+        .max_message_size(128 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| handle_ai_ws(socket, state, workspace_id))
 }
 
 async fn handle_ai_ws(mut socket: WebSocket, state: ApiState, workspace_id: Uuid) {
-    let Some(Ok(Message::Text(first_text))) = socket.recv().await else {
+    let auth_frame = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await;
+    let Ok(Some(Ok(Message::Text(first_text)))) = auth_frame else {
+        let _ = socket
+            .send(Message::Text(
+                serde_json::json!({ "type": "error", "message": "authentication frame required" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
         return;
     };
     let Ok(AiWsClientMsg::Ask {
@@ -2379,7 +2429,7 @@ async fn handle_ai_ws(mut socket: WebSocket, state: ApiState, workspace_id: Uuid
         history,
     };
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AiStreamChunkDto>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AiStreamChunkDto>(64);
     let rt_clone = rt.clone();
     let auth_clone = auth.clone();
     let ws_id = ws_meta.workspace_id;
@@ -2418,6 +2468,19 @@ async fn handle_ai_ws(mut socket: WebSocket, state: ApiState, workspace_id: Uuid
 
     match handle.await {
         Ok(Ok(ans)) => {
+            if enforce_workspace_policy(&state, ws_id, WorkspaceAction::AskAi, "ws-ai-finish")
+                .await
+                .is_err()
+            {
+                let _ = socket
+                    .send(Message::Text(
+                        serde_json::json!({ "type": "error", "message": "assessment closed before AI turn finished" })
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
+                return;
+            }
             persist_ai_audit(&state, &ws_meta, &audit_mode_label, &question, &ans).await;
             let _ = socket
                 .send(Message::Text(
@@ -2470,25 +2533,24 @@ async fn get_workspace_ai_history(
     if let Err(e) = auth.require_workspace(ws.organization_id, ws.candidate_id, ws.workspace_id) {
         return map_app_error(ApplicationError::Security(e), &req_id);
     }
+    if let Err(resp) =
+        enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::Access, &req_id).await
+    {
+        return resp;
+    }
     let Some(inv_repo) = &state.invites else {
         return (StatusCode::OK, Json(serde_json::json!([]))).into_response();
     };
     let Ok(Some(inv)) = inv_repo.find_invite_by_workspace(ws.workspace_id).await else {
         return (StatusCode::OK, Json(serde_json::json!([]))).into_response();
     };
-    if inv.status == "SUBMITTED" || inv.status == "LOCKED" {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "ASSESSMENT_SUBMITTED",
-            "Session is closed; workspace AI history is restricted.",
-            false,
-            &req_id,
-        );
-    }
-    let mut logs = inv_repo
+    let mut logs = match inv_repo
         .list_ai_audits_for_invite(inv.invite_id, ws.organization_id)
         .await
-        .unwrap_or_default();
+    {
+        Ok(items) => items,
+        Err(e) => return map_app_error(e.into(), &req_id),
+    };
     // Reverse to chronological order and strip hidden behavior calibration flags.
     logs.reverse();
     let sanitized: Vec<serde_json::Value> = logs
@@ -3631,10 +3693,46 @@ async fn recruiter_login(
         );
     }
 
-    let expected_key = std::env::var("RECRUITER_ACCESS_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "recruiter-dev-key".to_string());
+    let is_prod = platform_security::is_prod_runtime();
+    let org_key_map = std::env::var("RECRUITER_ORG_KEYS").ok();
+    let expected_key = org_key_map
+        .as_deref()
+        .and_then(|raw| {
+            let target = body.organization_id.to_string();
+            raw.split(',').find_map(|pair| {
+                let (org_s, key_s) = pair.trim().split_once('=')?;
+                (org_s.trim() == target && !key_s.trim().is_empty())
+                    .then(|| key_s.trim().to_string())
+            })
+        })
+        .or_else(|| {
+            if org_key_map.is_some() {
+                None
+            } else {
+                std::env::var("RECRUITER_ACCESS_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| (!is_prod).then(|| "recruiter-dev-key".to_string()))
+            }
+        });
+    let Some(expected_key) = expected_key else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_CREDENTIALS",
+            "Organization recruiter access is not configured",
+            false,
+            &req_id,
+        );
+    };
+    if is_prod && expected_key == "recruiter-dev-key" {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MISCONFIGURED_AUTH",
+            "Default recruiter access key is disallowed in production",
+            false,
+            &req_id,
+        );
+    }
     if !constant_time_eq(body.access_key.as_bytes(), expected_key.as_bytes()) {
         return error_response(
             StatusCode::UNAUTHORIZED,
@@ -3645,6 +3743,18 @@ async fn recruiter_login(
         );
     }
 
+    let codec = match SignedTokenCodec::from_env_strict(is_prod) {
+        Ok(c) => c,
+        Err(err) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "MISCONFIGURED_AUTH",
+                &err,
+                false,
+                &req_id,
+            );
+        }
+    };
     let actor_id = Uuid::new_v4();
     let org_id = OrganizationId::from_uuid(body.organization_id);
     let auth_ctx = AuthContext {
@@ -3654,7 +3764,7 @@ async fn recruiter_login(
         candidate_id: None,
         bound_workspace_id: None,
     };
-    let bearer_token = SignedTokenCodec::from_env().issue(&auth_ctx);
+    let bearer_token = codec.issue(&auth_ctx);
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -3769,7 +3879,12 @@ async fn bootstrap_demo(
     raw_body: axum::body::Bytes,
 ) -> Response {
     let req_id = request_id_from(&headers);
-    if std::env::var("DISABLE_DEMO_BOOTSTRAP").as_deref() == Ok("true") {
+    let demo_allowed = if platform_security::is_prod_runtime() {
+        std::env::var("ENABLE_DEMO_BOOTSTRAP").as_deref() == Ok("true")
+    } else {
+        std::env::var("DISABLE_DEMO_BOOTSTRAP").as_deref() != Ok("true")
+    };
+    if !demo_allowed {
         return error_response(
             StatusCode::FORBIDDEN,
             "DEMO_DISABLED",

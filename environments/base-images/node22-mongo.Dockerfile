@@ -12,6 +12,9 @@ ENV NODE_PATH=/opt/deps/node_modules \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libcurl4 libssl3 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /opt/deps /opt/mongo-cache
+    && groupadd --gid 65532 sandbox \
+    && useradd --uid 65532 --gid 65532 --create-home --shell /bin/sh sandbox \
+    && mkdir -p /opt/deps /opt/mongo-cache /workspace \
+    && chmod -R a+rX /opt/deps /opt/mongo-cache
 
 WORKDIR /workspace

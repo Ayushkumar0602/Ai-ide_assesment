@@ -61,13 +61,23 @@ impl HttpControlPlaneAdapter {
                 return Ok(tok.clone());
             }
         }
-        self.refresh_recruiter_token().await
+        self.refresh_recruiter_token(None).await
     }
 
-    async fn refresh_recruiter_token(&self) -> Result<String, PracticeServiceError> {
+    async fn refresh_recruiter_token(
+        &self,
+        stale_token: Option<&str>,
+    ) -> Result<String, PracticeServiceError> {
         #[derive(Deserialize)]
         struct LoginResp {
             bearer_token: String,
+        }
+
+        let mut guard = self.cached_recruiter_token.lock().await;
+        if let (Some(stale), Some(current)) = (stale_token, guard.as_deref())
+            && current != stale
+        {
+            return Ok(current.to_string());
         }
 
         let resp = self
@@ -94,7 +104,6 @@ impl HttpControlPlaneAdapter {
             .json()
             .await
             .map_err(|e| PracticeServiceError::Upstream(format!("invalid login json: {e}")))?;
-        let mut guard = self.cached_recruiter_token.lock().await;
         *guard = Some(body.bearer_token.clone());
         Ok(body.bearer_token)
     }
@@ -117,7 +126,7 @@ impl HttpControlPlaneAdapter {
             .map_err(|e| PracticeServiceError::Upstream(format!("POST {path} error: {e}")))?;
 
         let resp = if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            token = self.refresh_recruiter_token().await?;
+            token = self.refresh_recruiter_token(Some(&token)).await?;
             self.client
                 .post(&url)
                 .bearer_auth(&token)
@@ -368,7 +377,7 @@ impl AssessmentIdeEnginePort for HttpControlPlaneAdapter {
             .map_err(|e| PracticeServiceError::Upstream(format!("GET dossier error: {e}")))?;
 
         let resp = if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            token = self.refresh_recruiter_token().await?;
+            token = self.refresh_recruiter_token(Some(&token)).await?;
             self.client
                 .get(&url)
                 .bearer_auth(&token)
@@ -595,7 +604,7 @@ impl AssessmentIdeEnginePort for HttpControlPlaneAdapter {
             .map_err(|e| PracticeServiceError::Upstream(format!("DELETE invite error: {e}")))?;
 
         let resp = if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            token = self.refresh_recruiter_token().await?;
+            token = self.refresh_recruiter_token(Some(&token)).await?;
             self.client
                 .delete(&url)
                 .bearer_auth(&token)

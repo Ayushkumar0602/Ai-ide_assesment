@@ -628,8 +628,12 @@ pub trait LlmProvider: Send + Sync {
 /// Checks whether a path belongs to hidden grading/secret domains that must never enter AI context.
 #[must_use]
 pub fn is_hidden_or_restricted_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains(".hidden")
+    let norm = path.replace('\\', "/");
+    let lower = norm.trim_start_matches("./").to_ascii_lowercase();
+    lower == ".ws_meta.json"
+        || lower == ".preview.log"
+        || lower.contains("..")
+        || lower.contains(".hidden")
         || lower.starts_with("grading/")
         || lower.contains("/grading/")
         || lower.contains("hidden_tests")
@@ -754,7 +758,19 @@ fn persist_keys_to_dotenv(keys: &[String]) {
     }
     let mut out = lines.join("\n");
     out.push('\n');
-    let _ = std::fs::write(".env", out);
+    let tmp_path = ".env.tmp";
+    if std::fs::write(tmp_path, out).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(tmp_path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                let _ = std::fs::set_permissions(tmp_path, perms);
+            }
+        }
+        let _ = std::fs::rename(tmp_path, ".env");
+    }
 }
 
 /// Lists all currently configured Gemini keys in masked form with cooldown telemetry.
@@ -768,14 +784,15 @@ pub fn list_gemini_keys_masked() -> Vec<GeminiKeyStatusDto> {
     let cd = cooldown_map().lock().ok();
     keys.into_iter()
         .map(|k| {
+            let fp = key_fingerprint_id(&k);
             let secs = cd
                 .as_ref()
-                .and_then(|map| map.get(&k))
+                .and_then(|map| map.get(&fp))
                 .and_then(|until| until.checked_duration_since(now))
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             GeminiKeyStatusDto {
-                id: key_fingerprint_id(&k),
+                id: fp,
                 masked: mask_gemini_key(&k),
                 cooled_down_secs: secs,
             }
@@ -837,9 +854,10 @@ fn select_healthy_key_index(keys: &[String], start_idx: usize, now: Instant) -> 
     let guard = cooldown_map().lock().ok();
     for offset in 0..keys.len() {
         let idx = (start_idx + offset) % keys.len();
+        let fp = key_fingerprint_id(&keys[idx]);
         let cooled_down = guard
             .as_ref()
-            .and_then(|map| map.get(&keys[idx]))
+            .and_then(|map| map.get(&fp))
             .is_some_and(|until| *until > now);
         if !cooled_down {
             return Some(idx);
@@ -849,8 +867,9 @@ fn select_healthy_key_index(keys: &[String], start_idx: usize, now: Instant) -> 
 }
 
 fn mark_key_cooldown(key: &str, duration: Duration, now: Instant) {
+    let fp = key_fingerprint_id(key);
     if let Ok(mut guard) = cooldown_map().lock() {
-        guard.insert(key.to_string(), now + duration);
+        guard.insert(fp, now + duration);
     }
 }
 
@@ -2174,8 +2193,15 @@ impl GeminiAgentClient {
         for attempt in 0..max_attempts {
             let now = Instant::now();
             let start_idx = NEXT_KEY_CURSOR.fetch_add(1, Ordering::Relaxed) % self.api_keys.len();
-            let key_idx =
-                select_healthy_key_index(&self.api_keys, start_idx, now).unwrap_or(start_idx);
+            let Some(key_idx) = select_healthy_key_index(&self.api_keys, start_idx, now) else {
+                if attempt == 0 {
+                    // Fail fast when the entire key pool is currently cooling down.
+                    return Err("all configured Gemini API keys are currently cooling down after rate/auth errors".to_string());
+                }
+                let delay = backoff_ms[attempt.min(backoff_ms.len() - 1)];
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                continue;
+            };
             let active_key = &self.api_keys[key_idx];
 
             match self
@@ -2333,77 +2359,94 @@ impl NvidiaAgentClient {
         let mut last_ping = Instant::now();
         let mut saw_done = false;
 
+        let process_sse_line = |trimmed: &str,
+                                content_acc: &mut String,
+                                reasoning_acc: &mut String,
+                                tool_acc: &mut Vec<(Option<String>, String, String)>,
+                                usage_json: &mut serde_json::Value|
+         -> bool {
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                return false;
+            };
+            let payload = data.trim();
+            if payload.is_empty() {
+                return false;
+            }
+            if payload == "[DONE]" {
+                return true;
+            }
+            let Ok(evt) = serde_json::from_str::<serde_json::Value>(payload) else {
+                return false;
+            };
+            if evt.get("usage").is_some_and(|u| u.is_object()) {
+                *usage_json = evt["usage"].clone();
+            }
+            if let Some(delta) = evt
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c0| c0.get("delta"))
+            {
+                if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str())
+                    && reasoning_acc.len() < 32_768
+                {
+                    reasoning_acc.push_str(r);
+                }
+                if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
+                    content_acc.push_str(c);
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let idx = tc
+                            .get("index")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(tool_acc.len());
+                        if idx >= 32 {
+                            continue;
+                        }
+                        if tool_acc.len() <= idx {
+                            tool_acc.resize_with(idx + 1, || (None, String::new(), String::new()));
+                        }
+                        if let Some(id) = tc.get("id").and_then(|v| v.as_str())
+                            && !id.is_empty()
+                        {
+                            tool_acc[idx].0 = Some(id.to_string());
+                        }
+                        if let Some(fn_obj) = tc.get("function") {
+                            if let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) {
+                                tool_acc[idx].1.push_str(name);
+                            }
+                            if let Some(args) = fn_obj.get("arguments").and_then(|v| v.as_str()) {
+                                tool_acc[idx].2.push_str(args);
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        };
+
         while let Some(chunk) = res
             .chunk()
             .await
             .map_err(|e| format!("NVIDIA SSE stream error: {e}"))?
         {
             if line_buf.len().saturating_add(chunk.len()) > 2 * 1024 * 1024 {
-                break;
+                return Err("NVIDIA SSE stream exceeded 2 MiB safety buffer".to_string());
             }
             line_buf.extend_from_slice(&chunk);
             while let Some(nl_pos) = line_buf.iter().position(|b| *b == b'\n') {
                 let raw_line: Vec<u8> = line_buf.drain(..=nl_pos).collect();
                 let line_str = String::from_utf8_lossy(&raw_line);
-                let trimmed = line_str.trim();
-                let Some(data) = trimmed.strip_prefix("data:") else {
-                    continue;
-                };
-                let payload = data.trim();
-                if payload.is_empty() {
-                    continue;
-                }
-                if payload == "[DONE]" {
+                if process_sse_line(
+                    line_str.trim(),
+                    &mut content_acc,
+                    &mut reasoning_acc,
+                    &mut tool_acc,
+                    &mut usage_json,
+                ) {
                     saw_done = true;
                     break;
-                }
-                let Ok(evt) = serde_json::from_str::<serde_json::Value>(payload) else {
-                    continue;
-                };
-                if evt.get("usage").is_some_and(|u| u.is_object()) {
-                    usage_json = evt["usage"].clone();
-                }
-                if let Some(delta) = evt
-                    .get("choices")
-                    .and_then(|c| c.get(0))
-                    .and_then(|c0| c0.get("delta"))
-                {
-                    if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str())
-                        && reasoning_acc.len() < 32_768
-                    {
-                        reasoning_acc.push_str(r);
-                    }
-                    if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
-                        content_acc.push_str(c);
-                    }
-                    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                        for tc in tcs {
-                            let idx = tc
-                                .get("index")
-                                .and_then(|v| v.as_u64())
-                                .and_then(|v| usize::try_from(v).ok())
-                                .unwrap_or(tool_acc.len())
-                                .min(32);
-                            if tool_acc.len() <= idx {
-                                tool_acc
-                                    .resize_with(idx + 1, || (None, String::new(), String::new()));
-                            }
-                            if let Some(id) = tc.get("id").and_then(|v| v.as_str())
-                                && !id.is_empty()
-                            {
-                                tool_acc[idx].0 = Some(id.to_string());
-                            }
-                            if let Some(fn_obj) = tc.get("function") {
-                                if let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) {
-                                    tool_acc[idx].1.push_str(name);
-                                }
-                                if let Some(args) = fn_obj.get("arguments").and_then(|v| v.as_str())
-                                {
-                                    tool_acc[idx].2.push_str(args);
-                                }
-                            }
-                        }
-                    }
                 }
                 if let Some(sender) = tx
                     && last_ping.elapsed() >= Duration::from_secs(2)
@@ -2429,6 +2472,16 @@ impl NvidiaAgentClient {
             if saw_done {
                 break;
             }
+        }
+        if !saw_done && !line_buf.is_empty() {
+            let tail = String::from_utf8_lossy(&line_buf);
+            let _ = process_sse_line(
+                tail.trim(),
+                &mut content_acc,
+                &mut reasoning_acc,
+                &mut tool_acc,
+                &mut usage_json,
+            );
         }
 
         let tool_calls_json: Vec<serde_json::Value> = tool_acc

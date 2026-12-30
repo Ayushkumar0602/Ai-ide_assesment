@@ -182,7 +182,7 @@ impl PracticeService {
             control_plane_invite_id: provisioned.invite_id,
             control_plane_invite_code: provisioned.invite_code,
             control_plane_workspace_id: Some(provisioned.workspace_id),
-            control_plane_bearer_token: Some(provisioned.candidate_bearer_token),
+            control_plane_bearer_token: None,
             passed_tests: 0,
             total_tests: challenge.test_count,
             duration_seconds: None,
@@ -246,10 +246,22 @@ impl PracticeService {
             .collect();
 
         if !active_targets.is_empty() {
+            let sync_sem = Arc::new(tokio::sync::Semaphore::new(6));
             let mut join_set = tokio::task::JoinSet::new();
             for (idx, invite_id) in active_targets {
                 let ide = Arc::clone(&self.ide_engine);
-                join_set.spawn(async move { (idx, ide.fetch_dossier_snapshot(invite_id).await) });
+                let sem = Arc::clone(&sync_sem);
+                join_set.spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return (
+                            idx,
+                            Err(PracticeServiceError::Upstream(
+                                "dossier sync cancelled".to_string(),
+                            )),
+                        );
+                    };
+                    (idx, ide.fetch_dossier_snapshot(invite_id).await)
+                });
             }
             while let Some(res) = join_set.join_next().await {
                 if let Ok((idx, Ok(dossier))) = res {
@@ -261,25 +273,36 @@ impl PracticeService {
         Ok(attempts)
     }
 
+    pub async fn verify_attempt_owner(
+        &self,
+        attempt_id: Uuid,
+        caller_handle: &str,
+    ) -> Result<PracticeAttempt, PracticeServiceError> {
+        let attempt = self
+            .store
+            .get_attempt(attempt_id)
+            .await?
+            .ok_or(PracticeDomainError::AttemptNotFound(attempt_id))?;
+        let clean = sanitize_learner_handle(caller_handle)?;
+        if attempt.learner_handle != clean {
+            return Err(PracticeDomainError::Forbidden(
+                "caller does not own this practice attempt".to_string(),
+            )
+            .into());
+        }
+        Ok(attempt)
+    }
+
     pub async fn delete_attempt(&self, attempt_id: Uuid) -> Result<(), PracticeServiceError> {
         let attempt = self
             .store
             .get_attempt(attempt_id)
             .await?
             .ok_or(PracticeDomainError::AttemptNotFound(attempt_id))?;
-        // Clean up control-plane invite/workspace best-effort even if already purged.
-        if let Err(err) = self
-            .ide_engine
+        // Propagate transient upstream cleanup errors before deleting locally so retries don't leak workspaces.
+        self.ide_engine
             .delete_invite(attempt.control_plane_invite_id)
-            .await
-        {
-            tracing::warn!(
-                attempt_id = %attempt_id,
-                invite_id = %attempt.control_plane_invite_id,
-                error = %err,
-                "upstream invite cleanup failed while deleting practice attempt"
-            );
-        }
+            .await?;
         let _ = self.store.delete_attempt(attempt_id).await?;
         Ok(())
     }
@@ -729,5 +752,20 @@ mod tests {
         assert_eq!(synced[0].ai_turns_count, 1);
         assert_eq!(synced[0].ai_total_tokens, 120);
         assert_eq!(synced[0].candidate_modified_files, 1);
+
+        // Ownership enforcement blocks cross-learner access and never serializes bearer tokens.
+        assert!(
+            svc.verify_attempt_owner(attempt.attempt_id, "alice")
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            svc.verify_attempt_owner(attempt.attempt_id, "bob")
+                .await
+                .unwrap_err(),
+            PracticeServiceError::Domain(PracticeDomainError::Forbidden(_))
+        ));
+        let json = serde_json::to_value(&synced[0]).unwrap();
+        assert!(json.get("control_plane_bearer_token").is_none());
     }
 }

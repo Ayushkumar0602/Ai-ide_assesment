@@ -56,7 +56,7 @@ resource "aws_ecr_lifecycle_policy" "assessment_env" {
 
 resource "aws_ecr_repository" "platform" {
   name                 = "cloud-ide-platform"
-  image_tag_mutability = "MUTABLE"
+  image_tag_mutability = "IMMUTABLE"
   force_delete         = true
 
   image_scanning_configuration {
@@ -110,6 +110,14 @@ resource "aws_security_group" "ec2_sg" {
     description = "HTTP landing and proxy"
     from_port   = 80
     to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = var.allowed_web_cidrs
+  }
+
+  ingress {
+    description = "HTTPS TLS reverse proxy"
+    from_port   = 443
+    to_port     = 443
     protocol    = "tcp"
     cidr_blocks = var.allowed_web_cidrs
   }
@@ -257,7 +265,7 @@ resource "aws_instance" "app_host" {
   metadata_options {
     http_endpoint               = "enabled"
     http_tokens                 = "required"
-    http_put_response_hop_limit = 2
+    http_put_response_hop_limit = 1
   }
 
   user_data = templatefile("${path.module}/templates/user_data.sh.tftpl", {
@@ -286,4 +294,22 @@ resource "aws_eip" "static_ip" {
 resource "aws_eip_association" "app_host" {
   instance_id   = aws_instance.app_host.id
   allocation_id = aws_eip.static_ip.id
+}
+
+resource "aws_ebs_volume" "pgdata" {
+  availability_zone = aws_instance.app_host.availability_zone
+  size              = 10
+  type              = "gp3"
+  encrypted         = true
+
+  tags = {
+    Name = "${var.project_name}-pgdata"
+  }
+}
+
+resource "aws_volume_attachment" "pgdata" {
+  device_name  = "/dev/sdf"
+  volume_id    = aws_ebs_volume.pgdata.id
+  instance_id  = aws_instance.app_host.id
+  stop_instance_before_detaching = true
 }

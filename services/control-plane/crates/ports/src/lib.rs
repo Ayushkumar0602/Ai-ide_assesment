@@ -345,6 +345,15 @@ pub trait InviteMonitoringRepository: Send + Sync {
         score: &str,
         now: DateTime<Utc>,
     ) -> Result<(), PortError>;
+    async fn mark_invite_submitted_by_id(
+        &self,
+        invite_id: Uuid,
+        score: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), PortError> {
+        let _ = (invite_id, score, now);
+        Ok(())
+    }
     async fn list_monitoring_events(
         &self,
         invite_id: Uuid,

@@ -24,6 +24,8 @@ export function TerminalDrawer({
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const termRef = useRef<Terminal | null>(null);
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
   const [connState, setConnState] = useState<"connecting" | "connected" | "closed" | "error">(
     "connecting",
   );
@@ -76,7 +78,7 @@ export function TerminalDrawer({
         if (msg.type === "ready") {
           setConnState("connected");
           setStatusMessage("sh");
-          onStatusChange?.(true);
+          onStatusChangeRef.current?.(true);
         } else if (msg.type === "output" && msg.data) {
           term.write(msg.data);
         } else if (msg.type === "error") {
@@ -92,13 +94,13 @@ export function TerminalDrawer({
     ws.onerror = () => {
       setConnState("error");
       setStatusMessage("Disconnected");
-      onStatusChange?.(false);
+      onStatusChangeRef.current?.(false);
     };
 
     ws.onclose = () => {
       setConnState("closed");
       setStatusMessage("Closed");
-      onStatusChange?.(false);
+      onStatusChangeRef.current?.(false);
     };
 
     const dataSub = term.onData((data) => {
@@ -128,13 +130,13 @@ export function TerminalDrawer({
     return () => {
       resizeObserver.disconnect();
       dataSub.dispose();
-      onStatusChange?.(false);
+      onStatusChangeRef.current?.(false);
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close();
       }
       term.dispose();
     };
-  }, [apiBase, workspaceId, token, onStatusChange]);
+  }, [apiBase, workspaceId, token]);
 
   useEffect(() => {
     try {

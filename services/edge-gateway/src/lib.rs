@@ -17,7 +17,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use hyper_util::rt::TokioIo;
-use platform_security::{AuthContext, constant_time_eq};
+use platform_security::{SignedTokenCodec, constant_time_eq};
 use platform_types::{CandidateId, OrganizationId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -79,8 +79,15 @@ pub fn is_forbidden_upstream_ip(ip: IpAddr, allow_loopback_for_local_dev: bool) 
             false
         }
         IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_upstream_ip(
+                    IpAddr::V4(mapped_v4),
+                    allow_loopback_for_local_dev,
+                );
+            }
             let metadata_v6: Ipv6Addr = "fd00:ec2::254".parse().unwrap_or(Ipv6Addr::UNSPECIFIED);
-            if v6 == metadata_v6 || v6.is_multicast() || v6.is_unspecified() {
+            let is_link_local_v6 = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            if v6 == metadata_v6 || is_link_local_v6 || v6.is_multicast() || v6.is_unspecified() {
                 return true;
             }
             if v6.is_loopback() && !allow_loopback_for_local_dev {
@@ -89,6 +96,13 @@ pub fn is_forbidden_upstream_ip(ip: IpAddr, allow_loopback_for_local_dev: bool) 
             false
         }
     }
+}
+
+fn is_reserved_control_plane_port(port: u16) -> bool {
+    matches!(
+        port,
+        5432 | 6379 | 4222 | 8080 | 8085 | 8090 | 5173 | 5174 | 5175
+    )
 }
 
 #[derive(Clone)]
@@ -112,6 +126,7 @@ impl PreviewRouteRegistry {
 
     pub fn register_route(&self, route: PreviewRoute) -> Result<String, GatewayError> {
         if route.internal_port < 1024
+            || is_reserved_control_plane_port(route.internal_port)
             || is_forbidden_upstream_ip(route.upstream_host, self.allow_loopback_for_local_dev)
         {
             return Err(GatewayError::BlockedTarget(format!(
@@ -128,6 +143,7 @@ impl PreviewRouteRegistry {
 
     pub fn register_ide_route(&self, route: IdeRoute) -> Result<(), GatewayError> {
         if route.internal_port < 1024
+            || is_reserved_control_plane_port(route.internal_port)
             || is_forbidden_upstream_ip(route.upstream_host, self.allow_loopback_for_local_dev)
         {
             return Err(GatewayError::BlockedTarget(format!(
@@ -174,6 +190,7 @@ pub struct GatewayState {
     pub portal_origin: String,
     pub allow_unauthenticated_local_preview: bool,
     pub internal_secret: Option<String>,
+    pub token_codec: Arc<SignedTokenCodec>,
 }
 
 impl GatewayState {
@@ -193,6 +210,7 @@ impl GatewayState {
             portal_origin: portal_origin.into(),
             allow_unauthenticated_local_preview: false,
             internal_secret: None,
+            token_codec: Arc::new(SignedTokenCodec::from_env()),
         })
     }
 
@@ -204,15 +222,28 @@ impl GatewayState {
 
     #[must_use]
     pub fn with_internal_secret(mut self, secret: impl Into<String>) -> Self {
-        self.internal_secret = Some(secret.into());
+        let s = secret.into();
+        if !s.trim().is_empty() {
+            self.internal_secret = Some(s);
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_token_codec(mut self, codec: SignedTokenCodec) -> Self {
+        self.token_codec = Arc::new(codec);
         self
     }
 }
 
 fn check_internal_secret(state: &GatewayState, headers: &HeaderMap) -> bool {
+    // Fail closed when internal secret is not configured.
     let Some(expected) = &state.internal_secret else {
-        return true;
+        return false;
     };
+    if expected.trim().is_empty() {
+        return false;
+    }
     let Some(provided) = headers
         .get("x-internal-gateway-secret")
         .and_then(|v| v.to_str().ok())
@@ -222,7 +253,109 @@ fn check_internal_secret(state: &GatewayState, headers: &HeaderMap) -> bool {
     constant_time_eq(provided.as_bytes(), expected.as_bytes())
 }
 
+fn extract_signed_token(req: &Request) -> Option<(String, bool)> {
+    if let Some(auth_hdr) = req
+        .headers()
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(tok) = auth_hdr.strip_prefix("Bearer ")
+    {
+        return Some((tok.trim().to_string(), false));
+    }
+    if let Some(tok) = req
+        .headers()
+        .get("x-gateway-auth")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some((tok.to_string(), false));
+    }
+    if let Some(query) = req.uri().query() {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && matches!(k, "token" | "auth")
+                && !v.is_empty()
+            {
+                return Some((v.to_string(), true));
+            }
+        }
+    }
+    if let Some(cookie_hdr) = req
+        .headers()
+        .get(http::header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+    {
+        for item in cookie_hdr.split(';') {
+            if let Some((k, v)) = item.trim().split_once('=')
+                && k == "cloud_ide_gw_auth"
+                && !v.trim().is_empty()
+            {
+                return Some((v.trim().to_string(), false));
+            }
+        }
+    }
+    None
+}
+
+fn authorize_gateway_request(
+    state: &GatewayState,
+    req: &Request,
+    organization_id: OrganizationId,
+    candidate_id: CandidateId,
+    workspace_id: WorkspaceId,
+) -> Result<Option<String>, Response> {
+    if state.allow_unauthenticated_local_preview {
+        return Ok(None);
+    }
+    let Some((raw_token, from_query)) = extract_signed_token(req) else {
+        return Err((StatusCode::UNAUTHORIZED, "missing signed gateway auth").into_response());
+    };
+    let Ok(auth) = state.token_codec.verify(&raw_token) else {
+        return Err((StatusCode::UNAUTHORIZED, "invalid signed gateway auth").into_response());
+    };
+    if auth
+        .require_workspace(organization_id, candidate_id, workspace_id)
+        .is_err()
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "cross-workspace gateway access denied",
+        )
+            .into_response());
+    }
+    Ok(from_query.then_some(raw_token))
+}
+
 pub fn build_preview_router(state: GatewayState) -> Router {
+    let origins: Vec<HeaderValue> = state
+        .portal_origin
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| HeaderValue::from_str(s).ok())
+        .collect();
+    let cors = if origins.is_empty() {
+        CorsLayer::new()
+    } else {
+        CorsLayer::new()
+            .allow_origin(origins)
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
+            .allow_headers([
+                http::header::AUTHORIZATION,
+                http::header::CONTENT_TYPE,
+                http::header::ACCEPT,
+                http::header::HeaderName::from_static("x-gateway-auth"),
+            ])
+    };
+
     Router::new()
         .route(
             "/healthz",
@@ -244,7 +377,7 @@ pub fn build_preview_router(state: GatewayState) -> Router {
         .route("/preview/{token}/", any(proxy_preview_root))
         .route("/preview/{token}/{*rest}", any(proxy_preview_path))
         .with_state(state)
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
@@ -367,8 +500,24 @@ async fn proxy_ide_inner(
     else {
         return (StatusCode::NOT_FOUND, "workspace IDE route not registered").into_response();
     };
+    let query_tok = match authorize_gateway_request(
+        &state,
+        &req,
+        route.organization_id,
+        route.candidate_id,
+        route.workspace_id,
+    ) {
+        Ok(tok) => tok,
+        Err(resp) => return resp,
+    };
     if !route.healthy {
         return (StatusCode::SERVICE_UNAVAILABLE, "workspace IDE unhealthy").into_response();
+    }
+    if is_forbidden_upstream_ip(
+        route.upstream_host,
+        state.registry.allow_loopback_for_local_dev,
+    ) {
+        return (StatusCode::FORBIDDEN, "upstream address blocked").into_response();
     }
 
     let addr = SocketAddr::new(route.upstream_host, route.internal_port);
@@ -383,7 +532,7 @@ async fn proxy_ide_inner(
         return forward_websocket(addr, &upstream_path, req).await;
     }
 
-    forward_http(
+    let mut resp = forward_http(
         &state.http_client,
         addr,
         &upstream_path,
@@ -391,7 +540,15 @@ async fn proxy_ide_inner(
         true,
         Some(&format!("/ws/{workspace_id}/ide")),
     )
-    .await
+    .await;
+    if let Some(tok) = query_tok
+        && let Ok(val) = HeaderValue::from_str(&format!(
+            "cloud_ide_gw_auth={tok}; Path=/ws/{workspace_id}/ide; HttpOnly; SameSite=Lax"
+        ))
+    {
+        resp.headers_mut().append(http::header::SET_COOKIE, val);
+    }
+    resp
 }
 
 async fn proxy_preview_root(
@@ -420,29 +577,16 @@ async fn proxy_inner(state: GatewayState, token: String, rest: String, req: Requ
         return (StatusCode::NOT_FOUND, "preview route not registered").into_response();
     };
 
-    if !state.allow_unauthenticated_local_preview {
-        // Enforce authenticated caller & workspace ownership on every preview request.
-        let Some(auth_raw) = req
-            .headers()
-            .get("x-gateway-auth")
-            .and_then(|v| v.to_str().ok())
-        else {
-            return (StatusCode::UNAUTHORIZED, "missing gateway auth").into_response();
-        };
-        let Ok(auth) = serde_json::from_str::<AuthContext>(auth_raw) else {
-            return (StatusCode::UNAUTHORIZED, "invalid gateway auth").into_response();
-        };
-        if auth
-            .require_workspace(
-                route.organization_id,
-                route.candidate_id,
-                route.workspace_id,
-            )
-            .is_err()
-        {
-            return (StatusCode::FORBIDDEN, "cross-workspace preview denied").into_response();
-        }
-    }
+    let query_tok = match authorize_gateway_request(
+        &state,
+        &req,
+        route.organization_id,
+        route.candidate_id,
+        route.workspace_id,
+    ) {
+        Ok(tok) => tok,
+        Err(resp) => return resp,
+    };
 
     if !route.healthy || route.expires_at <= Utc::now() {
         return (
@@ -473,6 +617,13 @@ async fn proxy_inner(state: GatewayState, token: String, rest: String, req: Requ
 
     let mut resp = forward_http(&state.http_client, addr, &upstream_path, req, false, None).await;
     let headers_mut = resp.headers_mut();
+    if let Some(tok) = query_tok
+        && let Ok(val) = HeaderValue::from_str(&format!(
+            "cloud_ide_gw_auth={tok}; Path=/preview/{token}; HttpOnly; SameSite=Lax"
+        ))
+    {
+        headers_mut.append(http::header::SET_COOKIE, val);
+    }
     headers_mut.insert(
         http::header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
@@ -514,7 +665,14 @@ async fn forward_http(
     for (name, val) in &in_headers {
         if matches!(
             name.as_str(),
-            "host" | "connection" | "content-length" | "accept-encoding"
+            "host"
+                | "connection"
+                | "content-length"
+                | "accept-encoding"
+                | "x-gateway-auth"
+                | "x-internal-gateway-secret"
+                | "authorization"
+                | "cookie"
         ) {
             continue;
         }
@@ -549,9 +707,21 @@ async fn forward_http(
     if status.is_redirection()
         && let Some(loc) = upstream_res.headers().get(http::header::LOCATION)
         && let Ok(loc_str) = loc.to_str()
-        && (loc_str.contains("169.254.169.254") || (!is_ide_proxy && loc_str.contains("localhost")))
     {
-        return (StatusCode::BAD_GATEWAY, "blocked unsafe redirect target").into_response();
+        let lower = loc_str.trim().to_ascii_lowercase();
+        let unsafe_literal = lower.contains("169.254.169.254")
+            || lower.contains("fd00:ec2::254")
+            || lower.contains("metadata.google.internal")
+            || (!is_ide_proxy
+                && (lower.starts_with("http://localhost")
+                    || lower.starts_with("https://localhost")
+                    || lower.starts_with("http://127.")
+                    || lower.starts_with("https://127.")
+                    || lower.starts_with("http://[::1]")
+                    || lower.starts_with("https://[::1]")));
+        if unsafe_literal {
+            return (StatusCode::BAD_GATEWAY, "blocked unsafe redirect target").into_response();
+        }
     }
 
     let res_headers = upstream_res.headers().clone();
@@ -666,7 +836,7 @@ async fn forward_websocket(addr: SocketAddr, upstream_path: &str, mut req: Reque
         match on_upgrade.await {
             Ok(upgraded) => {
                 let mut client_io = TokioIo::new(upgraded);
-                if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
+                if !leftover.is_empty() && client_io.write_all(&leftover).await.is_err() {
                     return;
                 }
                 let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream).await;
@@ -690,7 +860,7 @@ fn _uri_check(_u: &Uri) {}
 mod tests {
     use axum::routing::get;
     use chrono::Duration as ChronoDuration;
-    use platform_security::ActorRole;
+    use platform_security::{ActorRole, AuthContext};
     use tokio::net::TcpListener;
     use tower::ServiceExt;
 
@@ -755,25 +925,24 @@ mod tests {
             .unwrap();
         assert_eq!(origin_url, "https://tok-ws-a.preview.platform.example");
 
+        let codec = SignedTokenCodec::from_env();
         let state = GatewayState::new(registry.clone(), "https://portal.platform.example").unwrap();
         let gw = build_preview_router(state);
 
-        let auth_a = serde_json::to_string(&AuthContext {
+        let auth_a = codec.issue(&AuthContext {
             actor_id: cand_a.as_uuid(),
             organization_id: org,
             role: ActorRole::Candidate,
             candidate_id: Some(cand_a),
             bound_workspace_id: Some(ws_a),
-        })
-        .unwrap();
-        let auth_b = serde_json::to_string(&AuthContext {
+        });
+        let auth_b = codec.issue(&AuthContext {
             actor_id: cand_b.as_uuid(),
             organization_id: org,
             role: ActorRole::Candidate,
             candidate_id: Some(cand_b),
             bound_workspace_id: None,
-        })
-        .unwrap();
+        });
 
         let res = gw
             .clone()
@@ -831,6 +1000,7 @@ mod tests {
 
         assert_eq!(registry.deregister_port(ws_a, port), 1);
         let after = gw
+            .clone()
             .oneshot(
                 http::Request::builder()
                     .uri("/preview/tok-ws-a/")
@@ -887,6 +1057,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(auth_reg.status(), StatusCode::CREATED);
+
+        // Internal endpoints fail closed when no internal secret is configured.
+        let unconfigured =
+            GatewayState::new(registry.clone(), "https://portal.platform.example").unwrap();
+        let unconfigured_gw = build_preview_router(unconfigured);
+        let denied = unconfigured_gw
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri("/internal/preview-routes")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        // Forged raw unsigned JSON is rejected.
+        let forged_json = serde_json::to_string(&AuthContext {
+            actor_id: cand_a.as_uuid(),
+            organization_id: org,
+            role: ActorRole::PlatformOperator,
+            candidate_id: None,
+            bound_workspace_id: None,
+        })
+        .unwrap();
+        let forged_resp = gw
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/preview/tok-sec/api/ping")
+                    .header("x-gateway-auth", &forged_json)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forged_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // IPv4-mapped IPv6 and link-local IPv6 metadata targets are blocked.
+        assert!(is_forbidden_upstream_ip(
+            "::ffff:169.254.169.254".parse().unwrap(),
+            true
+        ));
+        assert!(is_forbidden_upstream_ip("fe80::1".parse().unwrap(), true));
 
         server_task.abort();
     }
