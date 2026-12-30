@@ -373,7 +373,7 @@ pub fn build_docker_plan(
             "FROM {mongo_bin_img} AS mongobin\n\
              FROM {base}\n\
              COPY --from=mongobin /usr/bin/mongod /usr/local/bin/mongod\n\
-             ENV NODE_PATH=/opt/deps/node_modules MONGOMS_SYSTEM_BINARY=/usr/local/bin/mongod MONGOMS_DOWNLOAD_DIR=/opt/mongo-cache PATH=/opt/deps/node_modules/.bin:$PATH\n\
+             ENV NODE_PATH=/opt/deps/node_modules MONGOMS_SYSTEM_BINARY=/usr/local/bin/mongod MONGOMS_VERSION=7.0.50 MONGOMS_DOWNLOAD_DIR=/opt/mongo-cache PATH=/opt/deps/node_modules/.bin:$PATH\n\
              RUN apt-get update \\\n\
                  && apt-get install -y --no-install-recommends libcurl4 libssl3 ca-certificates \\\n\
                  && rm -rf /var/lib/apt/lists/* \\\n\
