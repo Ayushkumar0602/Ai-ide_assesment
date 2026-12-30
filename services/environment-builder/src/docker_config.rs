@@ -313,11 +313,13 @@ pub fn build_docker_plan(
         let df = if has_pom {
             format!(
                 "FROM {base}\n\
-                 ENV MAVEN_OPTS=\"-Dmaven.repo.local=/opt/m2\"\n\
+                 ENV MAVEN_OPTS=\"-Dmaven.repo.local=/opt/m2 -Duser.home=/tmp\"\n\
                  WORKDIR /workspace\n\
                  COPY pom.xml /opt/deps/pom.xml\n\
-                 RUN mkdir -p /opt/m2 \\\n\
-                     && mvn -B -f /opt/deps/pom.xml -Dmaven.repo.local=/opt/m2 dependency:go-offline dependency:resolve-plugins test -DfailIfNoTests=false || true \\\n\
+                 RUN mkdir -p /opt/m2 /opt/deps/src/test/java \\\n\
+                     && printf 'class _SurefireProbeTest {{ @org.junit.jupiter.api.Test void probe() {{}} }}\\n' > /opt/deps/src/test/java/_SurefireProbeTest.java \\\n\
+                     && mvn -B -f /opt/deps/pom.xml -Dmaven.repo.local=/opt/m2 dependency:go-offline dependency:resolve-plugins test || true \\\n\
+                     && rm -rf /opt/deps/src /opt/deps/target \\\n\
                      && chmod -R a+rX /opt/m2\n"
             )
         } else {
