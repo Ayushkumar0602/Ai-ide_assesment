@@ -618,6 +618,11 @@ impl DockerBuildSandbox {
     }
 }
 
+fn configure_docker_cmd(cmd: &mut Command) {
+    cmd.env("HOME", "/tmp")
+        .env("DOCKER_CONFIG", "/tmp/cloud-ide-docker");
+}
+
 #[async_trait]
 impl BuildSandbox for DockerBuildSandbox {
     async fn execute_build(
@@ -626,6 +631,7 @@ impl BuildSandbox for DockerBuildSandbox {
         repo: &UnpackedRepo,
     ) -> Result<SandboxBuildOutcome, BuildError> {
         let plan = build_docker_plan(&self.config, &req.manifest, &repo.files);
+        let _ = fs::create_dir_all("/tmp/cloud-ide-docker");
         let mut logs = vec![format!(
             "resolved stack={:?} base_image={} target_tag={}",
             plan.stack, plan.base_image, plan.image_tag
@@ -648,8 +654,10 @@ impl BuildSandbox for DockerBuildSandbox {
             )
         })?;
 
-        let existing_id = Command::new(&docker_bin)
-            .args(["image", "inspect", "--format", "{{.Id}}", &plan.image_tag])
+        let mut inspect_cmd = Command::new(&docker_bin);
+        configure_docker_cmd(&mut inspect_cmd);
+        inspect_cmd.args(["image", "inspect", "--format", "{{.Id}}", &plan.image_tag]);
+        let existing_id = inspect_cmd
             .output()
             .await
             .ok()
@@ -713,14 +721,12 @@ impl BuildSandbox for DockerBuildSandbox {
                 "building immutable assessment image {}",
                 plan.image_tag
             ));
-            let build_res = tokio::time::timeout(
-                req.limits.timeout,
-                Command::new(&docker_bin)
-                    .args(["build", "-q", "-t", &plan.image_tag, "."])
-                    .current_dir(&build_ctx)
-                    .output(),
-            )
-            .await;
+            let mut build_cmd = Command::new(&docker_bin);
+            configure_docker_cmd(&mut build_cmd);
+            build_cmd
+                .args(["build", "-q", "-t", &plan.image_tag, "."])
+                .current_dir(&build_ctx);
+            let build_res = tokio::time::timeout(req.limits.timeout, build_cmd.output()).await;
             let _ = fs::remove_dir_all(&build_ctx);
 
             let out = build_res
@@ -734,8 +740,10 @@ impl BuildSandbox for DockerBuildSandbox {
                     String::from_utf8_lossy(&out.stderr)
                 )));
             }
-            let built_id = Command::new(&docker_bin)
-                .args(["image", "inspect", "--format", "{{.Id}}", &plan.image_tag])
+            let mut post_inspect = Command::new(&docker_bin);
+            configure_docker_cmd(&mut post_inspect);
+            post_inspect.args(["image", "inspect", "--format", "{{.Id}}", &plan.image_tag]);
+            let built_id = post_inspect
                 .output()
                 .await
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -749,6 +757,7 @@ impl BuildSandbox for DockerBuildSandbox {
 
         // Verify smoke check inside an isolated --network=none container.
         let mut smoke_cmd = Command::new(&docker_bin);
+        configure_docker_cmd(&mut smoke_cmd);
         smoke_cmd.args([
             "run",
             "--rm",
