@@ -63,7 +63,8 @@ if [ -n "$PG_DEV" ] && ! mountpoint -q /var/lib/cloud-ide/pgdata; then
   grep -q "$UUID_VAL" /etc/fstab || echo "UUID=$UUID_VAL /var/lib/cloud-ide/pgdata xfs defaults,nofail 0 2" >> /etc/fstab
   mount /var/lib/cloud-ide/pgdata
 fi
-chown -R cloudide:cloudide /opt/cloud-ide /var/lib/cloud-ide
+chown -R cloudide:cloudide /opt/cloud-ide
+chown cloudide:cloudide /var/lib/cloud-ide /var/lib/cloud-ide/backups
 chmod 750 /opt/cloud-ide /var/lib/cloud-ide
 cat >/root/.docker/config.json <<'DOCKERCFG'
 {
