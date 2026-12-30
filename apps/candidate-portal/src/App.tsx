@@ -1509,6 +1509,15 @@ export function CandidateShell(_props: CandidateShellProps) {
       });
       savedOutcome = true;
       await syncEditedFilesFromServer(res.proposed_edits);
+      if (res.agent_steps?.some((s) => s.tool === "run_public_tests" || s.tool === "run_command" || s.tool === "edit_file" || s.tool === "write_file")) {
+        void client
+          .request<WorkspaceTestCasesResponse>(`/v1/workspaces/${workspaceId}/test-cases`, { token })
+          .then((tc) => {
+            setTestCases(tc.public_cases);
+            setHiddenTestCount(tc.hidden_test_count);
+          })
+          .catch(() => {});
+      }
       setChatMessages((prev) => [
         ...prev,
         {
@@ -1584,6 +1593,15 @@ export function CandidateShell(_props: CandidateShellProps) {
               finished = true;
               savedOutcome = true;
               const res = chunk.response;
+              if (res.agent_steps?.some((s) => s.tool === "run_public_tests" || s.tool === "run_command" || s.tool === "edit_file" || s.tool === "write_file")) {
+                void client
+                  .request<WorkspaceTestCasesResponse>(`/v1/workspaces/${workspaceId}/test-cases`, { token })
+                  .then((tc) => {
+                    setTestCases(tc.public_cases);
+                    setHiddenTestCount(tc.hidden_test_count);
+                  })
+                  .catch(() => {});
+              }
               void syncEditedFilesFromServer(res.proposed_edits).finally(() => {
                 setChatMessages((prev) => [
                   ...prev,

@@ -7,7 +7,7 @@ use crate::{
     ProposedFileEdit,
     tools::{
         AgentLoopState, AgentToolCall, ExecutedToolResult, WorkspaceToolExecutor,
-        execute_tool_batch,
+        dispatch_agent_tool, execute_tool_batch,
     },
 };
 
@@ -179,9 +179,9 @@ pub(crate) async fn run_agent_loop<A: AgentModelAdapter>(
 
     let mut loop_state = AgentLoopState::new();
     let max_turns = if policy.mode == AiPolicyMode::WriteCode {
-        12u32
+        24u32
     } else {
-        7u32
+        10u32
     };
 
     for turn in 0..max_turns {
@@ -294,9 +294,15 @@ pub(crate) async fn run_agent_loop<A: AgentModelAdapter>(
         } else {
             loop_state.stalled_turns += 1;
             if loop_state.stalled_turns == 1 {
-                Some(
-                    "SYSTEM STEER: Your previous tool calls repeated existing context without making changes. Call edit_file/write_file right now with exact lines or target+replacement, inspect a different file, or conclude concisely.",
-                )
+                if policy.mode == AiPolicyMode::WriteCode && loop_state.last_test_exit != Some(0) {
+                    Some(
+                        "ACTION REQUIRED: Your previous tool calls repeated already-seen files or ran tests on unchanged code. Apply concrete fixes now using edit_file (or read unread files via read_files), rather than repeating prior calls.",
+                    )
+                } else {
+                    Some(
+                        "SYSTEM STEER: Your previous tool calls repeated existing context without making changes. Apply edit_file/write_file with exact lines, inspect an unread file via read_files, or report exact observed blockers concisely.",
+                    )
+                }
             } else {
                 None
             }
@@ -314,16 +320,53 @@ pub(crate) async fn run_agent_loop<A: AgentModelAdapter>(
         }
     }
 
+    // Never exit after editing without running verification tests once when budget allows.
+    if policy.mode == AiPolicyMode::WriteCode
+        && policy.behavior_profile == AiBehaviorProfile::Helpful
+        && !loop_state.edits.is_empty()
+        && loop_state.tests_dirty
+        && deadline.saturating_duration_since(tokio::time::Instant::now()) > Duration::from_secs(12)
+    {
+        if let Some(sender) = tx {
+            let _ = sender
+                .send(AiStreamEvent::Status {
+                    phase: "verifying".to_string(),
+                    message: "Running verification test suite on applied edits...".to_string(),
+                })
+                .await;
+        }
+        let (_, test_payload) = dispatch_agent_tool(
+            &mut loop_state,
+            policy,
+            tools,
+            tx,
+            max_turns,
+            "run_public_tests",
+            &serde_json::json!({}),
+        )
+        .await;
+        adapter.append_user_note(
+            &mut messages,
+            &format!("VERIFIED POST-EDIT TEST RESULT: {test_payload}"),
+        );
+    }
+
     let applied_names: Vec<&str> = loop_state
         .edits
         .iter()
         .filter(|e| e.applied)
         .map(|e| e.relative_path.as_str())
         .collect();
+    let test_status_note = match loop_state.last_test_exit {
+        Some(0) => "latest public tests PASSED (exit 0)".to_string(),
+        Some(code) => format!("latest public tests FAILED (exit {code})"),
+        None => "tests not yet executed".to_string(),
+    };
     let synth_note = format!(
-        "Summarize exact observed findings now without calling tools. Applied edits so far ({}): {:?}. Do NOT claim any file was edited or tests passed unless actually performed in the steps above.",
+        "Report final verified engineering outcome directly (no speculative prose, no promises like 'I am now proceeding to fix'). Applied edits ({}): {:?}; test status: {}. Cite only verified file edits and exact observed test assertions/failures.",
         applied_names.len(),
-        applied_names
+        applied_names,
+        test_status_note,
     );
     adapter.append_user_note(&mut messages, &synth_note);
 

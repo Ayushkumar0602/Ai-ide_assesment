@@ -209,7 +209,7 @@ pub(crate) fn extract_symbol_summary(content: &str, max_symbols: usize) -> Vec<S
 pub(crate) fn compact_tool_response_payload(
     tool: &str,
     resp: &serde_json::Value,
-) -> Option<(Option<String>, serde_json::Value)> {
+) -> Option<(Vec<String>, serde_json::Value)> {
     if tool == "read_file"
         && let Some(content) = resp.get("content").and_then(|c| c.as_str())
         && content.len() > 16_000
@@ -221,7 +221,7 @@ pub(crate) fn compact_tool_response_payload(
             .to_string();
         let symbols = extract_symbol_summary(content, 20);
         return Some((
-            Some(path.trim_start_matches("./").to_string()),
+            vec![path.trim_start_matches("./").to_string()],
             serde_json::json!({
                 "path": path,
                 "symbols": symbols,
@@ -229,13 +229,53 @@ pub(crate) fn compact_tool_response_payload(
             }),
         ));
     }
+    if tool == "read_files"
+        && let Some(files) = resp.get("files").and_then(|f| f.as_array())
+    {
+        let total_chars: usize = files
+            .iter()
+            .filter_map(|f| f.get("content").and_then(|c| c.as_str()).map(str::len))
+            .sum();
+        if total_chars > 18_000 {
+            let mut cleared = Vec::new();
+            let mut compacted_items = Vec::with_capacity(files.len());
+            for item in files {
+                let path = item
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("file")
+                    .to_string();
+                if let Some(content) = item.get("content").and_then(|c| c.as_str())
+                    && content.len() > 4_000
+                {
+                    cleared.push(path.trim_start_matches("./").to_string());
+                    compacted_items.push(serde_json::json!({
+                        "path": path,
+                        "symbols": extract_symbol_summary(content, 16),
+                        "note": "[compacted from older batch read; call read_file on narrow line range if needed again]"
+                    }));
+                } else {
+                    compacted_items.push(item.clone());
+                }
+            }
+            if !cleared.is_empty() {
+                return Some((
+                    cleared,
+                    serde_json::json!({
+                        "files": compacted_items,
+                        "note": "[large reads in older batch compacted to symbols]"
+                    }),
+                ));
+            }
+        }
+    }
     if tool == "search_code"
         && let Some(matches) = resp.get("matches").and_then(|m| m.as_array())
         && matches.len() > 8
     {
         let head: Vec<serde_json::Value> = matches.iter().take(6).cloned().collect();
         return Some((
-            None,
+            Vec::new(),
             serde_json::json!({
                 "matches_sample": head,
                 "total_matches": matches.len(),
@@ -249,7 +289,7 @@ pub(crate) fn compact_tool_response_payload(
     {
         let exit_code = resp.get("exit_code").and_then(|c| c.as_i64()).unwrap_or(1);
         return Some((
-            None,
+            Vec::new(),
             serde_json::json!({
                 "exit_code": exit_code,
                 "output_tail": compact_test_output(output, 500),
@@ -285,9 +325,7 @@ pub(crate) fn compact_stale_tool_responses(contents: &mut [serde_json::Value]) -
                 continue;
             };
             if let Some((cleared, replacement)) = compact_tool_response_payload(&tool, resp) {
-                if let Some(p) = cleared {
-                    cleared_paths.push(p);
-                }
+                cleared_paths.extend(cleared);
                 *resp = replacement;
             }
         }
@@ -319,9 +357,7 @@ pub(crate) fn compact_stale_openai_tool_responses(
             continue;
         };
         if let Some((cleared, replacement)) = compact_tool_response_payload(&tool, &parsed) {
-            if let Some(p) = cleared {
-                cleared_paths.push(p);
-            }
+            cleared_paths.extend(cleared);
             msg["content"] = serde_json::json!(replacement.to_string());
         }
     }

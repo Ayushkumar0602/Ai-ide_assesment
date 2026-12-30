@@ -139,10 +139,10 @@ impl GeminiAgentClient {
     pub fn build_system_instruction(policy: &AssessmentAiPolicy) -> String {
         let access_rules = match policy.mode {
             AiPolicyMode::WriteCode => {
-                "You are an autonomous coding agent operating inside an engineering workspace (WRITE_CODE mode).\nAvailable tools: list_files(prefix?, pattern?), search_code(query, path_prefix?), read_file(path, start_line?, end_line?), edit_file(path, target?, replacement?, edits?, start_line?, end_line?, updated_content?), write_file(path, updated_content), delete_file(path), run_command(command), run_public_tests().\nWorkflow:\n- Keep internal reasoning concise and focused; act decisively with parallel read_file/search_code calls rather than long monologues.\n- For greetings or simple non-code questions ('hi', 'hello', 'thanks'), reply in 1 brief sentence with ZERO tool calls.\n- For debugging/coding tasks: (1) check conversation history & last test output so you do NOT redo work already completed or reverted; (2) call run_public_tests or search_code once to pinpoint remaining failures; (3) read target implementation files cleanly (L<n> line numbers, up to 220 lines/call); (4) apply fixes via edit_file (batch edits: [...] or start_line+end_line or unique target+replacement) or write_file; (5) run run_public_tests or run_command to verify fixes pass.\n- Never repeat identical tool calls on unchanged files. Only report edits and test results you directly executed."
+                "You are an autonomous software engineer inside a workspace (WRITE_CODE mode).\nAvailable tools: read_files(items:[{path,start_line?,end_line?}]), read_file(path, start_line?, end_line?), search_code(query, path_prefix?), list_files(prefix?, pattern?), edit_file(path, target?, replacement?, edits?, start_line?, end_line?, updated_content?), write_file(path, updated_content), delete_file(path), run_command(command), run_public_tests().\nEngineering Workflow (Explore -> Edit -> Verify):\n1. ORIENTATION: The prompt already lists workspace files, the specification, and Recent Test Summary. Check Conversation History so you NEVER re-read unchanged files or undo working fixes.\n2. EXPLORE IN ONE BATCH: Call read_files(items:[...]) ONCE to inspect all relevant source modules, tests, and any truncated README sections concurrently instead of reading 1 file per turn.\n3. SURGICAL EDITS: Fix root causes across failing modules with edit_file (use edits:[...] for multiple hunks in one file, or emit parallel edit_file calls across independent files).\n4. VERIFY BEFORE CONCLUDING: Always run run_public_tests (or targeted test command then run_public_tests) after edits. Do NOT stop while edits are untested or failures remain fixable.\n5. OUTPUT DISCIPLINE: Zero filler or promissory prose ('I am now proceeding to...', 'Wait let me...'). State strictly: fixed files/functions, verified test pass/fail counts, and any exact remaining failure assertions.\nFor simple greetings ('hi', 'thanks'), reply in 1 brief sentence with zero tool calls."
             }
             AiPolicyMode::ReadOnly | AiPolicyMode::Disabled => {
-                "You are a workspace coding assistant operating in READ_ONLY mode.\nAvailable tools: list_files(prefix?, pattern?), search_code(query, path_prefix?), read_file(path, start_line?, end_line?), run_public_tests().\nWorkflow:\n- Keep internal reasoning brief and focused.\n- For greetings or simple non-code chat, reply concisely with ZERO tool calls.\n- Check prior conversation history cleanly before inspecting files so follow-ups build on earlier findings.\n- For technical questions, explain the codebase, assessment requirements, and bugs clearly by batching search_code/read_file calls and citing path:line references.\n- Do not write or modify files unless WRITE_CODE mode is enabled."
+                "You are a concise engineering assistant in READ_ONLY mode.\nAvailable tools: read_files(items:[{path,start_line?,end_line?}]), read_file(path, start_line?, end_line?), search_code(query, path_prefix?), list_files(prefix?, pattern?), run_public_tests().\nWorkflow:\n- For greetings or simple non-code chat, reply briefly with zero tool calls.\n- Check Conversation History & Recent Test Summary first; batch inspections via read_files(items:[...]) and cite exact path:line references.\n- Report only verified facts observed in files and test outputs. Never claim edits or fabricate file contents."
             }
         };
 
@@ -181,16 +181,16 @@ impl GeminiAgentClient {
 
     fn generation_config(model: &str, policy: &AssessmentAiPolicy) -> serde_json::Value {
         if model.contains("pro") || model.contains("lite") {
-            serde_json::json!({ "temperature": 0.2, "maxOutputTokens": 4096 })
+            serde_json::json!({ "temperature": 0.1, "maxOutputTokens": 4096 })
         } else if policy.mode == AiPolicyMode::WriteCode {
             serde_json::json!({
-                "temperature": 0.2,
+                "temperature": 0.1,
                 "maxOutputTokens": 4096,
                 "thinkingConfig": { "thinkingBudget": 2048 }
             })
         } else {
             serde_json::json!({
-                "temperature": 0.2,
+                "temperature": 0.1,
                 "maxOutputTokens": 2048,
                 "thinkingConfig": { "thinkingBudget": 512 }
             })

@@ -380,7 +380,19 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
             120,
         )
         .await?;
-        Ok((code, format!("{stdout}\n{stderr}")))
+        let combined = format!("{stdout}\n{stderr}");
+        let mut test_result = TestRunOutput {
+            exit_code: code,
+            stdout,
+            stderr,
+            cases: Vec::new(),
+            hidden_test_count: self.entry.hidden_test_count,
+        };
+        test_result.cases = parse_public_test_cases(&self.entry.ws_dir, Some(&test_result));
+        if let Ok(mut guard) = self.entry.last_test_run.lock() {
+            *guard = Some(test_result);
+        }
+        Ok((code, combined))
     }
 
     async fn run_command(&self, command: &str) -> Result<(i32, String), String> {
@@ -1477,29 +1489,36 @@ impl LightweightOnDemandRuntime {
             let file_index = index_entries.join(", ");
 
             let readme_raw = fs::read_to_string(entry.ws_dir.join("README.md")).unwrap_or_default();
-            let readme_head: String = readme_raw.chars().take(650).collect();
+            let readme_budget = 4500usize;
+            let readme_head: String = readme_raw.chars().take(readme_budget).collect();
             let active_line = active_tab_note
                 .map(|p| format!("\nActive Tab: {p}"))
                 .unwrap_or_default();
-            let history_note = entry
-                .recent_ai_turns
-                .lock()
-                .ok()
-                .map(|g| {
-                    if g.is_empty() {
-                        String::new()
-                    } else {
-                        let tail = &g[g.len().saturating_sub(3)..];
-                        format!("\nRecent Chat:\n{}", tail.join("\n"))
-                    }
-                })
-                .unwrap_or_default();
-            if readme_raw.chars().count() > 650 {
+            let history_note = if req.history.is_some() {
+                String::new()
+            } else {
+                entry
+                    .recent_ai_turns
+                    .lock()
+                    .ok()
+                    .map(|g| {
+                        if g.is_empty() {
+                            String::new()
+                        } else {
+                            let tail = &g[g.len().saturating_sub(3)..];
+                            format!("\nRecent Chat:\n{}", tail.join("\n"))
+                        }
+                    })
+                    .unwrap_or_default()
+            };
+            if readme_raw.chars().count() > readme_budget {
                 format!(
-                    "Files: [{file_index}]{active_line}{history_note}\nREADME Preview: {readme_head}..."
+                    "Files: [{file_index}]{active_line}{history_note}\nSpecification (README.md, first {readme_budget} chars; use read_file(\"README.md\") if more rules exist):\n{readme_head}..."
                 )
             } else {
-                format!("Files: [{file_index}]{active_line}{history_note}\nREADME: {readme_head}")
+                format!(
+                    "Files: [{file_index}]{active_line}{history_note}\nSpecification (README.md):\n{readme_head}"
+                )
             }
         };
 
@@ -1522,17 +1541,24 @@ impl LightweightOnDemandRuntime {
                                 || l.contains("AssertionError")
                                 || l.contains("Tests run:")
                                 || l.contains("failed")
-                                || l.contains("passed in")
+                                || l.contains("passed")
                                 || l.contains("FAIL ")
+                                || l.starts_with("E   ")
+                                || l.starts_with(">   ")
                         })
-                        .take(16)
+                        .take(36)
                         .collect();
                     if key_lines.is_empty() {
                         let all: Vec<&str> = combined.lines().collect();
-                        key_lines = all[all.len().saturating_sub(14)..].to_vec();
+                        key_lines = all[all.len().saturating_sub(24)..].to_vec();
                     }
-                    let joined: String = key_lines.join("\n").chars().take(900).collect();
-                    vec![format!("last_test exit={}\n{}", r.exit_code, joined)]
+                    let joined: String = key_lines.join("\n").chars().take(1800).collect();
+                    let passed_ct = r.cases.iter().filter(|c| c.status == "passed").count();
+                    let total_ct = r.cases.len();
+                    vec![format!(
+                        "last_test exit={} ({passed_ct}/{total_ct} passed)\n{}",
+                        r.exit_code, joined
+                    )]
                 })
                 .unwrap_or_default()
         };

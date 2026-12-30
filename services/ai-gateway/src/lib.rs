@@ -1359,6 +1359,38 @@ mod tests {
             results[2].payload["syntax_warning"].as_str().unwrap(),
             "unexpected EOF in JSON"
         );
+
+        // Verify `read_files` batch tool reads multiple files concurrently in 1 step,
+        // blocks restricted paths, and deduplicates against `seen_reads`.
+        tools.max_concurrent.store(0, Ordering::SeqCst);
+        let batch_res = execute_tool_batch(
+            &mut state,
+            &policy,
+            &tools,
+            None,
+            1,
+            vec![AgentToolCall {
+                call_id: Some("rf-1".to_string()),
+                name: "read_files".to_string(),
+                args: serde_json::json!({
+                    "items": [
+                        { "path": "a.py" },
+                        { "path": "c.py", "start_line": 1, "end_line": 10 },
+                        { "path": "d.py", "start_line": 1, "end_line": 10 },
+                        { "path": ".hidden/secret.py" }
+                    ]
+                }),
+            }],
+        )
+        .await;
+        assert_eq!(batch_res.len(), 1);
+        assert!(tools.max_concurrent.load(Ordering::SeqCst) >= 2);
+        let files_arr = batch_res[0].payload["files"].as_array().unwrap();
+        assert_eq!(files_arr.len(), 4);
+        assert_eq!(files_arr[0]["already_read"], true);
+        assert!(files_arr[1]["content"].as_str().unwrap().contains("c.py"));
+        assert!(files_arr[2]["content"].as_str().unwrap().contains("d.py"));
+        assert_eq!(files_arr[3]["error"], "path is restricted");
     }
 
     #[tokio::test]

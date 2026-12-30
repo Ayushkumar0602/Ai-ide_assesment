@@ -156,7 +156,7 @@ pub(crate) fn canonical_tool_definitions(mode: AiPolicyMode) -> Vec<serde_json::
         }),
         serde_json::json!({
             "name": "read_file",
-            "description": "Read file lines numbered as L<n>: ... (up to 220 lines per call).",
+            "description": "Read a single file with L<n> line numbers (up to 220 lines per call). Prefer read_files when reading multiple files.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -165,6 +165,28 @@ pub(crate) fn canonical_tool_definitions(mode: AiPolicyMode) -> Vec<serde_json::
                     "end_line": { "type": "integer" }
                 },
                 "required": ["path"]
+            }
+        }),
+        serde_json::json!({
+            "name": "read_files",
+            "description": "Batch-read up to 8 files concurrently in ONE turn with L<n> line numbers. Always prefer this over multiple separate turns.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "start_line": { "type": "integer" },
+                                "end_line": { "type": "integer" }
+                            },
+                            "required": ["path"]
+                        }
+                    }
+                },
+                "required": ["items"]
             }
         }),
         serde_json::json!({
@@ -311,6 +333,23 @@ pub(crate) fn format_agent_tool_target(name: &str, args: &serde_json::Value) -> 
                 _ => p.to_string(),
             }
         }
+        "read_files" => {
+            let items = args["items"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.get("path").and_then(|p| p.as_str()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if items.is_empty() {
+                "0 files".to_string()
+            } else if items.len() <= 2 {
+                items.join(", ")
+            } else {
+                format!("{}, {} (+{})", items[0], items[1], items.len() - 2)
+            }
+        }
         "edit_file" | "write_file" | "delete_file" => {
             args["path"].as_str().unwrap_or("").to_string()
         }
@@ -367,7 +406,10 @@ pub(crate) struct ExecutedToolResult {
 }
 
 pub(crate) fn is_read_only_tool(name: &str) -> bool {
-    matches!(name, "list_files" | "read_file" | "search_code")
+    matches!(
+        name,
+        "list_files" | "read_file" | "read_files" | "search_code"
+    )
 }
 
 async fn apply_post_edit_syntax_gate(
@@ -538,6 +580,10 @@ pub(crate) async fn dispatch_agent_tool(
                 }
             }
         }
+        "read_files" => {
+            return dispatch_read_files_batch(state, policy, tools, tx, step_num, pre_target, args)
+                .await;
+        }
         "search_code" => {
             let q = args["query"].as_str().unwrap_or("");
             let prefix = args["path_prefix"].as_str();
@@ -610,6 +656,12 @@ pub(crate) async fn dispatch_agent_tool(
         }
         "run_public_tests" => {
             if !state.tests_dirty {
+                let code = state.last_test_exit.unwrap_or(1);
+                let note = if code == 0 {
+                    "All public tests already passed (exit 0) on current workspace state. Summarize your verified fix cleanly without calling more tools."
+                } else {
+                    "Public tests already ran and FAILED on the exact current files. Call edit_file on the failing module before re-running run_public_tests."
+                };
                 (
                     "public tests".to_string(),
                     "Tests already ran on current code".to_string(),
@@ -617,8 +669,8 @@ pub(crate) async fn dispatch_agent_tool(
                     Some("Workspace unchanged since last test run".to_string()),
                     serde_json::json!({
                         "already_ran": true,
-                        "exit_code": state.last_test_exit.unwrap_or(1),
-                        "note": "Public tests already ran on unchanged code. Fix failing code via edit_file before re-running, or summarize results honestly."
+                        "exit_code": code,
+                        "note": note
                     }),
                 )
             } else {
@@ -1481,4 +1533,196 @@ async fn execute_parallel_read_slice(
         });
     }
     out
+}
+
+async fn dispatch_read_files_batch(
+    state: &mut AgentLoopState,
+    policy: &AssessmentAiPolicy,
+    tools: &dyn WorkspaceToolExecutor,
+    tx: Option<&tokio::sync::mpsc::Sender<AiStreamEvent>>,
+    step_num: u32,
+    pre_target: String,
+    args: &serde_json::Value,
+) -> (bool, serde_json::Value) {
+    let raw_items = args["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .take(8)
+        .collect::<Vec<_>>();
+    if raw_items.is_empty() {
+        let err = "items array must contain 1..=8 objects with path".to_string();
+        if let Some(sender) = tx {
+            let _ = sender
+                .send(AiStreamEvent::ToolResult {
+                    step: step_num,
+                    tool: "read_files".to_string(),
+                    target: pre_target.clone(),
+                    summary: "Invalid read_files arguments".to_string(),
+                    ok: false,
+                    edit: None,
+                    detail: Some(err.clone()),
+                })
+                .await;
+        }
+        state.steps.push(AiAgentStep {
+            step: step_num,
+            tool: "read_files".to_string(),
+            target: pre_target,
+            summary: "Invalid read_files arguments".to_string(),
+            ok: false,
+            detail: Some(err.clone()),
+        });
+        return (false, serde_json::json!({ "error": err }));
+    }
+
+    enum BatchItemPlan {
+        Ready(serde_json::Value),
+        Pending {
+            path: String,
+            norm_p: String,
+            req_start: usize,
+            req_end: usize,
+            io_idx: usize,
+        },
+    }
+
+    let mut plans = Vec::with_capacity(raw_items.len());
+    let mut futs: Vec<BoxedIoFut<'_, Result<String, String>>> = Vec::new();
+    let mut local_seen: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+
+    for item in raw_items {
+        let p = item["path"].as_str().unwrap_or("").to_string();
+        let norm_p = p.trim_start_matches("./").to_string();
+        let req_start = item["start_line"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(1)
+            .max(1);
+        let req_end = item["end_line"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(req_start + 219);
+        if p.trim().is_empty() {
+            continue;
+        }
+        let covered = state
+            .seen_reads
+            .get(&norm_p)
+            .into_iter()
+            .chain(local_seen.get(&norm_p))
+            .flatten()
+            .any(|(s, e)| *s <= req_start && req_end <= *e);
+
+        if is_hidden_or_restricted_path(&p)
+            || (policy.mode == AiPolicyMode::WriteCode && norm_p == "AI_ASSISTANT_RULES.md")
+        {
+            plans.push(BatchItemPlan::Ready(serde_json::json!({
+                "path": p,
+                "error": "path is restricted"
+            })));
+        } else if covered {
+            plans.push(BatchItemPlan::Ready(serde_json::json!({
+                "path": p,
+                "already_read": true,
+                "note": "Lines already in context above and unchanged."
+            })));
+        } else {
+            local_seen
+                .entry(norm_p.clone())
+                .or_default()
+                .push((req_start, req_end));
+            let io_idx = futs.len();
+            let p_clone = p.clone();
+            futs.push(Box::pin(async move {
+                tools
+                    .read_file_range(&p_clone, Some(req_start), Some(req_end))
+                    .await
+            }));
+            plans.push(BatchItemPlan::Pending {
+                path: p,
+                norm_p,
+                req_start,
+                req_end,
+                io_idx,
+            });
+        }
+    }
+
+    let io_results = poll_all_concurrently(futs).await;
+    let mut files_out = Vec::with_capacity(plans.len());
+    let mut read_count = 0usize;
+    let mut total_bytes = 0usize;
+    let mut progressed = false;
+
+    for plan in plans {
+        match plan {
+            BatchItemPlan::Ready(v) => files_out.push(v),
+            BatchItemPlan::Pending {
+                path,
+                norm_p,
+                req_start,
+                req_end,
+                io_idx,
+            } => match io_results.get(io_idx) {
+                Some(Ok(c)) => {
+                    read_count += 1;
+                    total_bytes += c.len();
+                    progressed = true;
+                    state
+                        .seen_reads
+                        .entry(norm_p)
+                        .or_default()
+                        .push((req_start, req_end));
+                    files_out.push(serde_json::json!({
+                        "path": path,
+                        "start_line": req_start,
+                        "end_line": req_end,
+                        "content": c
+                    }));
+                }
+                Some(Err(e)) => {
+                    files_out.push(serde_json::json!({ "path": path, "error": e }));
+                }
+                None => {
+                    files_out.push(serde_json::json!({ "path": path, "error": "internal error" }));
+                }
+            },
+        }
+    }
+
+    let summary = if read_count > 0 {
+        format!("Batch read {read_count} file(s) ({total_bytes} bytes)")
+    } else {
+        "Skipped duplicate/restricted batch reads".to_string()
+    };
+    let ok = read_count > 0 || !files_out.is_empty();
+    let detail = files_out
+        .iter()
+        .filter_map(|f| f.get("path").and_then(|p| p.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(sender) = tx {
+        let _ = sender
+            .send(AiStreamEvent::ToolResult {
+                step: step_num,
+                tool: "read_files".to_string(),
+                target: pre_target.clone(),
+                summary: summary.clone(),
+                ok,
+                edit: None,
+                detail: Some(detail.clone()),
+            })
+            .await;
+    }
+    state.steps.push(AiAgentStep {
+        step: step_num,
+        tool: "read_files".to_string(),
+        target: pre_target,
+        summary,
+        ok,
+        detail: Some(detail),
+    });
+    (progressed, serde_json::json!({ "files": files_out }))
 }
