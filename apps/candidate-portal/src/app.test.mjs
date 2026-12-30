@@ -45,6 +45,8 @@ test("candidate portal matches HackerRank assessment layout, resizable panes, Mo
   assert.match(appSrc, /assessment-conclusion/);
   assert.match(appSrc, /candidate_conclusion/);
   assert.match(appSrc, /\/ai\/ws/);
+  assert.match(combinedUi, /nvidia\/nemotron-3\.5-super-vl-120b-a12b/);
+  assert.match(combinedUi, /ai-model-select/);
   assert.doesNotMatch(appSrc, /0 containers/);
   assert.doesNotMatch(combinedUi, /You are not allowed to rate this product without purchasing it/);
   assert.match(termSrc, /@xterm\/xterm/);

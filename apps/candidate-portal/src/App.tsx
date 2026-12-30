@@ -412,6 +412,7 @@ export function CandidateShell(_props: CandidateShellProps) {
   const [previewKey, setPreviewKey] = useState(0);
 
   const [aiQuestion, setAiQuestion] = useState("");
+  const [selectedAiModel, setSelectedAiModel] = useState("gemini-3-flash-preview");
   const [contextFiles, setContextFiles] = useState<string[]>(["src/server.js"]);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([
     {
@@ -444,6 +445,12 @@ export function CandidateShell(_props: CandidateShellProps) {
   workspaceIdRef.current = workspaceId;
 
   const policy = invite?.monitoring_policy ?? DEFAULT_POLICY;
+
+  useEffect(() => {
+    if (policy.ai_model?.trim()) {
+      setSelectedAiModel(policy.ai_model.trim());
+    }
+  }, [policy.ai_model]);
 
   useEffect(() => {
     if (stage !== "ide") return;
@@ -1316,6 +1323,7 @@ export function CandidateShell(_props: CandidateShellProps) {
           question: questionText,
           active_file: activeFile,
           context_files: contextFiles,
+          model: selectedAiModel,
         }),
       });
       await syncEditedFilesFromServer(res.proposed_edits);
@@ -1342,7 +1350,7 @@ export function CandidateShell(_props: CandidateShellProps) {
         aiSocketRef.current = ws;
 
         ws.onopen = () => {
-          setAiLiveStatus("Starting Gemini agent loop...");
+          setAiLiveStatus(`Starting ${selectedAiModel} agent loop...`);
           ws.send(
             JSON.stringify({
               type: "ask",
@@ -1350,6 +1358,7 @@ export function CandidateShell(_props: CandidateShellProps) {
               question: questionText,
               active_file: activeFile,
               context_files: contextFiles,
+              model: selectedAiModel,
             }),
           );
         };
@@ -3101,7 +3110,8 @@ export function CandidateShell(_props: CandidateShellProps) {
           {rightTab === "ai" && (
             <AiAssistantPane
               mode={resolveAiMode(policy)}
-              modelName={policy.ai_model ?? "gemini-3-flash-preview"}
+              modelName={selectedAiModel}
+              onSelectModel={setSelectedAiModel}
               workspaceState={workspaceState}
               busyAction={busyAction}
               chatMessages={chatMessages}

@@ -32,9 +32,24 @@ export interface UiChatMessage {
   agentSteps?: UiAgentStep[];
 }
 
+export interface AiModelOption {
+  id: string;
+  label: string;
+}
+
+export const AI_MODEL_OPTIONS: AiModelOption[] = [
+  { id: "gemini-3-flash-preview", label: "Gemini 3 Flash Preview" },
+  { id: "nvidia/nemotron-3.5-super-vl-120b-a12b", label: "NVIDIA Nemotron 3.5 Super 120B" },
+  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite" },
+  { id: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro Preview" },
+  { id: "gemini-flash-latest", label: "Gemini Flash Latest" },
+  { id: "gemini-pro-latest", label: "Gemini Pro Latest" },
+];
+
 export interface AiAssistantPaneProps {
   mode: "disabled" | "read_only" | "write_code";
   modelName: string;
+  onSelectModel: (model: string) => void;
   workspaceState: string;
   busyAction: string | null;
   chatMessages: UiChatMessage[];
@@ -246,6 +261,7 @@ function StepTimeline({
 export function AiAssistantPane({
   mode,
   modelName,
+  onSelectModel,
   workspaceState,
   busyAction,
   chatMessages,
@@ -311,7 +327,9 @@ export function AiAssistantPane({
             }
           />
           <span style={{ fontWeight: 700, fontSize: "12px", color: "#f1f5f9" }}>
-            Gemini Agent
+            {modelName.toLowerCase().includes("nemotron") || modelName.startsWith("nvidia/")
+              ? "Nemotron Agent"
+              : "Gemini Agent"}
           </span>
           <span className={`ai-mode-pill ${mode === "write_code" ? "edit" : "ro"}`}>
             {mode === "write_code" ? "Read + Edit" : "Read-Only"}
@@ -695,12 +713,28 @@ export function AiAssistantPane({
           className="ai-textarea"
         />
 
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <span style={{ fontSize: "11px", color: "#8b949e" }}>
-            {mode === "write_code"
-              ? "Agent (Write Code + Test)"
-              : "Agent (Read-Only Inspector)"}
-          </span>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
+            <select
+              aria-label="AI Model"
+              className="ai-model-select"
+              value={modelName}
+              disabled={aiRunning}
+              onChange={(e) => onSelectModel(e.target.value)}
+              title={`Select AI model (${modelName})`}
+            >
+              {AI_MODEL_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <span style={{ fontSize: "10.5px", color: "#8b949e", whiteSpace: "nowrap" }}>
+              {mode === "write_code"
+                ? "Agent (Write Code + Test)"
+                : "Agent (Read-Only Inspector)"}
+            </span>
+          </div>
           {aiRunning ? (
             <button
               type="button"

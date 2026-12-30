@@ -16,6 +16,27 @@ use platform_types::{CandidateId, OrganizationId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub const SUPPORTED_AI_MODELS: &[&str] = &[
+    "gemini-3-flash-preview",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
+    "gemini-3.1-pro-preview",
+    "gemini-pro-latest",
+];
+
+#[must_use]
+pub fn is_supported_ai_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    SUPPORTED_AI_MODELS.contains(&trimmed)
+}
+
+#[must_use]
+pub fn is_nvidia_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("nvidia/") || lower.contains("nemotron")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AiPolicyMode {
@@ -436,6 +457,66 @@ fn compact_test_output(output: &str, max_chars: usize) -> String {
     }
 }
 
+fn compact_tool_response_payload(
+    tool: &str,
+    resp: &serde_json::Value,
+) -> Option<(Option<String>, serde_json::Value)> {
+    if tool == "read_file"
+        && let Some(content) = resp.get("content").and_then(|c| c.as_str())
+        && content.len() > 16_000
+    {
+        let path = resp
+            .get("path")
+            .and_then(|p| p.as_str())
+            .unwrap_or("file")
+            .to_string();
+        return Some((
+            Some(path.trim_start_matches("./").to_string()),
+            serde_json::json!({
+                "path": path,
+                "note": "[large read trimmed from older history; call read_file on narrow line range if needed again]"
+            }),
+        ));
+    } else if tool == "search_code"
+        && let Some(arr) = resp.get("matches").and_then(|m| m.as_array())
+        && arr.len() > 15
+    {
+        return Some((
+            None,
+            serde_json::json!({
+                "matches_count": arr.len(),
+                "sample": arr.iter().take(15).cloned().collect::<Vec<_>>()
+            }),
+        ));
+    } else if tool == "list_files"
+        && let Some(arr) = resp.get("files").and_then(|f| f.as_array())
+        && arr.len() > 30
+    {
+        return Some((
+            None,
+            serde_json::json!({
+                "note": format!("[{} files listed earlier; pass prefix or pattern if needed]", arr.len())
+            }),
+        ));
+    } else if (tool == "run_public_tests" || tool == "run_command")
+        && let Some(out) = resp.get("output").and_then(|o| o.as_str())
+        && out.len() > 900
+    {
+        let code = resp
+            .get("exit_code")
+            .cloned()
+            .unwrap_or(serde_json::json!(1));
+        return Some((
+            None,
+            serde_json::json!({
+                "exit_code": code,
+                "output": compact_test_output(out, 650)
+            }),
+        ));
+    }
+    None
+}
+
 fn compact_stale_tool_responses(contents: &mut [serde_json::Value]) -> Vec<String> {
     // Keep initial prompt + most recent 4 model/tool exchanges intact, and NEVER erase
     // normal-sized source reads (<= 16KB) so the agent never hits a read/compact deadlock.
@@ -460,48 +541,43 @@ fn compact_stale_tool_responses(contents: &mut [serde_json::Value]) -> Vec<Strin
             let Some(resp) = fr.get_mut("response") else {
                 continue;
             };
-            if tool == "read_file"
-                && let Some(content) = resp.get("content").and_then(|c| c.as_str())
-                && content.len() > 16_000
-            {
-                let path = resp
-                    .get("path")
-                    .and_then(|p| p.as_str())
-                    .unwrap_or("file")
-                    .to_string();
-                cleared_paths.push(path.trim_start_matches("./").to_string());
-                *resp = serde_json::json!({
-                    "path": path,
-                    "note": "[large read trimmed from older history; call read_file on narrow line range if needed again]"
-                });
-            } else if tool == "search_code"
-                && let Some(arr) = resp.get("matches").and_then(|m| m.as_array())
-                && arr.len() > 15
-            {
-                *resp = serde_json::json!({
-                    "matches_count": arr.len(),
-                    "sample": arr.iter().take(15).cloned().collect::<Vec<_>>()
-                });
-            } else if tool == "list_files"
-                && let Some(arr) = resp.get("files").and_then(|f| f.as_array())
-                && arr.len() > 30
-            {
-                *resp = serde_json::json!({
-                    "note": format!("[{} files listed earlier; pass prefix or pattern if needed]", arr.len())
-                });
-            } else if (tool == "run_public_tests" || tool == "run_command")
-                && let Some(out) = resp.get("output").and_then(|o| o.as_str())
-                && out.len() > 900
-            {
-                let code = resp
-                    .get("exit_code")
-                    .cloned()
-                    .unwrap_or(serde_json::json!(1));
-                *resp = serde_json::json!({
-                    "exit_code": code,
-                    "output": compact_test_output(out, 650)
-                });
+            if let Some((cleared, replacement)) = compact_tool_response_payload(&tool, resp) {
+                if let Some(p) = cleared {
+                    cleared_paths.push(p);
+                }
+                *resp = replacement;
             }
+        }
+    }
+    cleared_paths
+}
+
+fn compact_stale_openai_tool_responses(messages: &mut [serde_json::Value]) -> Vec<String> {
+    let mut cleared_paths = Vec::new();
+    if messages.len() <= 11 {
+        return cleared_paths;
+    }
+    let cutoff = messages.len().saturating_sub(8);
+    for msg in &mut messages[2..cutoff] {
+        if msg.get("role").and_then(|r| r.as_str()) != Some("tool") {
+            continue;
+        }
+        let tool = msg
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string();
+        let Some(raw) = msg.get("content").and_then(|c| c.as_str()) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+            continue;
+        };
+        if let Some((cleared, replacement)) = compact_tool_response_payload(&tool, &parsed) {
+            if let Some(p) = cleared {
+                cleared_paths.push(p);
+            }
+            msg["content"] = serde_json::json!(replacement.to_string());
         }
     }
     cleared_paths
@@ -842,7 +918,844 @@ impl GeminiAgentClient {
             )
         }
     }
+}
 
+struct AgentLoopState {
+    steps: Vec<AiAgentStep>,
+    edits: Vec<ProposedFileEdit>,
+    seen_reads: HashMap<String, Vec<(usize, usize)>>,
+    seen_calls: HashMap<String, u32>,
+    tests_dirty: bool,
+    last_test_exit: Option<i32>,
+    verified_nudge_sent: bool,
+    stalled_turns: u32,
+    total_prompt_tokens: u32,
+    total_completion_tokens: u32,
+}
+
+impl AgentLoopState {
+    fn new() -> Self {
+        Self {
+            steps: Vec::new(),
+            edits: Vec::new(),
+            seen_reads: HashMap::new(),
+            seen_calls: HashMap::new(),
+            tests_dirty: true,
+            last_test_exit: None,
+            verified_nudge_sent: false,
+            stalled_turns: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+        }
+    }
+}
+
+fn canonical_tool_definitions(mode: AiPolicyMode) -> Vec<serde_json::Value> {
+    let mut defs = vec![
+        serde_json::json!({
+            "name": "list_files",
+            "description": "List workspace files with line counts and lock status.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prefix": { "type": "string" },
+                    "pattern": { "type": "string" }
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "read_file",
+            "description": "Read file lines numbered as L<n>: ... (up to 220 lines per call).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer" },
+                    "end_line": { "type": "integer" }
+                },
+                "required": ["path"]
+            }
+        }),
+        serde_json::json!({
+            "name": "search_code",
+            "description": "Case-insensitive grep across workspace returning path:line: snippet (up to 30 hits).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "path_prefix": { "type": "string" }
+                },
+                "required": ["query"]
+            }
+        }),
+        serde_json::json!({
+            "name": "run_public_tests",
+            "description": "Run the public test suite and return exit_code and failure details.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+    ];
+    if mode == AiPolicyMode::WriteCode {
+        defs.push(serde_json::json!({
+            "name": "edit_file",
+            "description": "Edit an unlocked file using (1) target+replacement, (2) edits:[{target,replacement}] batch, (3) start_line+end_line+replacement (1-indexed inclusive), or (4) updated_content.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "target": { "type": "string" },
+                    "replacement": { "type": "string" },
+                    "start_line": { "type": "integer" },
+                    "end_line": { "type": "integer" },
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target": { "type": "string" },
+                                "replacement": { "type": "string" }
+                            },
+                            "required": ["target", "replacement"]
+                        }
+                    },
+                    "updated_content": { "type": "string" }
+                },
+                "required": ["path"]
+            }
+        }));
+        defs.push(serde_json::json!({
+            "name": "write_file",
+            "description": "Create or overwrite an unlocked file (auto-creates parent folders).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "updated_content": { "type": "string" }
+                },
+                "required": ["path", "updated_content"]
+            }
+        }));
+        defs.push(serde_json::json!({
+            "name": "delete_file",
+            "description": "Delete an unlocked workspace file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "required": ["path"]
+            }
+        }));
+        defs.push(serde_json::json!({
+            "name": "run_command",
+            "description": "Execute a shell command in workspace root (node, npm, python, pytest, mvn, git, ls, etc.).",
+            "parameters": {
+                "type": "object",
+                "properties": { "command": { "type": "string" } },
+                "required": ["command"]
+            }
+        }));
+    }
+    defs
+}
+
+fn uppercase_gemini_schema_types(val: &mut serde_json::Value) {
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(serde_json::Value::String(t)) = obj.get_mut("type") {
+            *t = t.to_ascii_uppercase();
+        }
+        for (_, child) in obj.iter_mut() {
+            uppercase_gemini_schema_types(child);
+        }
+    } else if let Some(arr) = val.as_array_mut() {
+        for item in arr {
+            uppercase_gemini_schema_types(item);
+        }
+    }
+}
+
+fn to_gemini_tool_declarations(mode: AiPolicyMode) -> Vec<serde_json::Value> {
+    canonical_tool_definitions(mode)
+        .into_iter()
+        .map(|mut spec| {
+            if spec["name"].as_str() == Some("run_public_tests")
+                && let Some(obj) = spec.as_object_mut()
+            {
+                obj.remove("parameters");
+            } else if let Some(params) = spec.get_mut("parameters") {
+                uppercase_gemini_schema_types(params);
+            }
+            spec
+        })
+        .collect()
+}
+
+fn to_openai_tool_declarations(mode: AiPolicyMode) -> Vec<serde_json::Value> {
+    canonical_tool_definitions(mode)
+        .into_iter()
+        .map(|spec| {
+            serde_json::json!({
+                "type": "function",
+                "function": spec
+            })
+        })
+        .collect()
+}
+
+fn format_agent_tool_target(name: &str, args: &serde_json::Value) -> String {
+    match name {
+        "list_files" => args["prefix"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| args["pattern"].as_str().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("workspace")
+            .to_string(),
+        "read_file" => {
+            let p = args["path"].as_str().unwrap_or("");
+            match (args["start_line"].as_u64(), args["end_line"].as_u64()) {
+                (Some(s), Some(e)) => format!("{p}:{s}-{e}"),
+                (Some(s), None) => format!("{p}:{s}+"),
+                _ => p.to_string(),
+            }
+        }
+        "edit_file" | "write_file" | "delete_file" => {
+            args["path"].as_str().unwrap_or("").to_string()
+        }
+        "search_code" => args["query"].as_str().unwrap_or("").to_string(),
+        "run_command" => args["command"].as_str().unwrap_or("").to_string(),
+        "run_public_tests" => "public tests".to_string(),
+        other => other.to_string(),
+    }
+}
+
+async fn dispatch_agent_tool(
+    state: &mut AgentLoopState,
+    policy: &AssessmentAiPolicy,
+    tools: &dyn WorkspaceToolExecutor,
+    tx: Option<&tokio::sync::mpsc::UnboundedSender<AiStreamEvent>>,
+    turn: u32,
+    name: &str,
+    args: &serde_json::Value,
+) -> (bool, serde_json::Value) {
+    let step_num = u32::try_from(state.steps.len() + 1).unwrap_or(1);
+    let pre_target = format_agent_tool_target(name, args);
+    if let Some(sender) = tx {
+        let _ = sender.send(AiStreamEvent::ToolStart {
+            step: step_num,
+            tool: name.to_string(),
+            target: pre_target.clone(),
+        });
+    }
+    let call_sig = format!("{name}:{args}");
+    let mut turn_made_progress = false;
+    let mut latest_edit: Option<ProposedFileEdit> = None;
+
+    let (target, summary, ok, detail, payload) = match name {
+        "list_files" => {
+            let prefix = args["prefix"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let pattern = args["pattern"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+            if let std::collections::hash_map::Entry::Vacant(e) = state.seen_calls.entry(call_sig) {
+                e.insert(turn);
+                turn_made_progress = true;
+                let mut files = tools.list_files_with_meta().await;
+                if policy.mode == AiPolicyMode::WriteCode {
+                    files.retain(|f| !f.starts_with("AI_ASSISTANT_RULES.md"));
+                }
+                if let Some(px) = prefix {
+                    let norm = px.trim_start_matches("./");
+                    files.retain(|f| f.starts_with(norm));
+                }
+                if let Some(pat) = pattern {
+                    files.retain(|f| f.to_ascii_lowercase().contains(&pat));
+                }
+                let count = files.len();
+                let detail_txt = files
+                    .iter()
+                    .take(60)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (
+                    pre_target,
+                    format!("Listed {count} workspace files"),
+                    true,
+                    Some(detail_txt),
+                    serde_json::json!({ "files": files }),
+                )
+            } else {
+                (
+                    pre_target,
+                    "Already listed files".to_string(),
+                    true,
+                    Some("File list already in context above".to_string()),
+                    serde_json::json!({
+                        "already_listed": true,
+                        "note": "Workspace file list already in context above."
+                    }),
+                )
+            }
+        }
+        "read_file" => {
+            let p = args["path"].as_str().unwrap_or("");
+            let norm_p = p.trim_start_matches("./").to_string();
+            let req_start = args["start_line"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(1)
+                .max(1);
+            let req_end = args["end_line"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(req_start + 219);
+            let already_covered = state
+                .seen_reads
+                .get(&norm_p)
+                .is_some_and(|ranges| ranges.iter().any(|(s, e)| *s <= req_start && req_end <= *e));
+            if is_hidden_or_restricted_path(p)
+                || (policy.mode == AiPolicyMode::WriteCode && norm_p == "AI_ASSISTANT_RULES.md")
+            {
+                (
+                    pre_target,
+                    "Skipped restricted file".to_string(),
+                    false,
+                    Some("Restricted assessment file".to_string()),
+                    serde_json::json!({ "error": "path is restricted; inspect application source files instead" }),
+                )
+            } else if already_covered {
+                (
+                    pre_target,
+                    format!("Skipped duplicate read of {p}"),
+                    true,
+                    Some("Already read in context (unchanged)".to_string()),
+                    serde_json::json!({
+                        "path": p,
+                        "already_read": true,
+                        "note": "Lines already in context above and unchanged. Proceed directly to edit_file, another file, or answer."
+                    }),
+                )
+            } else {
+                match tools
+                    .read_file_range(p, Some(req_start), Some(req_end))
+                    .await
+                {
+                    Ok(c) => {
+                        state
+                            .seen_reads
+                            .entry(norm_p)
+                            .or_default()
+                            .push((req_start, req_end));
+                        turn_made_progress = true;
+                        let preview: String = c.chars().take(1200).collect();
+                        (
+                            pre_target,
+                            format!("Read {} ({} bytes)", p, c.len()),
+                            true,
+                            Some(preview),
+                            serde_json::json!({
+                                "path": p,
+                                "start_line": req_start,
+                                "end_line": req_end,
+                                "content": c
+                            }),
+                        )
+                    }
+                    Err(e) => (
+                        pre_target,
+                        format!("Read failed: {e}"),
+                        false,
+                        Some(e.clone()),
+                        serde_json::json!({ "error": e }),
+                    ),
+                }
+            }
+        }
+        "search_code" => {
+            let q = args["query"].as_str().unwrap_or("");
+            let prefix = args["path_prefix"].as_str();
+            if let std::collections::hash_map::Entry::Vacant(e) = state.seen_calls.entry(call_sig) {
+                e.insert(turn);
+                match tools.search_code_scoped(q, prefix).await {
+                    Ok(hits) => {
+                        if !hits.is_empty() {
+                            turn_made_progress = true;
+                        }
+                        (
+                            q.to_string(),
+                            format!("Found {} matches for '{}'", hits.len(), q),
+                            true,
+                            if hits.is_empty() {
+                                Some("No matches".to_string())
+                            } else {
+                                Some(hits.iter().take(30).cloned().collect::<Vec<_>>().join("\n"))
+                            },
+                            serde_json::json!({ "matches": hits }),
+                        )
+                    }
+                    Err(e) => (
+                        q.to_string(),
+                        format!("Search failed: {e}"),
+                        false,
+                        Some(e.clone()),
+                        serde_json::json!({ "error": e }),
+                    ),
+                }
+            } else {
+                (
+                    q.to_string(),
+                    format!("Skipped duplicate search '{q}'"),
+                    true,
+                    Some("Search results already in context above".to_string()),
+                    serde_json::json!({
+                        "already_searched": true,
+                        "note": "Identical search already returned above; try a different query or inspect/edit matching files."
+                    }),
+                )
+            }
+        }
+        "run_command" if policy.mode == AiPolicyMode::WriteCode => {
+            let cmd_str = args["command"].as_str().unwrap_or("");
+            match tools.run_command(cmd_str).await {
+                Ok((code, out)) => {
+                    turn_made_progress = true;
+                    state.tests_dirty = true;
+                    state
+                        .seen_calls
+                        .retain(|k, _| !k.starts_with("search_code:"));
+                    let compact = compact_test_output(&out, 2200);
+                    (
+                        cmd_str.to_string(),
+                        format!("Command exited {code}"),
+                        code == 0,
+                        Some(format!("$ {cmd_str}\nexit {code}\n{compact}")),
+                        serde_json::json!({ "exit_code": code, "output": compact }),
+                    )
+                }
+                Err(e) => (
+                    cmd_str.to_string(),
+                    format!("Command blocked/failed: {e}"),
+                    false,
+                    Some(format!("$ {cmd_str}\nerror: {e}")),
+                    serde_json::json!({ "error": e }),
+                ),
+            }
+        }
+        "run_public_tests" => {
+            if !state.tests_dirty {
+                (
+                    "public tests".to_string(),
+                    "Tests already ran on current code".to_string(),
+                    state.last_test_exit == Some(0),
+                    Some("Workspace unchanged since last test run".to_string()),
+                    serde_json::json!({
+                        "already_ran": true,
+                        "exit_code": state.last_test_exit.unwrap_or(1),
+                        "note": "Public tests already ran on unchanged code. Fix failing code via edit_file before re-running, or summarize results honestly."
+                    }),
+                )
+            } else {
+                match tools.run_public_tests().await {
+                    Ok((code, out)) => {
+                        state.tests_dirty = false;
+                        state.last_test_exit = Some(code);
+                        turn_made_progress = true;
+                        let compact = compact_test_output(&out, 4500);
+                        let ui_detail = compact_test_output(&out, 1800);
+                        let status_label = if code == 0 {
+                            "ALL_TESTS_PASSED"
+                        } else {
+                            "TESTS_FAILED"
+                        };
+                        (
+                            "public tests".to_string(),
+                            format!("Ran public tests (exit {code})"),
+                            code == 0,
+                            Some(ui_detail),
+                            serde_json::json!({
+                                "exit_code": code,
+                                "status": status_label,
+                                "output": compact
+                            }),
+                        )
+                    }
+                    Err(e) => (
+                        "public tests".to_string(),
+                        format!("Test run failed: {e}"),
+                        false,
+                        Some(e.clone()),
+                        serde_json::json!({ "error": e }),
+                    ),
+                }
+            }
+        }
+        "edit_file" if policy.mode == AiPolicyMode::WriteCode => {
+            let p = args["path"].as_str().unwrap_or("");
+            let target_snippet = args["target"].as_str();
+            let replacement = args["replacement"].as_str();
+            let updated_full = args["updated_content"].as_str();
+            let start_ln = args["start_line"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok());
+            let end_ln = args["end_line"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok());
+            let batch_pairs: Option<Vec<(String, String)>> = args["edits"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            Some((
+                                item.get("target")?.as_str()?.to_string(),
+                                item.get("replacement")?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .filter(|v: &Vec<(String, String)>| !v.is_empty());
+
+            match normalize_workspace_relative_path(p) {
+                Ok(norm) => {
+                    let rel = norm.to_string_lossy().replace('\\', "/");
+                    if is_locked_ai_edit_path(&rel) {
+                        let ed = ProposedFileEdit {
+                            relative_path: rel.clone(),
+                            summary: "Blocked locked file edit".to_string(),
+                            updated_content: String::new(),
+                            previous_content: None,
+                            applied: false,
+                        };
+                        latest_edit = Some(ed.clone());
+                        state.edits.push(ed);
+                        (
+                            rel,
+                            "Blocked edit to locked file".to_string(),
+                            false,
+                            Some("Locked read-only assessment file".to_string()),
+                            serde_json::json!({ "error": "file is locked read-only" }),
+                        )
+                    } else if let Some(pairs) = batch_pairs {
+                        match tools.patch_file_batch(&rel, &pairs).await {
+                            Ok((prev, updated)) => {
+                                state.seen_reads.remove(&rel);
+                                state
+                                    .seen_calls
+                                    .retain(|k, _| !k.starts_with("search_code:"));
+                                state.tests_dirty = true;
+                                turn_made_progress = true;
+                                let count = pairs.len();
+                                let ed = ProposedFileEdit {
+                                    relative_path: rel.clone(),
+                                    summary: format!("Applied {count} surgical edits"),
+                                    updated_content: updated,
+                                    previous_content: Some(prev),
+                                    applied: true,
+                                };
+                                latest_edit = Some(ed.clone());
+                                state.edits.push(ed);
+                                (
+                                    rel.clone(),
+                                    format!("Patched {rel} ({count} edits)"),
+                                    true,
+                                    Some(format!("Applied {count} batch replacements in {rel}")),
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "path": rel,
+                                        "edits_applied": count,
+                                        "hint": "Proceed to next file edit or call run_public_tests."
+                                    }),
+                                )
+                            }
+                            Err(e) => (
+                                rel,
+                                format!("Batch patch rejected: {e}"),
+                                false,
+                                Some(e.clone()),
+                                serde_json::json!({ "error": e }),
+                            ),
+                        }
+                    } else if let (Some(s), Some(e), Some(repl)) = (start_ln, end_ln, replacement) {
+                        match tools.patch_file_lines(&rel, s, e, repl).await {
+                            Ok((prev, updated)) => {
+                                state.seen_reads.remove(&rel);
+                                state
+                                    .seen_calls
+                                    .retain(|k, _| !k.starts_with("search_code:"));
+                                state.tests_dirty = true;
+                                turn_made_progress = true;
+                                let ed = ProposedFileEdit {
+                                    relative_path: rel.clone(),
+                                    summary: format!("Replaced lines {s}..={e}"),
+                                    updated_content: updated,
+                                    previous_content: Some(prev),
+                                    applied: true,
+                                };
+                                latest_edit = Some(ed.clone());
+                                state.edits.push(ed);
+                                (
+                                    rel.clone(),
+                                    format!("Patched {rel} L{s}-L{e}"),
+                                    true,
+                                    Some(format!("Replaced lines {s}..={e} in {rel}")),
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "path": rel,
+                                        "hint": "Proceed to next edit or call run_public_tests."
+                                    }),
+                                )
+                            }
+                            Err(err) => (
+                                rel,
+                                format!("Line patch rejected: {err}"),
+                                false,
+                                Some(err.clone()),
+                                serde_json::json!({ "error": err }),
+                            ),
+                        }
+                    } else if let (Some(tgt), Some(repl)) = (target_snippet, replacement) {
+                        match tools.patch_file(&rel, tgt, repl).await {
+                            Ok((prev, updated)) => {
+                                state.seen_reads.remove(&rel);
+                                state
+                                    .seen_calls
+                                    .retain(|k, _| !k.starts_with("search_code:"));
+                                state.tests_dirty = true;
+                                turn_made_progress = true;
+                                let ed = ProposedFileEdit {
+                                    relative_path: rel.clone(),
+                                    summary: "Applied surgical patch".to_string(),
+                                    updated_content: updated,
+                                    previous_content: Some(prev),
+                                    applied: true,
+                                };
+                                latest_edit = Some(ed.clone());
+                                state.edits.push(ed);
+                                (
+                                    rel.clone(),
+                                    format!("Patched {rel}"),
+                                    true,
+                                    Some(format!(
+                                        "Replaced target block with {} chars in {rel}",
+                                        repl.len()
+                                    )),
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "path": rel,
+                                        "hint": "Proceed to next edit or call run_public_tests."
+                                    }),
+                                )
+                            }
+                            Err(e) => (
+                                rel,
+                                format!("Patch rejected: {e}"),
+                                false,
+                                Some(e.clone()),
+                                serde_json::json!({ "error": e }),
+                            ),
+                        }
+                    } else if let Some(full) = updated_full {
+                        let prev = tools.read_file(&rel).await.ok();
+                        match tools.edit_file(&rel, full).await {
+                            Ok(msg) => {
+                                state.seen_reads.remove(&rel);
+                                state
+                                    .seen_calls
+                                    .retain(|k, _| !k.starts_with("search_code:"));
+                                state.tests_dirty = true;
+                                turn_made_progress = true;
+                                let ed = ProposedFileEdit {
+                                    relative_path: rel.clone(),
+                                    summary: "Updated file content".to_string(),
+                                    updated_content: full.to_string(),
+                                    previous_content: prev,
+                                    applied: true,
+                                };
+                                latest_edit = Some(ed.clone());
+                                state.edits.push(ed);
+                                (
+                                    rel,
+                                    msg.clone(),
+                                    true,
+                                    Some(msg),
+                                    serde_json::json!({ "ok": true }),
+                                )
+                            }
+                            Err(e) => (
+                                rel,
+                                format!("Edit failed: {e}"),
+                                false,
+                                Some(e.clone()),
+                                serde_json::json!({ "error": e }),
+                            ),
+                        }
+                    } else {
+                        (
+                            rel,
+                            "Missing edit parameters".to_string(),
+                            false,
+                            Some("Pass target+replacement, edits:[...], start_line+end_line+replacement, or updated_content".to_string()),
+                            serde_json::json!({ "error": "pass target+replacement, edits:[...], start_line+end_line+replacement, or updated_content" }),
+                        )
+                    }
+                }
+                Err(e) => (
+                    p.to_string(),
+                    format!("Invalid path: {e}"),
+                    false,
+                    Some(e.to_string()),
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        "write_file" if policy.mode == AiPolicyMode::WriteCode => {
+            let p = args["path"].as_str().unwrap_or("");
+            let updated = args["updated_content"].as_str().unwrap_or("");
+            match normalize_workspace_relative_path(p) {
+                Ok(norm) => {
+                    let rel = norm.to_string_lossy().replace('\\', "/");
+                    if is_locked_ai_edit_path(&rel) {
+                        (
+                            rel,
+                            "Blocked locked file write".to_string(),
+                            false,
+                            Some("Locked read-only assessment file".to_string()),
+                            serde_json::json!({ "error": "file is locked read-only" }),
+                        )
+                    } else {
+                        let prev = tools.read_file(&rel).await.ok();
+                        match tools.edit_file(&rel, updated).await {
+                            Ok(msg) => {
+                                state.seen_reads.remove(&rel);
+                                state
+                                    .seen_calls
+                                    .retain(|k, _| !k.starts_with("search_code:"));
+                                state.tests_dirty = true;
+                                turn_made_progress = true;
+                                let ed = ProposedFileEdit {
+                                    relative_path: rel.clone(),
+                                    summary: "Wrote file content".to_string(),
+                                    updated_content: updated.to_string(),
+                                    previous_content: prev,
+                                    applied: true,
+                                };
+                                latest_edit = Some(ed.clone());
+                                state.edits.push(ed);
+                                (
+                                    rel,
+                                    msg.clone(),
+                                    true,
+                                    Some(msg),
+                                    serde_json::json!({ "ok": true }),
+                                )
+                            }
+                            Err(e) => (
+                                rel,
+                                format!("Write failed: {e}"),
+                                false,
+                                Some(e.clone()),
+                                serde_json::json!({ "error": e }),
+                            ),
+                        }
+                    }
+                }
+                Err(e) => (
+                    p.to_string(),
+                    format!("Invalid path: {e}"),
+                    false,
+                    Some(e.to_string()),
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        "delete_file" if policy.mode == AiPolicyMode::WriteCode => {
+            let p = args["path"].as_str().unwrap_or("");
+            match normalize_workspace_relative_path(p) {
+                Ok(norm) => {
+                    let rel = norm.to_string_lossy().replace('\\', "/");
+                    if is_locked_ai_edit_path(&rel) {
+                        (
+                            rel,
+                            "Blocked locked file deletion".to_string(),
+                            false,
+                            Some("Locked read-only assessment file".to_string()),
+                            serde_json::json!({ "error": "file is locked read-only" }),
+                        )
+                    } else {
+                        match tools.delete_file(&rel).await {
+                            Ok(msg) => {
+                                state.seen_reads.remove(&rel);
+                                state
+                                    .seen_calls
+                                    .retain(|k, _| !k.starts_with("search_code:"));
+                                state.tests_dirty = true;
+                                turn_made_progress = true;
+                                (
+                                    rel,
+                                    msg.clone(),
+                                    true,
+                                    Some(msg),
+                                    serde_json::json!({ "ok": true }),
+                                )
+                            }
+                            Err(e) => (
+                                rel,
+                                format!("Delete failed: {e}"),
+                                false,
+                                Some(e.clone()),
+                                serde_json::json!({ "error": e }),
+                            ),
+                        }
+                    }
+                }
+                Err(e) => (
+                    p.to_string(),
+                    format!("Invalid path: {e}"),
+                    false,
+                    Some(e.to_string()),
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        other => (
+            other.to_string(),
+            "Tool disallowed in current policy".to_string(),
+            false,
+            Some("Disabled in current AI mode".to_string()),
+            serde_json::json!({ "error": "tool disallowed" }),
+        ),
+    };
+
+    if let Some(sender) = tx {
+        let _ = sender.send(AiStreamEvent::ToolResult {
+            step: step_num,
+            tool: name.to_string(),
+            target: target.clone(),
+            summary: summary.clone(),
+            ok,
+            edit: latest_edit,
+            detail: detail.clone(),
+        });
+    }
+
+    state.steps.push(AiAgentStep {
+        step: step_num,
+        tool: name.to_string(),
+        target,
+        summary,
+        ok,
+        detail,
+    });
+    (turn_made_progress, payload)
+}
+
+impl GeminiAgentClient {
     async fn execute_agent_loop(
         &self,
         policy: &AssessmentAiPolicy,
@@ -874,128 +1787,14 @@ impl GeminiAgentClient {
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         );
-
-        let mut declarations = vec![
-            serde_json::json!({
-                "name": "list_files",
-                "description": "List workspace files with line counts and lock status.",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "prefix": { "type": "STRING" },
-                        "pattern": { "type": "STRING" }
-                    }
-                }
-            }),
-            serde_json::json!({
-                "name": "read_file",
-                "description": "Read file lines numbered as L<n>: ... (up to 220 lines per call).",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "path": { "type": "STRING" },
-                        "start_line": { "type": "INTEGER" },
-                        "end_line": { "type": "INTEGER" }
-                    },
-                    "required": ["path"]
-                }
-            }),
-            serde_json::json!({
-                "name": "search_code",
-                "description": "Case-insensitive grep across workspace returning path:line: snippet (up to 30 hits).",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "query": { "type": "STRING" },
-                        "path_prefix": { "type": "STRING" }
-                    },
-                    "required": ["query"]
-                }
-            }),
-            serde_json::json!({
-                "name": "run_public_tests",
-                "description": "Run the public test suite and return exit_code and failure details."
-            }),
-        ];
-        if policy.mode == AiPolicyMode::WriteCode {
-            declarations.push(serde_json::json!({
-                "name": "edit_file",
-                "description": "Edit an unlocked file using (1) target+replacement, (2) edits:[{target,replacement}] batch, (3) start_line+end_line+replacement (1-indexed inclusive), or (4) updated_content.",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "path": { "type": "STRING" },
-                        "target": { "type": "STRING" },
-                        "replacement": { "type": "STRING" },
-                        "start_line": { "type": "INTEGER" },
-                        "end_line": { "type": "INTEGER" },
-                        "edits": {
-                            "type": "ARRAY",
-                            "items": {
-                                "type": "OBJECT",
-                                "properties": {
-                                    "target": { "type": "STRING" },
-                                    "replacement": { "type": "STRING" }
-                                },
-                                "required": ["target", "replacement"]
-                            }
-                        },
-                        "updated_content": { "type": "STRING" }
-                    },
-                    "required": ["path"]
-                }
-            }));
-            declarations.push(serde_json::json!({
-                "name": "write_file",
-                "description": "Create or overwrite an unlocked file (auto-creates parent folders).",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "path": { "type": "STRING" },
-                        "updated_content": { "type": "STRING" }
-                    },
-                    "required": ["path", "updated_content"]
-                }
-            }));
-            declarations.push(serde_json::json!({
-                "name": "delete_file",
-                "description": "Delete an unlocked workspace file.",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "path": { "type": "STRING" }
-                    },
-                    "required": ["path"]
-                }
-            }));
-            declarations.push(serde_json::json!({
-                "name": "run_command",
-                "description": "Execute a shell command in workspace root (node, npm, python, pytest, mvn, git, ls, etc.).",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": { "command": { "type": "STRING" } },
-                    "required": ["command"]
-                }
-            }));
-        }
-
+        let declarations = to_gemini_tool_declarations(policy.mode);
         let system_text = Self::build_system_instruction(policy);
         let mut contents = vec![serde_json::json!({
             "role": "user",
             "parts": [{ "text": user_prompt }]
         })];
 
-        let mut steps = Vec::new();
-        let mut edits = Vec::new();
-        let mut seen_reads = HashMap::<String, Vec<(usize, usize)>>::new();
-        let mut seen_calls = HashMap::<String, u32>::new();
-        let mut tests_dirty = true;
-        let mut last_test_exit: Option<i32> = None;
-        let mut verified_nudge_sent = false;
-        let mut stalled_turns = 0u32;
-        let mut total_prompt_tokens = 0u32;
-        let mut total_completion_tokens = 0u32;
-
+        let mut loop_state = AgentLoopState::new();
         let max_turns = if policy.mode == AiPolicyMode::WriteCode {
             12u32
         } else {
@@ -1003,7 +1802,7 @@ impl GeminiAgentClient {
         };
         for turn in 0..max_turns {
             for cleared_path in compact_stale_tool_responses(&mut contents) {
-                seen_reads.remove(&cleared_path);
+                loop_state.seen_reads.remove(&cleared_path);
             }
             if let Some(sender) = tx {
                 let _ = sender.send(AiStreamEvent::Status {
@@ -1043,7 +1842,7 @@ impl GeminiAgentClient {
 
             let json = self.post_with_retry(&url, &body).await?;
 
-            total_prompt_tokens = total_prompt_tokens.saturating_add(
+            loop_state.total_prompt_tokens = loop_state.total_prompt_tokens.saturating_add(
                 u32::try_from(
                     json["usageMetadata"]["promptTokenCount"]
                         .as_u64()
@@ -1051,7 +1850,7 @@ impl GeminiAgentClient {
                 )
                 .unwrap_or(150),
             );
-            total_completion_tokens = total_completion_tokens.saturating_add(
+            loop_state.total_completion_tokens = loop_state.total_completion_tokens.saturating_add(
                 u32::try_from(
                     json["usageMetadata"]["candidatesTokenCount"]
                         .as_u64()
@@ -1077,653 +1876,13 @@ impl GeminiAgentClient {
                 if let Some(fc) = part.get("functionCall")
                     && let Some(name) = fc["name"].as_str()
                 {
-                    let step_num = u32::try_from(steps.len() + 1).unwrap_or(1);
                     let args = &fc["args"];
-                    let pre_target = match name {
-                        "list_files" => args["prefix"]
-                            .as_str()
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| args["pattern"].as_str().filter(|s| !s.trim().is_empty()))
-                            .unwrap_or("workspace")
-                            .to_string(),
-                        "read_file" => {
-                            let p = args["path"].as_str().unwrap_or("");
-                            match (args["start_line"].as_u64(), args["end_line"].as_u64()) {
-                                (Some(s), Some(e)) => format!("{p}:{s}-{e}"),
-                                (Some(s), None) => format!("{p}:{s}+"),
-                                _ => p.to_string(),
-                            }
-                        }
-                        "edit_file" | "write_file" | "delete_file" => {
-                            args["path"].as_str().unwrap_or("").to_string()
-                        }
-                        "search_code" => args["query"].as_str().unwrap_or("").to_string(),
-                        "run_command" => args["command"].as_str().unwrap_or("").to_string(),
-                        "run_public_tests" => "public tests".to_string(),
-                        other => other.to_string(),
-                    };
-                    if let Some(sender) = tx {
-                        let _ = sender.send(AiStreamEvent::ToolStart {
-                            step: step_num,
-                            tool: name.to_string(),
-                            target: pre_target.clone(),
-                        });
+                    let (progressed, payload) =
+                        dispatch_agent_tool(&mut loop_state, policy, tools, tx, turn, name, args)
+                            .await;
+                    if progressed {
+                        turn_made_progress = true;
                     }
-                    let call_sig = format!("{name}:{args}");
-                    let mut latest_edit: Option<ProposedFileEdit> = None;
-                    let (target, summary, ok, detail, payload) = match name {
-                        "list_files" => {
-                            let prefix = args["prefix"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty());
-                            let pattern = args["pattern"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_ascii_lowercase);
-                            if let std::collections::hash_map::Entry::Vacant(e) =
-                                seen_calls.entry(call_sig)
-                            {
-                                e.insert(turn);
-                                turn_made_progress = true;
-                                let mut files = tools.list_files_with_meta().await;
-                                if policy.mode == AiPolicyMode::WriteCode {
-                                    files.retain(|f| !f.starts_with("AI_ASSISTANT_RULES.md"));
-                                }
-                                if let Some(px) = prefix {
-                                    let norm = px.trim_start_matches("./");
-                                    files.retain(|f| f.starts_with(norm));
-                                }
-                                if let Some(pat) = pattern {
-                                    files.retain(|f| f.to_ascii_lowercase().contains(&pat));
-                                }
-                                let count = files.len();
-                                let detail_txt = files
-                                    .iter()
-                                    .take(60)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                (
-                                    pre_target,
-                                    format!("Listed {count} workspace files"),
-                                    true,
-                                    Some(detail_txt),
-                                    serde_json::json!({ "files": files }),
-                                )
-                            } else {
-                                (
-                                    pre_target,
-                                    "Already listed files".to_string(),
-                                    true,
-                                    Some("File list already in context above".to_string()),
-                                    serde_json::json!({
-                                        "already_listed": true,
-                                        "note": "Workspace file list already in context above."
-                                    }),
-                                )
-                            }
-                        }
-                        "read_file" => {
-                            let p = args["path"].as_str().unwrap_or("");
-                            let norm_p = p.trim_start_matches("./").to_string();
-                            let req_start = args["start_line"]
-                                .as_u64()
-                                .and_then(|v| usize::try_from(v).ok())
-                                .unwrap_or(1)
-                                .max(1);
-                            let req_end = args["end_line"]
-                                .as_u64()
-                                .and_then(|v| usize::try_from(v).ok())
-                                .unwrap_or(req_start + 219);
-                            let already_covered = seen_reads.get(&norm_p).is_some_and(|ranges| {
-                                ranges.iter().any(|(s, e)| *s <= req_start && req_end <= *e)
-                            });
-                            if is_hidden_or_restricted_path(p)
-                                || (policy.mode == AiPolicyMode::WriteCode
-                                    && norm_p == "AI_ASSISTANT_RULES.md")
-                            {
-                                (
-                                    pre_target,
-                                    "Skipped restricted file".to_string(),
-                                    false,
-                                    Some("Restricted assessment file".to_string()),
-                                    serde_json::json!({ "error": "path is restricted; inspect application source files instead" }),
-                                )
-                            } else if already_covered {
-                                (
-                                    pre_target,
-                                    format!("Skipped duplicate read of {p}"),
-                                    true,
-                                    Some("Already read in context (unchanged)".to_string()),
-                                    serde_json::json!({
-                                        "path": p,
-                                        "already_read": true,
-                                        "note": "Lines already in context above and unchanged. Proceed directly to edit_file, another file, or answer."
-                                    }),
-                                )
-                            } else {
-                                match tools
-                                    .read_file_range(p, Some(req_start), Some(req_end))
-                                    .await
-                                {
-                                    Ok(c) => {
-                                        seen_reads
-                                            .entry(norm_p)
-                                            .or_default()
-                                            .push((req_start, req_end));
-                                        turn_made_progress = true;
-                                        let preview: String = c.chars().take(1200).collect();
-                                        (
-                                            pre_target,
-                                            format!("Read {} ({} bytes)", p, c.len()),
-                                            true,
-                                            Some(preview),
-                                            serde_json::json!({
-                                                "path": p,
-                                                "start_line": req_start,
-                                                "end_line": req_end,
-                                                "content": c
-                                            }),
-                                        )
-                                    }
-                                    Err(e) => (
-                                        pre_target,
-                                        format!("Read failed: {e}"),
-                                        false,
-                                        Some(e.clone()),
-                                        serde_json::json!({ "error": e }),
-                                    ),
-                                }
-                            }
-                        }
-                        "search_code" => {
-                            let q = args["query"].as_str().unwrap_or("");
-                            let prefix = args["path_prefix"].as_str();
-                            if let std::collections::hash_map::Entry::Vacant(e) =
-                                seen_calls.entry(call_sig)
-                            {
-                                e.insert(turn);
-                                match tools.search_code_scoped(q, prefix).await {
-                                    Ok(hits) => {
-                                        if !hits.is_empty() {
-                                            turn_made_progress = true;
-                                        }
-                                        (
-                                            q.to_string(),
-                                            format!("Found {} matches for '{}'", hits.len(), q),
-                                            true,
-                                            if hits.is_empty() {
-                                                Some("No matches".to_string())
-                                            } else {
-                                                Some(
-                                                    hits.iter()
-                                                        .take(30)
-                                                        .cloned()
-                                                        .collect::<Vec<_>>()
-                                                        .join("\n"),
-                                                )
-                                            },
-                                            serde_json::json!({ "matches": hits }),
-                                        )
-                                    }
-                                    Err(e) => (
-                                        q.to_string(),
-                                        format!("Search failed: {e}"),
-                                        false,
-                                        Some(e.clone()),
-                                        serde_json::json!({ "error": e }),
-                                    ),
-                                }
-                            } else {
-                                (
-                                    q.to_string(),
-                                    format!("Skipped duplicate search '{q}'"),
-                                    true,
-                                    Some("Search results already in context above".to_string()),
-                                    serde_json::json!({
-                                        "already_searched": true,
-                                        "note": "Identical search already returned above; try a different query or inspect/edit matching files."
-                                    }),
-                                )
-                            }
-                        }
-                        "run_command" if policy.mode == AiPolicyMode::WriteCode => {
-                            let cmd_str = args["command"].as_str().unwrap_or("");
-                            match tools.run_command(cmd_str).await {
-                                Ok((code, out)) => {
-                                    turn_made_progress = true;
-                                    tests_dirty = true;
-                                    seen_calls.retain(|k, _| !k.starts_with("search_code:"));
-                                    let compact = compact_test_output(&out, 2200);
-                                    (
-                                        cmd_str.to_string(),
-                                        format!("Command exited {code}"),
-                                        code == 0,
-                                        Some(format!("$ {cmd_str}\nexit {code}\n{compact}")),
-                                        serde_json::json!({ "exit_code": code, "output": compact }),
-                                    )
-                                }
-                                Err(e) => (
-                                    cmd_str.to_string(),
-                                    format!("Command blocked/failed: {e}"),
-                                    false,
-                                    Some(format!("$ {cmd_str}\nerror: {e}")),
-                                    serde_json::json!({ "error": e }),
-                                ),
-                            }
-                        }
-                        "run_public_tests" => {
-                            if !tests_dirty {
-                                (
-                                    "public tests".to_string(),
-                                    "Tests already ran on current code".to_string(),
-                                    last_test_exit == Some(0),
-                                    Some("Workspace unchanged since last test run".to_string()),
-                                    serde_json::json!({
-                                        "already_ran": true,
-                                        "exit_code": last_test_exit.unwrap_or(1),
-                                        "note": "Public tests already ran on unchanged code. Fix failing code via edit_file before re-running, or summarize results honestly."
-                                    }),
-                                )
-                            } else {
-                                match tools.run_public_tests().await {
-                                    Ok((code, out)) => {
-                                        tests_dirty = false;
-                                        last_test_exit = Some(code);
-                                        turn_made_progress = true;
-                                        let compact = compact_test_output(&out, 4500);
-                                        let ui_detail = compact_test_output(&out, 1800);
-                                        let status_label = if code == 0 {
-                                            "ALL_TESTS_PASSED"
-                                        } else {
-                                            "TESTS_FAILED"
-                                        };
-                                        (
-                                            "public tests".to_string(),
-                                            format!("Ran public tests (exit {code})"),
-                                            code == 0,
-                                            Some(ui_detail),
-                                            serde_json::json!({
-                                                "exit_code": code,
-                                                "status": status_label,
-                                                "output": compact
-                                            }),
-                                        )
-                                    }
-                                    Err(e) => (
-                                        "public tests".to_string(),
-                                        format!("Test run failed: {e}"),
-                                        false,
-                                        Some(e.clone()),
-                                        serde_json::json!({ "error": e }),
-                                    ),
-                                }
-                            }
-                        }
-                        "edit_file" if policy.mode == AiPolicyMode::WriteCode => {
-                            let p = args["path"].as_str().unwrap_or("");
-                            let target_snippet = args["target"].as_str();
-                            let replacement = args["replacement"].as_str();
-                            let updated_full = args["updated_content"].as_str();
-                            let start_ln = args["start_line"]
-                                .as_u64()
-                                .and_then(|v| usize::try_from(v).ok());
-                            let end_ln = args["end_line"]
-                                .as_u64()
-                                .and_then(|v| usize::try_from(v).ok());
-                            let batch_pairs: Option<Vec<(String, String)>> = args["edits"]
-                                .as_array()
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|item| {
-                                            Some((
-                                                item.get("target")?.as_str()?.to_string(),
-                                                item.get("replacement")?.as_str()?.to_string(),
-                                            ))
-                                        })
-                                        .collect()
-                                })
-                                .filter(|v: &Vec<(String, String)>| !v.is_empty());
-
-                            match normalize_workspace_relative_path(p) {
-                                Ok(norm) => {
-                                    let rel = norm.to_string_lossy().replace('\\', "/");
-                                    if is_locked_ai_edit_path(&rel) {
-                                        let ed = ProposedFileEdit {
-                                            relative_path: rel.clone(),
-                                            summary: "Blocked locked file edit".to_string(),
-                                            updated_content: String::new(),
-                                            previous_content: None,
-                                            applied: false,
-                                        };
-                                        latest_edit = Some(ed.clone());
-                                        edits.push(ed);
-                                        (
-                                            rel,
-                                            "Blocked edit to locked file".to_string(),
-                                            false,
-                                            Some("Locked read-only assessment file".to_string()),
-                                            serde_json::json!({ "error": "file is locked read-only" }),
-                                        )
-                                    } else if let Some(pairs) = batch_pairs {
-                                        match tools.patch_file_batch(&rel, &pairs).await {
-                                            Ok((prev, updated)) => {
-                                                seen_reads.remove(&rel);
-                                                seen_calls
-                                                    .retain(|k, _| !k.starts_with("search_code:"));
-                                                tests_dirty = true;
-                                                turn_made_progress = true;
-                                                let count = pairs.len();
-                                                let ed = ProposedFileEdit {
-                                                    relative_path: rel.clone(),
-                                                    summary: format!(
-                                                        "Applied {count} surgical edits"
-                                                    ),
-                                                    updated_content: updated,
-                                                    previous_content: Some(prev),
-                                                    applied: true,
-                                                };
-                                                latest_edit = Some(ed.clone());
-                                                edits.push(ed);
-                                                (
-                                                    rel.clone(),
-                                                    format!("Patched {rel} ({count} edits)"),
-                                                    true,
-                                                    Some(format!(
-                                                        "Applied {count} batch replacements in {rel}"
-                                                    )),
-                                                    serde_json::json!({
-                                                        "ok": true,
-                                                        "path": rel,
-                                                        "edits_applied": count,
-                                                        "hint": "Proceed to next file edit or call run_public_tests."
-                                                    }),
-                                                )
-                                            }
-                                            Err(e) => (
-                                                rel,
-                                                format!("Batch patch rejected: {e}"),
-                                                false,
-                                                Some(e.clone()),
-                                                serde_json::json!({ "error": e }),
-                                            ),
-                                        }
-                                    } else if let (Some(s), Some(e), Some(repl)) =
-                                        (start_ln, end_ln, replacement)
-                                    {
-                                        match tools.patch_file_lines(&rel, s, e, repl).await {
-                                            Ok((prev, updated)) => {
-                                                seen_reads.remove(&rel);
-                                                seen_calls
-                                                    .retain(|k, _| !k.starts_with("search_code:"));
-                                                tests_dirty = true;
-                                                turn_made_progress = true;
-                                                let ed = ProposedFileEdit {
-                                                    relative_path: rel.clone(),
-                                                    summary: format!("Replaced lines {s}..={e}"),
-                                                    updated_content: updated,
-                                                    previous_content: Some(prev),
-                                                    applied: true,
-                                                };
-                                                latest_edit = Some(ed.clone());
-                                                edits.push(ed);
-                                                (
-                                                    rel.clone(),
-                                                    format!("Patched {rel} L{s}-L{e}"),
-                                                    true,
-                                                    Some(format!(
-                                                        "Replaced lines {s}..={e} in {rel}"
-                                                    )),
-                                                    serde_json::json!({
-                                                        "ok": true,
-                                                        "path": rel,
-                                                        "hint": "Proceed to next edit or call run_public_tests."
-                                                    }),
-                                                )
-                                            }
-                                            Err(err) => (
-                                                rel,
-                                                format!("Line patch rejected: {err}"),
-                                                false,
-                                                Some(err.clone()),
-                                                serde_json::json!({ "error": err }),
-                                            ),
-                                        }
-                                    } else if let (Some(tgt), Some(repl)) =
-                                        (target_snippet, replacement)
-                                    {
-                                        match tools.patch_file(&rel, tgt, repl).await {
-                                            Ok((prev, updated)) => {
-                                                seen_reads.remove(&rel);
-                                                seen_calls
-                                                    .retain(|k, _| !k.starts_with("search_code:"));
-                                                tests_dirty = true;
-                                                turn_made_progress = true;
-                                                let ed = ProposedFileEdit {
-                                                    relative_path: rel.clone(),
-                                                    summary: "Applied surgical patch".to_string(),
-                                                    updated_content: updated,
-                                                    previous_content: Some(prev),
-                                                    applied: true,
-                                                };
-                                                latest_edit = Some(ed.clone());
-                                                edits.push(ed);
-                                                (
-                                                    rel.clone(),
-                                                    format!("Patched {rel}"),
-                                                    true,
-                                                    Some(format!(
-                                                        "Replaced target block with {} chars in {rel}",
-                                                        repl.len()
-                                                    )),
-                                                    serde_json::json!({
-                                                        "ok": true,
-                                                        "path": rel,
-                                                        "hint": "Proceed to next edit or call run_public_tests."
-                                                    }),
-                                                )
-                                            }
-                                            Err(e) => (
-                                                rel,
-                                                format!("Patch rejected: {e}"),
-                                                false,
-                                                Some(e.clone()),
-                                                serde_json::json!({ "error": e }),
-                                            ),
-                                        }
-                                    } else if let Some(full) = updated_full {
-                                        let prev = tools.read_file(&rel).await.ok();
-                                        match tools.edit_file(&rel, full).await {
-                                            Ok(msg) => {
-                                                seen_reads.remove(&rel);
-                                                seen_calls
-                                                    .retain(|k, _| !k.starts_with("search_code:"));
-                                                tests_dirty = true;
-                                                turn_made_progress = true;
-                                                let ed = ProposedFileEdit {
-                                                    relative_path: rel.clone(),
-                                                    summary: "Updated file content".to_string(),
-                                                    updated_content: full.to_string(),
-                                                    previous_content: prev,
-                                                    applied: true,
-                                                };
-                                                latest_edit = Some(ed.clone());
-                                                edits.push(ed);
-                                                (
-                                                    rel,
-                                                    msg.clone(),
-                                                    true,
-                                                    Some(msg),
-                                                    serde_json::json!({ "ok": true }),
-                                                )
-                                            }
-                                            Err(e) => (
-                                                rel,
-                                                format!("Edit failed: {e}"),
-                                                false,
-                                                Some(e.clone()),
-                                                serde_json::json!({ "error": e }),
-                                            ),
-                                        }
-                                    } else {
-                                        (
-                                            rel,
-                                            "Missing edit parameters".to_string(),
-                                            false,
-                                            Some(
-                                                "Pass target+replacement, edits:[...], start_line+end_line+replacement, or updated_content".to_string(),
-                                            ),
-                                            serde_json::json!({ "error": "pass target+replacement, edits:[...], start_line+end_line+replacement, or updated_content" }),
-                                        )
-                                    }
-                                }
-                                Err(e) => (
-                                    p.to_string(),
-                                    format!("Invalid path: {e}"),
-                                    false,
-                                    Some(e.to_string()),
-                                    serde_json::json!({ "error": e.to_string() }),
-                                ),
-                            }
-                        }
-                        "write_file" if policy.mode == AiPolicyMode::WriteCode => {
-                            let p = args["path"].as_str().unwrap_or("");
-                            let updated = args["updated_content"].as_str().unwrap_or("");
-                            match normalize_workspace_relative_path(p) {
-                                Ok(norm) => {
-                                    let rel = norm.to_string_lossy().replace('\\', "/");
-                                    if is_locked_ai_edit_path(&rel) {
-                                        (
-                                            rel,
-                                            "Blocked locked file write".to_string(),
-                                            false,
-                                            Some("Locked read-only assessment file".to_string()),
-                                            serde_json::json!({ "error": "file is locked read-only" }),
-                                        )
-                                    } else {
-                                        let prev = tools.read_file(&rel).await.ok();
-                                        match tools.edit_file(&rel, updated).await {
-                                            Ok(msg) => {
-                                                seen_reads.remove(&rel);
-                                                seen_calls
-                                                    .retain(|k, _| !k.starts_with("search_code:"));
-                                                tests_dirty = true;
-                                                turn_made_progress = true;
-                                                let ed = ProposedFileEdit {
-                                                    relative_path: rel.clone(),
-                                                    summary: "Wrote file content".to_string(),
-                                                    updated_content: updated.to_string(),
-                                                    previous_content: prev,
-                                                    applied: true,
-                                                };
-                                                latest_edit = Some(ed.clone());
-                                                edits.push(ed);
-                                                (
-                                                    rel,
-                                                    msg.clone(),
-                                                    true,
-                                                    Some(msg),
-                                                    serde_json::json!({ "ok": true }),
-                                                )
-                                            }
-                                            Err(e) => (
-                                                rel,
-                                                format!("Write failed: {e}"),
-                                                false,
-                                                Some(e.clone()),
-                                                serde_json::json!({ "error": e }),
-                                            ),
-                                        }
-                                    }
-                                }
-                                Err(e) => (
-                                    p.to_string(),
-                                    format!("Invalid path: {e}"),
-                                    false,
-                                    Some(e.to_string()),
-                                    serde_json::json!({ "error": e.to_string() }),
-                                ),
-                            }
-                        }
-                        "delete_file" if policy.mode == AiPolicyMode::WriteCode => {
-                            let p = args["path"].as_str().unwrap_or("");
-                            match normalize_workspace_relative_path(p) {
-                                Ok(norm) => {
-                                    let rel = norm.to_string_lossy().replace('\\', "/");
-                                    if is_locked_ai_edit_path(&rel) {
-                                        (
-                                            rel,
-                                            "Blocked locked file deletion".to_string(),
-                                            false,
-                                            Some("Locked read-only assessment file".to_string()),
-                                            serde_json::json!({ "error": "file is locked read-only" }),
-                                        )
-                                    } else {
-                                        match tools.delete_file(&rel).await {
-                                            Ok(msg) => {
-                                                seen_reads.remove(&rel);
-                                                seen_calls
-                                                    .retain(|k, _| !k.starts_with("search_code:"));
-                                                tests_dirty = true;
-                                                turn_made_progress = true;
-                                                (
-                                                    rel,
-                                                    msg.clone(),
-                                                    true,
-                                                    Some(msg),
-                                                    serde_json::json!({ "ok": true }),
-                                                )
-                                            }
-                                            Err(e) => (
-                                                rel,
-                                                format!("Delete failed: {e}"),
-                                                false,
-                                                Some(e.clone()),
-                                                serde_json::json!({ "error": e }),
-                                            ),
-                                        }
-                                    }
-                                }
-                                Err(e) => (
-                                    p.to_string(),
-                                    format!("Invalid path: {e}"),
-                                    false,
-                                    Some(e.to_string()),
-                                    serde_json::json!({ "error": e.to_string() }),
-                                ),
-                            }
-                        }
-                        other => (
-                            other.to_string(),
-                            "Tool disallowed in current policy".to_string(),
-                            false,
-                            Some("Disabled in current AI mode".to_string()),
-                            serde_json::json!({ "error": "tool disallowed" }),
-                        ),
-                    };
-
-                    if let Some(sender) = tx {
-                        let _ = sender.send(AiStreamEvent::ToolResult {
-                            step: step_num,
-                            tool: name.to_string(),
-                            target: target.clone(),
-                            summary: summary.clone(),
-                            ok,
-                            edit: latest_edit,
-                            detail: detail.clone(),
-                        });
-                    }
-
-                    steps.push(AiAgentStep {
-                        step: step_num,
-                        tool: name.to_string(),
-                        target,
-                        summary,
-                        ok,
-                        detail,
-                    });
                     let mut fr = serde_json::json!({
                         "name": name,
                         "response": payload
@@ -1740,12 +1899,12 @@ impl GeminiAgentClient {
             if fn_responses.is_empty() {
                 if policy.mode == AiPolicyMode::WriteCode
                     && policy.behavior_profile == AiBehaviorProfile::Helpful
-                    && !edits.is_empty()
-                    && (tests_dirty || last_test_exit != Some(0))
-                    && !verified_nudge_sent
+                    && !loop_state.edits.is_empty()
+                    && (loop_state.tests_dirty || loop_state.last_test_exit != Some(0))
+                    && !loop_state.verified_nudge_sent
                     && turn + 2 < max_turns
                 {
-                    verified_nudge_sent = true;
+                    loop_state.verified_nudge_sent = true;
                     contents.push(json["candidates"][0]["content"].clone());
                     contents.push(serde_json::json!({
                         "role": "user",
@@ -1763,18 +1922,18 @@ impl GeminiAgentClient {
                 return Ok((
                     model,
                     answer,
-                    total_prompt_tokens,
-                    total_completion_tokens,
-                    edits,
-                    steps,
+                    loop_state.total_prompt_tokens,
+                    loop_state.total_completion_tokens,
+                    loop_state.edits,
+                    loop_state.steps,
                 ));
             }
 
             if turn_made_progress {
-                stalled_turns = 0;
+                loop_state.stalled_turns = 0;
             } else {
-                stalled_turns += 1;
-                if stalled_turns == 1 {
+                loop_state.stalled_turns += 1;
+                if loop_state.stalled_turns == 1 {
                     fn_responses.push(serde_json::json!({
                         "text": "SYSTEM STEER: Your previous tool calls repeated existing context without making changes. Call edit_file/write_file right now with exact lines or target+replacement, inspect a different file, or conclude concisely."
                     }));
@@ -1795,7 +1954,8 @@ impl GeminiAgentClient {
             }));
         }
 
-        let applied_names: Vec<&str> = edits
+        let applied_names: Vec<&str> = loop_state
+            .edits
             .iter()
             .filter(|e| e.applied)
             .map(|e| e.relative_path.as_str())
@@ -1815,7 +1975,7 @@ impl GeminiAgentClient {
             "generationConfig": { "temperature": 0.25 }
         });
         if let Ok(final_json) = self.post_with_retry(&url, &final_body).await {
-            total_prompt_tokens = total_prompt_tokens.saturating_add(
+            loop_state.total_prompt_tokens = loop_state.total_prompt_tokens.saturating_add(
                 u32::try_from(
                     final_json["usageMetadata"]["promptTokenCount"]
                         .as_u64()
@@ -1823,7 +1983,7 @@ impl GeminiAgentClient {
                 )
                 .unwrap_or(0),
             );
-            total_completion_tokens = total_completion_tokens.saturating_add(
+            loop_state.total_completion_tokens = loop_state.total_completion_tokens.saturating_add(
                 u32::try_from(
                     final_json["usageMetadata"]["candidatesTokenCount"]
                         .as_u64()
@@ -1843,10 +2003,10 @@ impl GeminiAgentClient {
                     return Ok((
                         model,
                         final_text.join("\n\n"),
-                        total_prompt_tokens,
-                        total_completion_tokens,
-                        edits,
-                        steps,
+                        loop_state.total_prompt_tokens,
+                        loop_state.total_completion_tokens,
+                        loop_state.edits,
+                        loop_state.steps,
                     ));
                 }
             }
@@ -1855,10 +2015,10 @@ impl GeminiAgentClient {
         Ok((
             model,
             "Completed workspace analysis and tool execution.".to_string(),
-            total_prompt_tokens,
-            total_completion_tokens,
-            edits,
-            steps,
+            loop_state.total_prompt_tokens,
+            loop_state.total_completion_tokens,
+            loop_state.edits,
+            loop_state.steps,
         ))
     }
 
@@ -1947,6 +2107,323 @@ impl GeminiAgentClient {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
         Err(last_err)
+    }
+}
+
+/// NVIDIA NIM OpenAI-compatible agent client (`https://integrate.api.nvidia.com/v1/chat/completions`)
+/// supporting multi-turn parallel tool calling and thinking (`chat_template_kwargs.enable_thinking`).
+pub struct NvidiaAgentClient {
+    client: reqwest::Client,
+    api_key: String,
+    endpoint_url: String,
+}
+
+impl NvidiaAgentClient {
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        let api_key = read_env_or_dotenv("NVIDIA_API_KEY")?;
+        let base_url = read_env_or_dotenv("NVIDIA_BASE_URL")
+            .unwrap_or_else(|| "https://integrate.api.nvidia.com/v1".to_string());
+        let trimmed = base_url.trim_end_matches('/');
+        let endpoint_url = if trimmed.ends_with("/chat/completions") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/chat/completions")
+        };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .ok()?;
+        Some(Self {
+            client,
+            api_key,
+            endpoint_url,
+        })
+    }
+
+    fn build_request_body(
+        model: &str,
+        messages: &[serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+    ) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "max_tokens": 16384,
+            "seed": 42,
+            "chat_template_kwargs": { "enable_thinking": true },
+            "stream": false
+        });
+        if let Some(t) = tools
+            && !t.is_empty()
+        {
+            body["tools"] = serde_json::Value::Array(t.to_vec());
+            body["parallel_tool_calls"] = serde_json::json!(true);
+        }
+        body
+    }
+
+    async fn post_with_retry(&self, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let backoff_ms = [500u64, 1500u64, 3000u64];
+        let mut last_err = String::from("NVIDIA NIM retry budget exhausted");
+        for attempt in 0..=backoff_ms.len() {
+            match self
+                .client
+                .post(&self.endpoint_url)
+                .bearer_auth(&self.api_key)
+                .json(body)
+                .send()
+                .await
+            {
+                Ok(res) => {
+                    let status = res.status();
+                    if status.is_success() {
+                        return res
+                            .json()
+                            .await
+                            .map_err(|e| format!("invalid NVIDIA JSON response: {e}"));
+                    }
+                    let err_txt = res.text().await.unwrap_or_default();
+                    last_err = format!("NVIDIA HTTP {status}: {err_txt}");
+                    let code = status.as_u16();
+                    if (code == 429 || code == 503 || status.is_server_error())
+                        && attempt < backoff_ms.len()
+                    {
+                        tokio::time::sleep(Duration::from_millis(backoff_ms[attempt])).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                Err(err) => {
+                    last_err = format!("NVIDIA transport error: {err}");
+                    if attempt < backoff_ms.len() {
+                        tokio::time::sleep(Duration::from_millis(backoff_ms[attempt])).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    async fn execute_agent_loop(
+        &self,
+        policy: &AssessmentAiPolicy,
+        user_prompt: &str,
+        tools: &dyn WorkspaceToolExecutor,
+        tx: Option<&tokio::sync::mpsc::UnboundedSender<AiStreamEvent>>,
+    ) -> Result<
+        (
+            String,
+            String,
+            u32,
+            u32,
+            Vec<ProposedFileEdit>,
+            Vec<AiAgentStep>,
+        ),
+        String,
+    > {
+        let model = if policy.preferred_model.trim().is_empty() {
+            "nvidia/nemotron-3.5-super-vl-120b-a12b".to_string()
+        } else {
+            policy.preferred_model.trim().to_string()
+        };
+        let openai_tools = to_openai_tool_declarations(policy.mode);
+        let system_text = GeminiAgentClient::build_system_instruction(policy);
+        let mut messages = vec![
+            serde_json::json!({ "role": "system", "content": system_text }),
+            serde_json::json!({ "role": "user", "content": user_prompt }),
+        ];
+
+        let mut loop_state = AgentLoopState::new();
+        let max_turns = if policy.mode == AiPolicyMode::WriteCode {
+            12u32
+        } else {
+            7u32
+        };
+
+        for turn in 0..max_turns {
+            for cleared_path in compact_stale_openai_tool_responses(&mut messages) {
+                loop_state.seen_reads.remove(&cleared_path);
+            }
+            if let Some(sender) = tx {
+                let _ = sender.send(AiStreamEvent::Status {
+                    phase: if turn == 0 {
+                        "thinking".to_string()
+                    } else {
+                        "planning".to_string()
+                    },
+                    message: if turn == 0 {
+                        format!("Analyzing task with {model}...")
+                    } else {
+                        format!("Step turn {}: executing next action...", turn + 1)
+                    },
+                });
+            }
+
+            let body = Self::build_request_body(&model, &messages, Some(&openai_tools));
+            let json = self.post_with_retry(&body).await?;
+
+            loop_state.total_prompt_tokens = loop_state.total_prompt_tokens.saturating_add(
+                u32::try_from(json["usage"]["prompt_tokens"].as_u64().unwrap_or(150))
+                    .unwrap_or(150),
+            );
+            loop_state.total_completion_tokens = loop_state.total_completion_tokens.saturating_add(
+                u32::try_from(json["usage"]["completion_tokens"].as_u64().unwrap_or(80))
+                    .unwrap_or(80),
+            );
+
+            let Some(msg) = json["choices"][0].get("message") else {
+                return Err("NVIDIA NIM returned no message".to_string());
+            };
+            let content_text = msg["content"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+
+            let mut history_msg = serde_json::json!({
+                "role": "assistant",
+                "content": msg.get("content").cloned().unwrap_or(serde_json::Value::Null),
+            });
+            if !tool_calls.is_empty() {
+                history_msg["tool_calls"] = serde_json::Value::Array(tool_calls.clone());
+            }
+
+            if tool_calls.is_empty() {
+                if policy.mode == AiPolicyMode::WriteCode
+                    && policy.behavior_profile == AiBehaviorProfile::Helpful
+                    && !loop_state.edits.is_empty()
+                    && (loop_state.tests_dirty || loop_state.last_test_exit != Some(0))
+                    && !loop_state.verified_nudge_sent
+                    && turn + 2 < max_turns
+                {
+                    loop_state.verified_nudge_sent = true;
+                    messages.push(history_msg);
+                    messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": "SYSTEM VERIFICATION CHECK: You edited files, and tests are either stale or still failing (exit_code != 0). Call run_public_tests now, inspect any remaining failing files, and fix them cleanly—or if a file cannot be fixed, report exact remaining failures."
+                    }));
+                    continue;
+                }
+                let answer = content_text
+                    .or_else(|| {
+                        msg["reasoning_content"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| {
+                        "Completed workspace inspection via NVIDIA Nemotron.".to_string()
+                    });
+                return Ok((
+                    model,
+                    answer,
+                    loop_state.total_prompt_tokens,
+                    loop_state.total_completion_tokens,
+                    loop_state.edits,
+                    loop_state.steps,
+                ));
+            }
+
+            messages.push(history_msg);
+            let mut turn_made_progress = false;
+            for (idx, tc) in tool_calls.iter().enumerate() {
+                let call_id = tc["id"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call-{turn}-{idx}"));
+                let name = tc["function"]["name"].as_str().unwrap_or("");
+                let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                let args: serde_json::Value =
+                    serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+                let (progressed, payload) =
+                    dispatch_agent_tool(&mut loop_state, policy, tools, tx, turn, name, &args)
+                        .await;
+                if progressed {
+                    turn_made_progress = true;
+                }
+                messages.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": name,
+                    "content": payload.to_string()
+                }));
+            }
+
+            if turn_made_progress {
+                loop_state.stalled_turns = 0;
+            } else {
+                loop_state.stalled_turns += 1;
+                if loop_state.stalled_turns == 1 {
+                    messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": "SYSTEM STEER: Your previous tool calls repeated existing context without making changes. Call edit_file/write_file right now with exact lines or target+replacement, inspect a different file, or conclude concisely."
+                    }));
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let applied_names: Vec<&str> = loop_state
+            .edits
+            .iter()
+            .filter(|e| e.applied)
+            .map(|e| e.relative_path.as_str())
+            .collect();
+        let synth_note = format!(
+            "Summarize exact observed findings now without calling tools. Applied edits so far ({}): {:?}. Do NOT claim any file was edited or tests passed unless actually performed in the steps above.",
+            applied_names.len(),
+            applied_names
+        );
+        messages.push(serde_json::json!({
+            "role": "user",
+            "content": synth_note
+        }));
+        let final_body = Self::build_request_body(&model, &messages, None);
+        if let Ok(final_json) = self.post_with_retry(&final_body).await {
+            loop_state.total_prompt_tokens = loop_state.total_prompt_tokens.saturating_add(
+                u32::try_from(final_json["usage"]["prompt_tokens"].as_u64().unwrap_or(0))
+                    .unwrap_or(0),
+            );
+            loop_state.total_completion_tokens = loop_state.total_completion_tokens.saturating_add(
+                u32::try_from(
+                    final_json["usage"]["completion_tokens"]
+                        .as_u64()
+                        .unwrap_or(0),
+                )
+                .unwrap_or(0),
+            );
+            if let Some(txt) = final_json["choices"][0]["message"]["content"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Ok((
+                    model,
+                    txt.to_string(),
+                    loop_state.total_prompt_tokens,
+                    loop_state.total_completion_tokens,
+                    loop_state.edits,
+                    loop_state.steps,
+                ));
+            }
+        }
+
+        Ok((
+            model,
+            "Completed workspace analysis and tool execution.".to_string(),
+            loop_state.total_prompt_tokens,
+            loop_state.total_completion_tokens,
+            loop_state.edits,
+            loop_state.steps,
+        ))
     }
 }
 
@@ -2308,6 +2785,54 @@ impl<P: LlmProvider> AiGatewayService<P> {
         let sanitized =
             Self::build_sanitized_prompt_for_mode(&req, policy.max_context_bytes, policy.mode);
         let excluded = sanitized.excluded_paths.clone();
+
+        if is_nvidia_model(&policy.preferred_model) {
+            let nvidia = NvidiaAgentClient::from_env().ok_or_else(|| {
+                AiGatewayError::ProviderDegraded("NVIDIA_API_KEY is not configured".to_string())
+            })?;
+            let prompt_with_logs = sanitized.user_prompt.clone();
+            let (model, answer, prompt_tokens, completion_tokens, proposed_edits, agent_steps) =
+                tokio::time::timeout(
+                    policy.provider_timeout,
+                    nvidia.execute_agent_loop(policy, &prompt_with_logs, tools, tx.as_ref()),
+                )
+                .await
+                .map_err(|_| AiGatewayError::ProviderDegraded("NVIDIA agent timeout".to_string()))?
+                .map_err(AiGatewayError::ProviderDegraded)?;
+
+            let total = prompt_tokens.saturating_add(completion_tokens);
+            if let Ok(mut guard) = self.usage.lock() {
+                let entry = guard
+                    .entry((req.workspace_id, req.candidate_id))
+                    .or_default();
+                entry.requests += 1;
+                entry.tokens = entry.tokens.saturating_add(total);
+            }
+            if let Ok(mut audit) = self.audit_log.lock() {
+                audit.push(AiAuditRecord {
+                    workspace_id: req.workspace_id,
+                    candidate_id: req.candidate_id,
+                    policy_decision: if policy.mode == AiPolicyMode::WriteCode {
+                        "nvidia_write_code"
+                    } else {
+                        "nvidia_read_only"
+                    },
+                    model: model.clone(),
+                    total_tokens: total,
+                    timestamp: now,
+                });
+            }
+            return Ok(AiAssistResponse {
+                answer,
+                model,
+                prompt_tokens,
+                completion_tokens,
+                excluded_hidden_paths: excluded,
+                policy_mode: policy.mode,
+                proposed_edits,
+                agent_steps,
+            });
+        }
 
         if let Some(gemini) = GeminiAgentClient::from_env() {
             let prompt_with_logs = sanitized.user_prompt.clone();
@@ -2998,5 +3523,150 @@ mod tests {
                 .len(),
             5500
         );
+    }
+
+    #[tokio::test]
+    async fn nvidia_agent_loop_dispatches_parallel_tools_and_builds_expected_payload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(is_supported_ai_model(
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        ));
+        assert!(is_nvidia_model("nvidia/nemotron-3.5-super-vl-120b-a12b"));
+        assert!(!is_supported_ai_model("unknown/arbitrary-model"));
+
+        let payload = NvidiaAgentClient::build_request_body(
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            Some(&to_openai_tool_declarations(AiPolicyMode::WriteCode)),
+        );
+        assert_eq!(payload["parallel_tool_calls"], true);
+        assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(payload["temperature"], 1.0);
+        assert_eq!(payload["max_tokens"], 16384);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for turn in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 32 * 1024];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let body = if turn == 0 {
+                    serde_json::json!({
+                        "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                        "usage": { "prompt_tokens": 120, "completion_tokens": 45 },
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "edit_file",
+                                        "arguments": "{\"path\":\"app.py\",\"target\":\"def buggy():\",\"replacement\":\"def fixed():\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else if turn == 1 {
+                    serde_json::json!({
+                        "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                        "usage": { "prompt_tokens": 140, "completion_tokens": 25 },
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call-2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "run_public_tests",
+                                        "arguments": "{}"
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else {
+                    serde_json::json!({
+                        "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                        "usage": { "prompt_tokens": 180, "completion_tokens": 30 },
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Updated app.py cleanly and verified tests pass."
+                            }
+                        }]
+                    })
+                };
+                let body_str = body.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        struct MockTools;
+        #[async_trait]
+        impl WorkspaceToolExecutor for MockTools {
+            async fn list_files(&self) -> Vec<String> {
+                vec!["app.py".to_string()]
+            }
+            async fn read_file(&self, _path: &str) -> Result<String, String> {
+                Ok("def buggy():\n    return 1\n".to_string())
+            }
+            async fn search_code(&self, _query: &str) -> Result<Vec<String>, String> {
+                Ok(vec![])
+            }
+            async fn run_public_tests(&self) -> Result<(i32, String), String> {
+                Ok((0, "ok".to_string()))
+            }
+            async fn run_command(&self, _cmd: &str) -> Result<(i32, String), String> {
+                Ok((0, "ok".to_string()))
+            }
+            async fn edit_file(&self, _path: &str, _content: &str) -> Result<String, String> {
+                Ok("edited".to_string())
+            }
+            async fn patch_file(
+                &self,
+                _path: &str,
+                _target: &str,
+                _replacement: &str,
+            ) -> Result<(String, String), String> {
+                Ok((
+                    "def buggy():\n    return 1\n".to_string(),
+                    "def fixed():\n    return 1\n".to_string(),
+                ))
+            }
+        }
+
+        let client = NvidiaAgentClient {
+            client: reqwest::Client::new(),
+            api_key: "nvapi-test".to_string(),
+            endpoint_url: format!("http://{addr}/v1/chat/completions"),
+        };
+        let policy = AssessmentAiPolicy {
+            mode: AiPolicyMode::WriteCode,
+            preferred_model: "nvidia/nemotron-3.5-super-vl-120b-a12b".to_string(),
+            ..AssessmentAiPolicy::default()
+        };
+        let (model, answer, prompt_tok, comp_tok, edits, steps) = client
+            .execute_agent_loop(&policy, "Fix app.py", &MockTools, None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
+        assert!(answer.contains("Updated app.py") || !steps.is_empty());
+        assert!(prompt_tok >= 120);
+        assert!(comp_tok >= 30);
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].applied);
     }
 }

@@ -181,6 +181,8 @@ pub struct AiQuestionRequest {
     pub active_file: Option<String>,
     #[serde(default)]
     pub context_files: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1916,6 +1918,29 @@ async fn handle_terminal_socket(state: ApiState, workspace_id: Uuid, mut socket:
     let _ = pty.close().await;
 }
 
+const ALLOWED_AI_MODELS: &[&str] = &[
+    "gemini-3-flash-preview",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
+    "gemini-3.1-pro-preview",
+    "gemini-pro-latest",
+];
+
+fn apply_requested_model(
+    ai_cfg: &mut AiRuntimeConfig,
+    requested: Option<&str>,
+) -> Result<(), String> {
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if !ALLOWED_AI_MODELS.contains(&raw) {
+        return Err(format!("unsupported AI model requested: {raw}"));
+    }
+    ai_cfg.model = raw.to_string();
+    Ok(())
+}
+
 async fn ask_workspace_ai(
     State(state): State<ApiState>,
     AuthenticatedCaller(auth): AuthenticatedCaller,
@@ -1928,13 +1953,22 @@ async fn ask_workspace_ai(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
-    let ai_cfg =
+    let mut ai_cfg =
         match enforce_workspace_policy(&state, ws.workspace_id, WorkspaceAction::AskAi, &req_id)
             .await
         {
             Ok(cfg) => cfg,
             Err(resp) => return resp,
         };
+    if let Err(msg) = apply_requested_model(&mut ai_cfg, body.model.as_deref()) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_AI_MODEL",
+            &msg,
+            false,
+            &req_id,
+        );
+    }
     let audit_mode_label = format!("{}:{}", ai_cfg.mode, ai_cfg.behavior_profile);
     match rt
         .ask_ai(&auth, ws.workspace_id, ai_cfg, body.clone())
@@ -1996,6 +2030,8 @@ enum AiWsClientMsg {
         active_file: Option<String>,
         #[serde(default)]
         context_files: Vec<String>,
+        #[serde(default)]
+        model: Option<String>,
     },
 }
 
@@ -2016,6 +2052,7 @@ async fn handle_ai_ws(mut socket: WebSocket, state: ApiState, workspace_id: Uuid
         question,
         active_file,
         context_files,
+        model,
     }) = serde_json::from_str(&first_text)
     else {
         let _ = socket
@@ -2064,7 +2101,7 @@ async fn handle_ai_ws(mut socket: WebSocket, state: ApiState, workspace_id: Uuid
         return;
     };
 
-    let ai_cfg = match enforce_workspace_policy(
+    let mut ai_cfg = match enforce_workspace_policy(
         &state,
         ws_meta.workspace_id,
         WorkspaceAction::AskAi,
@@ -2087,6 +2124,16 @@ async fn handle_ai_ws(mut socket: WebSocket, state: ApiState, workspace_id: Uuid
             return;
         }
     };
+    if let Err(msg) = apply_requested_model(&mut ai_cfg, model.as_deref()) {
+        let _ = socket
+            .send(Message::Text(
+                serde_json::json!({ "type": "error", "message": msg })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        return;
+    }
 
     let Some(rt) = state.runtime.as_ref().cloned() else {
         let _ = socket
@@ -2104,6 +2151,7 @@ async fn handle_ai_ws(mut socket: WebSocket, state: ApiState, workspace_id: Uuid
         question: question.clone(),
         active_file,
         context_files,
+        model,
     };
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AiStreamChunkDto>();
@@ -4850,5 +4898,15 @@ mod tests {
         let conc_body: serde_json::Value =
             serde_json::from_slice(&to_bytes(conc_resp.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(conc_body["conclusion"]["status"], "SUBMITTED");
+    }
+
+    #[test]
+    fn requested_ai_model_override_validates_allowlist() {
+        let mut cfg = AiRuntimeConfig::default();
+        apply_requested_model(&mut cfg, Some("nvidia/nemotron-3.5-super-vl-120b-a12b")).unwrap();
+        assert_eq!(cfg.model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
+        apply_requested_model(&mut cfg, Some("")).unwrap();
+        assert_eq!(cfg.model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
+        assert!(apply_requested_model(&mut cfg, Some("unknown/rogue-model")).is_err());
     }
 }

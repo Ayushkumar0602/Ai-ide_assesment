@@ -1225,6 +1225,9 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
                         onChange={(e) => setPolicy((p) => ({ ...p, ai_model: e.target.value }))}
                       >
                         <option value="gemini-3-flash-preview">gemini-3-flash-preview (Recommended)</option>
+                        <option value="nvidia/nemotron-3.5-super-vl-120b-a12b">
+                          nvidia/nemotron-3.5-super-vl-120b-a12b (NVIDIA Thinking + Tools)
+                        </option>
                         <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast Lite)</option>
                         <option value="gemini-flash-latest">gemini-flash-latest</option>
                         <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview</option>
