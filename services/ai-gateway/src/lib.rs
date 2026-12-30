@@ -206,6 +206,8 @@ pub fn is_locked_ai_edit_path(path: &str) -> bool {
         || lower == "pom.xml"
         || lower == "mvnw"
         || lower == "test.sh"
+        || lower == "tests.py"
+        || lower.ends_with("/tests.py")
         || lower.starts_with(".git/")
         || lower.starts_with("test/")
         || lower.starts_with("tests/")

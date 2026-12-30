@@ -59,5 +59,5 @@ variable "assessment_image_tags" {
 variable "platform_image_tag" {
   type        = string
   description = "Tag of the platform bundle image in ECR"
-  default     = "v11"
+  default     = "v12"
 }

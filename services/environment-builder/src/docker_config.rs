@@ -250,7 +250,7 @@ pub fn build_docker_plan(
             s.ends_with(".cpp") || s.ends_with(".cc") || s.ends_with(".hpp")
         });
     let is_java = has_file("pom.xml") || has_file("mvnw");
-    let is_python = has_file("requirements.txt") || has_file("pytest.ini");
+    let is_python = has_file("requirements.txt") || has_file("pytest.ini") || has_file("manage.py");
 
     let custom_base = manifest
         .runtimes
@@ -262,6 +262,10 @@ pub fn build_docker_plan(
     let (stack, default_base, dep_files, dockerfile, smoke_cmd) = if is_python {
         let req_bytes = get_file("requirements.txt")
             .unwrap_or_else(|| b"Django>=5.0\npytest>=8.0\npytest-django>=4.8\n".to_vec());
+        let uses_pytest = has_file("pytest.ini")
+            || String::from_utf8_lossy(&req_bytes)
+                .to_ascii_lowercase()
+                .contains("pytest");
         let mut deps = BTreeMap::new();
         deps.insert("requirements.txt".to_string(), req_bytes);
         let base = cfg.qualify_image(custom_base.unwrap_or(&cfg.python_base_image));
@@ -276,13 +280,17 @@ pub fn build_docker_plan(
                  && rm -f /tmp/requirements.txt \\\n\
                  && chmod -R a+rX /opt/venv\n"
         );
-        (
-            DockerStackKind::PythonDjango,
-            base,
-            deps,
-            df,
-            vec!["/opt/venv/bin/pytest".to_string(), "--version".to_string()],
-        )
+        let py_smoke = if uses_pytest {
+            vec!["/opt/venv/bin/pytest".to_string(), "--version".to_string()]
+        } else {
+            vec![
+                "/opt/venv/bin/python".to_string(),
+                "-m".to_string(),
+                "django".to_string(),
+                "--version".to_string(),
+            ]
+        };
+        (DockerStackKind::PythonDjango, base, deps, df, py_smoke)
     } else if is_java {
         let java21 = manifest
             .runtimes

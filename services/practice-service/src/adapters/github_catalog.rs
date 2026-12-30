@@ -20,11 +20,13 @@ pub const DEFAULT_SOLUTIONS_REPO_URL: &str =
     "https://github.com/Anirudhpahwa/ai-assisted-oa-practice-solutions.git";
 pub const DEFAULT_INTERVIEW_PREP_REPO_URL: &str =
     "https://github.com/amigoscode/interview-prep.git";
+pub const DEFAULT_AI_INTERVIEW_REPO_URL: &str = "https://github.com/Jessepelumi/AI_Interview.git";
 
 pub struct GitHubPracticeCatalogAdapter {
     challenges_repo_url: String,
     solutions_repo_url: String,
     interview_prep_repo_url: String,
+    ai_interview_repo_url: String,
     cache_root: PathBuf,
 }
 
@@ -48,10 +50,15 @@ impl GitHubPracticeCatalogAdapter {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_INTERVIEW_PREP_REPO_URL.to_string());
+        let ai_interview_repo_url = std::env::var("PRACTICE_AI_INTERVIEW_REPO")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_AI_INTERVIEW_REPO_URL.to_string());
         Self {
             challenges_repo_url,
             solutions_repo_url,
             interview_prep_repo_url,
+            ai_interview_repo_url,
             cache_root,
         }
     }
@@ -66,6 +73,10 @@ impl GitHubPracticeCatalogAdapter {
 
     fn interview_prep_dir(&self) -> PathBuf {
         self.cache_root.join("interview-prep")
+    }
+
+    fn ai_interview_dir(&self) -> PathBuf {
+        self.cache_root.join("ai-interview")
     }
 
     fn prepared_dir(&self) -> PathBuf {
@@ -83,6 +94,9 @@ impl GitHubPracticeCatalogAdapter {
         } else {
             fetch_interview_prep_solution_branches(&self.interview_prep_dir());
         }
+        if let Err(err) = sync_git_repo(&self.ai_interview_repo_url, &self.ai_interview_dir()) {
+            tracing::warn!(error = %err, "failed syncing AI_Interview repo; keeping existing cache");
+        }
         Ok(())
     }
 }
@@ -97,6 +111,8 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
         let solutions_dir = self.solutions_dir();
         let interview_url = self.interview_prep_repo_url.clone();
         let interview_dir = self.interview_prep_dir();
+        let ai_interview_url = self.ai_interview_repo_url.clone();
+        let ai_interview_dir = self.ai_interview_dir();
         let prepared_dir = self.prepared_dir();
         let cache_root = self.cache_root.clone();
         let solutions_url = self.solutions_repo_url.clone();
@@ -177,6 +193,17 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
                 )?);
             }
 
+            if let Err(err) = sync_git_repo(&ai_interview_url, &ai_interview_dir) {
+                tracing::warn!(error = %err, "skipping AI_Interview sync failure");
+            }
+            if ai_interview_dir.is_dir() {
+                out.extend(build_ai_interview_challenges(
+                    &ai_interview_dir,
+                    &prepared_dir,
+                    &ai_interview_url,
+                )?);
+            }
+
             Ok(out)
         })
         .await
@@ -201,10 +228,12 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
         let challenges_url = self.challenges_repo_url.clone();
         let solutions_url = self.solutions_repo_url.clone();
         let interview_url = self.interview_prep_repo_url.clone();
+        let ai_interview_url = self.ai_interview_repo_url.clone();
         let cache_root = self.cache_root.clone();
         let cdir = self.challenges_dir();
         let sdir = self.solutions_dir();
         let idir = self.interview_prep_dir();
+        let aidir = self.ai_interview_dir();
         let pdir = self.prepared_dir();
         let slug_owned = slug.to_string();
         tokio::task::spawn_blocking(move || {
@@ -224,6 +253,12 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
             }
             if idir.is_dir() {
                 let _ = build_interview_prep_challenges(&idir, &pdir, &interview_url)?;
+            }
+            if let Err(err) = sync_git_repo(&ai_interview_url, &aidir) {
+                tracing::warn!(error = %err, "AI_Interview sync failed during zip lookup");
+            }
+            if aidir.is_dir() {
+                let _ = build_ai_interview_challenges(&aidir, &pdir, &ai_interview_url)?;
             }
             let prep_target = pdir.join(&slug_owned);
             if prep_target.is_dir() {
@@ -331,7 +366,10 @@ fn detect_stack(dir: &Path) -> String {
         }
     } else if dir.join("test.sh").exists() {
         "C++".to_string()
-    } else if dir.join("requirements.txt").exists() || dir.join("pytest.ini").exists() {
+    } else if dir.join("requirements.txt").exists()
+        || dir.join("pytest.ini").exists()
+        || dir.join("manage.py").exists()
+    {
         "Django".to_string()
     } else if dir.join("package.json").exists() {
         "Node.js".to_string()
@@ -363,7 +401,10 @@ fn estimate_test_count(dir: &Path, stack: &str) -> u32 {
                 continue;
             };
             match stack {
-                "Django" if name.starts_with("test") && name.ends_with(".py") => {
+                "Django"
+                    if (name.starts_with("test") || name == "tests.py")
+                        && name.ends_with(".py") =>
+                {
                     count += u32::try_from(text.matches("def test_").count()).unwrap_or(0);
                 }
                 "Spring Boot" | "Java 21" if name.ends_with(".java") && name.contains("Test") => {
@@ -384,7 +425,7 @@ fn estimate_test_count(dir: &Path, stack: &str) -> u32 {
             }
         }
     }
-    count.max(6)
+    count.max(1)
 }
 
 fn zip_directory(root: &Path) -> Result<Vec<u8>, PracticeServiceError> {
@@ -418,8 +459,16 @@ fn write_dir_recursive(
         };
         if matches!(
             name,
-            ".git" | "node_modules" | "target" | "__pycache__" | ".pytest_cache" | ".DS_Store"
-        ) {
+            ".git"
+                | ".venv"
+                | ".solutions"
+                | "node_modules"
+                | "target"
+                | "__pycache__"
+                | ".pytest_cache"
+                | ".DS_Store"
+        ) || name.starts_with("db.sqlite3")
+        {
             continue;
         }
         if path.is_dir() {
@@ -730,7 +779,17 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), PracticeServiceError> {
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if matches!(name, ".git" | "target" | ".DS_Store") {
+        if matches!(
+            name,
+            ".git"
+                | ".venv"
+                | ".solutions"
+                | "target"
+                | "__pycache__"
+                | ".pytest_cache"
+                | ".DS_Store"
+        ) || name.starts_with("db.sqlite3")
+        {
             continue;
         }
         let target = dst.join(name);
@@ -781,6 +840,121 @@ fn prepend_java_runtime_banner(title: &str, readme: &str) -> String {
     format!(
         "> **Platform Runtime:** Java 21 + Maven (`mvn test`) • **Preview Mode:** Not required (unit-test assessment)\n\n# {title}\n\n{readme}"
     )
+}
+
+fn build_ai_interview_challenges(
+    ai_dir: &Path,
+    prepared_dir: &Path,
+    source_repo_url: &str,
+) -> Result<Vec<LoadedChallengePackage>, PracticeServiceError> {
+    fs::create_dir_all(prepared_dir)
+        .map_err(|e| PracticeServiceError::Storage(format!("failed creating prepared dir: {e}")))?;
+    let mut dirs: Vec<PathBuf> = fs::read_dir(ai_dir)
+        .map_err(|e| PracticeServiceError::Storage(format!("readdir AI_Interview failed: {e}")))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+                && p.join("manage.py").is_file()
+        })
+        .collect();
+    dirs.sort();
+
+    let default_rules = "You are assisting a candidate on a timed Django backend debugging assessment.\n\
+        - Read README.md for the client bug report, behavioural contract, and constraints.\n\
+        - Keep edits clean and localized inside application modules.\n\
+        - Do not edit test files (`*/tests.py` or `tests/test_*.py`) or `requirements.txt`.\n\
+        - Verify fixes with `run_public_tests`.\n";
+
+    let mut out = Vec::with_capacity(dirs.len());
+    for ex_dir in dirs {
+        let Some(folder) = ex_dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let slug = to_django_slug(folder);
+        let dest = prepared_dir.join(&slug);
+        if dest.exists() {
+            let _ = fs::remove_dir_all(&dest);
+        }
+        copy_dir_all(&ex_dir, &dest)?;
+
+        let raw_readme = fs::read_to_string(dest.join("README.md")).unwrap_or_default();
+        let (parsed_title, summary) = parse_readme_title_and_summary(&slug, &raw_readme);
+        let title = if parsed_title.to_ascii_lowercase().starts_with("django") {
+            parsed_title.clone()
+        } else {
+            format!("Django: {parsed_title}")
+        };
+        let uses_pytest = dest.join("pytest.ini").is_file()
+            || fs::read_to_string(dest.join("requirements.txt"))
+                .map(|s| s.to_ascii_lowercase().contains("pytest"))
+                .unwrap_or(false);
+        let test_cmd = if uses_pytest {
+            "pytest"
+        } else {
+            "python manage.py test"
+        };
+        let readme = format!(
+            "> **Platform Runtime:** Python 3.12 + Django (`{test_cmd}`) • **Preview Mode:** Not required (backend tests)\n\n{raw_readme}"
+        );
+        fs::write(dest.join("README.md"), &readme).map_err(|e| {
+            PracticeServiceError::Storage(format!("write {slug} README failed: {e}"))
+        })?;
+        if !dest.join("AI_ASSISTANT_RULES.md").exists() {
+            fs::write(dest.join("AI_ASSISTANT_RULES.md"), default_rules).map_err(|e| {
+                PracticeServiceError::Storage(format!("write {slug} rules failed: {e}"))
+            })?;
+        }
+
+        let test_count = estimate_test_count(&dest, "Django");
+        let solution_markdown = format!(
+            "# Post-Submission Review Checklist — {parsed_title}\n\n\
+             `{folder}` is an open-ended real-world backend debugging exercise from `Jessepelumi/AI_Interview` (upstream omits static answer keys).\n\n\
+             Use **Generate AI Debrief** above to evaluate your actual code diff against the behavioural contract in `README.md`, and verify:\n\
+             - Root cause fixed directly in the service/model/view layer rather than loosening tests.\n\
+             - Regression / boundary cases (multi-tenant isolation, rounding, idempotency, or cache invalidation) covered cleanly.\n"
+        );
+
+        out.push(LoadedChallengePackage {
+            descriptor: ChallengeDescriptor {
+                slug,
+                title,
+                domain_summary: summary,
+                stack: "Django".to_string(),
+                test_count,
+                duration_minutes: 60,
+                source_repo: source_repo_url.to_string(),
+                readme_markdown: readme,
+                ai_rules_markdown: default_rules.to_string(),
+                solution_markdown,
+                control_plane_assessment_id: None,
+                control_plane_version_id: None,
+                repo_digest: String::new(),
+                synced_at: Utc::now(),
+            },
+            zip_bytes: zip_directory(&dest)?,
+        });
+    }
+    Ok(out)
+}
+
+fn to_django_slug(pascal: &str) -> String {
+    let mut slug = String::from("django-");
+    let chars: Vec<char> = pascal.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if idx > 0
+            && ch.is_ascii_uppercase()
+            && (chars[idx - 1].is_ascii_lowercase()
+                || (idx + 1 < chars.len() && chars[idx + 1].is_ascii_lowercase()))
+        {
+            slug.push('-');
+        }
+        slug.push(ch.to_ascii_lowercase());
+    }
+    slug
 }
 
 fn extract_karat_tasks_for_drills(tasks_md: &str, drills: &[&str]) -> String {
@@ -855,7 +1029,7 @@ fn extract_git_branch_solution(repo_dir: &Path, branch: &str, path_prefix: &str)
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_stack, strip_disabled_annotations};
+    use super::{detect_stack, estimate_test_count, strip_disabled_annotations, to_django_slug};
     use std::fs;
     use uuid::Uuid;
 
@@ -880,6 +1054,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(detect_stack(&root), "Spring Boot");
+
+        assert_eq!(to_django_slug("CheckoutQuotes"), "django-checkout-quotes");
+        assert_eq!(to_django_slug("NorthstarFX"), "django-northstar-fx");
+        assert_eq!(to_django_slug("Skylark"), "django-skylark");
+        fs::create_dir_all(root.join("quotes")).unwrap();
+        fs::write(root.join("manage.py"), "# django\n").unwrap();
+        fs::write(
+            root.join("quotes/tests.py"),
+            "def test_a():\n    pass\ndef test_b():\n    pass\n",
+        )
+        .unwrap();
+        assert_eq!(estimate_test_count(&root, "Django"), 2);
         let _ = fs::remove_dir_all(&root);
     }
 }

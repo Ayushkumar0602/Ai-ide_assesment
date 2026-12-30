@@ -3061,7 +3061,10 @@ fn discover_public_test_files(ws_dir: &Path) -> Vec<String> {
                 && (rel.ends_with(".test.js")
                     || rel.ends_with(".spec.js")
                     || (rel.ends_with(".py")
-                        && (rel.contains("tests/") || rel.ends_with("_test.py")))
+                        && (rel.contains("tests/")
+                            || rel.ends_with("_test.py")
+                            || rel.ends_with("/tests.py")
+                            || rel == "tests.py"))
                     || rel.ends_with("Test.java")
                     || rel.ends_with("Tests.java")
                     || (rel.starts_with("tests/") && rel.ends_with(".cpp")))
@@ -3077,7 +3080,9 @@ fn extract_test_names_from_source(rel_path: &str, source: &str) -> Vec<(usize, S
     if rel_path.ends_with(".py") {
         for line in source.lines() {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("def test_")
+            if let Some(rest) = trimmed
+                .strip_prefix("def test_")
+                .or_else(|| trimmed.strip_prefix("async def test_"))
                 && let Some(end) = rest.find('(')
             {
                 names.push((names.len(), format!("test_{}", &rest[..end])));
@@ -3157,7 +3162,11 @@ fn parse_public_cases_from_map(
             && !rel.starts_with("frontend/")
             && (rel.ends_with(".test.js")
                 || rel.ends_with(".spec.js")
-                || (rel.ends_with(".py") && (rel.contains("tests/") || rel.ends_with("_test.py")))
+                || (rel.ends_with(".py")
+                    && (rel.contains("tests/")
+                        || rel.ends_with("_test.py")
+                        || rel.ends_with("/tests.py")
+                        || rel == "tests.py"))
                 || rel.ends_with("Test.java")
                 || rel.ends_with("Tests.java")
                 || (rel.starts_with("tests/") && rel.ends_with(".cpp")))
@@ -3205,6 +3214,8 @@ fn parse_public_test_cases(
                                 || l.contains('✕')
                                 || l.contains("not ok")
                                 || l.contains("FAILED")
+                                || l.trim_end().ends_with("... FAIL")
+                                || l.trim_end().ends_with("... ERROR")
                                 || l.to_ascii_lowercase().contains("fail"))
                     });
                     let passed = combined.lines().any(|l| {
@@ -3214,6 +3225,7 @@ fn parse_public_test_cases(
                             && (l.contains('✔')
                                 || l.contains('✓')
                                 || l.contains("ok ")
+                                || l.trim_end().ends_with("... ok")
                                 || l.contains("PASSED"))
                     });
                     let st = if failed || (run.exit_code != 0 && !passed) {
@@ -3275,8 +3287,41 @@ fn parse_multi_stack_test_counts(
     expected_total: usize,
     succeeded: bool,
 ) -> (usize, usize) {
+    let mut unittest_bad: Option<usize> = None;
     for line in combined.lines().rev() {
         let lower = line.to_ascii_lowercase();
+        let trimmed = lower.trim();
+        if trimmed == "ok" {
+            unittest_bad = Some(0);
+            continue;
+        }
+        if trimmed.starts_with("failed (") {
+            let sum_key = |k: &str| -> usize {
+                trimmed
+                    .split(k)
+                    .nth(1)
+                    .and_then(|r| {
+                        r.split([',', ')'])
+                            .next()
+                            .and_then(|n| n.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0)
+            };
+            unittest_bad = Some(sum_key("failures=") + sum_key("errors=") + sum_key("skipped="));
+            continue;
+        }
+        if trimmed.starts_with("ran ")
+            && trimmed.contains(" test")
+            && let Some(ran_n) = trimmed
+                .strip_prefix("ran ")
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|n| n.parse::<usize>().ok())
+            && ran_n > 0
+        {
+            let bad = unittest_bad.unwrap_or(if succeeded { 0 } else { ran_n });
+            let eff_total = ran_n.max(expected_total);
+            return (ran_n.saturating_sub(bad).min(eff_total), eff_total);
+        }
         if lower.contains("% tests passed") && lower.contains(" out of ") {
             let total_n = lower
                 .split(" out of ")
@@ -3524,11 +3569,25 @@ async fn run_workspace_test_command(
             .env("PATH", safe_node_path())
             .env("HOME", home_dir);
         c
-    } else if ws_dir.join("pytest.ini").exists() || ws_dir.join("requirements.txt").exists() {
+    } else if ws_dir.join("pytest.ini").exists()
+        || ws_dir.join("requirements.txt").exists()
+        || ws_dir.join("manage.py").exists()
+    {
         let req_path = ws_dir.join("requirements.txt");
         let pytest_bin = ensure_python_pytest(data_root, &req_path).await?;
-        let mut c = Command::new(pytest_bin);
-        c.args(["-v"]);
+        let mut c = if !python_uses_pytest(ws_dir) && ws_dir.join("manage.py").exists() {
+            let py_bin = pytest_bin
+                .parent()
+                .map(|d| d.join("python"))
+                .unwrap_or(pytest_bin);
+            let mut m = Command::new(py_bin);
+            m.args(["manage.py", "test", "-v", "2"]);
+            m
+        } else {
+            let mut m = Command::new(pytest_bin);
+            m.args(["-v"]);
+            m
+        };
         c.env_clear().env("PATH", safe_node_path());
         c
     } else {
@@ -3619,6 +3678,15 @@ pub(crate) fn supports_live_preview(ws_dir: &Path) -> bool {
     false
 }
 
+fn python_uses_pytest(ws_dir: &Path) -> bool {
+    if ws_dir.join("pytest.ini").exists() {
+        return true;
+    }
+    fs::read_to_string(ws_dir.join("requirements.txt"))
+        .map(|s| s.to_ascii_lowercase().contains("pytest"))
+        .unwrap_or(false)
+}
+
 fn build_container_test_shell_cmd(ws_dir: &Path) -> String {
     if ws_dir.join("test.sh").exists() {
         return "sh test.sh".to_string();
@@ -3626,7 +3694,16 @@ fn build_container_test_shell_cmd(ws_dir: &Path) -> String {
     if ws_dir.join("mvnw").exists() || ws_dir.join("pom.xml").exists() {
         return "mvn -o -Dmaven.repo.local=/opt/m2 test".to_string();
     }
-    if ws_dir.join("pytest.ini").exists() || ws_dir.join("requirements.txt").exists() {
+    if ws_dir.join("pytest.ini").exists()
+        || ws_dir.join("requirements.txt").exists()
+        || ws_dir.join("manage.py").exists()
+    {
+        if python_uses_pytest(ws_dir) {
+            return "/opt/venv/bin/pytest -v -o cache_dir=/tmp/.pytest_cache".to_string();
+        }
+        if ws_dir.join("manage.py").exists() {
+            return "/opt/venv/bin/python manage.py test -v 2".to_string();
+        }
         return "/opt/venv/bin/pytest -v -o cache_dir=/tmp/.pytest_cache".to_string();
     }
     let is_jest = ws_dir.join("jest.config.js").exists()
@@ -4156,6 +4233,7 @@ fn is_locked_workspace_file(relative_path: &str) -> bool {
         || lower.starts_with("src/test/")
         || base_name.starts_with("test_") && base_name.ends_with(".py")
         || base_name.ends_with("_test.py")
+        || base_name == "tests.py"
         || lower.ends_with(".test.js")
         || lower.ends_with(".spec.js")
         || lower.ends_with(".test.ts")
@@ -4547,6 +4625,11 @@ mod tests {
             ),
             (12, 17)
         );
+        assert_eq!(
+            parse_multi_stack_test_counts("Ran 8 tests in 0.018s\n\nFAILED (failures=6)", 8, false),
+            (2, 8)
+        );
+        assert!(is_locked_workspace_file("quotes/tests.py"));
         assert_eq!(
             parse_multi_stack_test_counts("Tests: 2 failed, 4 passed, 6 total", 6, false),
             (4, 6)
