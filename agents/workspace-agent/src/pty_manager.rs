@@ -142,6 +142,7 @@ impl PtyManager {
                     .and_then(|n| n.to_str())
                     .unwrap_or("unknown");
                 let mut c = CommandBuilder::new(docker_bin);
+                c.cwd(&abs_ws);
                 c.args([
                     "run",
                     "-it",
@@ -176,7 +177,7 @@ impl PtyManager {
                     "-e",
                     "MONGOMS_DOWNLOAD_DIR=/opt/mongo-cache",
                     "-e",
-                    "MAVEN_OPTS=-Dmaven.repo.local=/opt/m2",
+                    "MAVEN_OPTS=-Dmaven.repo.local=/opt/m2 -Duser.home=/tmp",
                     "-v",
                     &format!("{}:/workspace", abs_ws.display()),
                     "-w",
@@ -184,10 +185,10 @@ impl PtyManager {
                     &image_tag,
                     "/bin/sh",
                 ]);
+                let _ = std::fs::create_dir_all("/tmp/cloud-ide-docker");
                 c.env_clear();
-                if let Some(home) = std::env::var_os("HOME") {
-                    c.env("HOME", home);
-                }
+                c.env("HOME", "/tmp");
+                c.env("DOCKER_CONFIG", "/tmp/cloud-ide-docker");
                 if let Some(p) = std::env::var_os("PATH") {
                     c.env("PATH", p);
                 }
