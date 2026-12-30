@@ -1052,6 +1052,7 @@ fn build_taskflow_challenge(
         PracticeServiceError::Storage(format!("parse taskflow backend/package.json failed: {e}"))
     })?;
     if let Some(obj) = pkg_val.as_object_mut() {
+        obj.remove("jest");
         obj.insert("main".to_string(), serde_json::json!("server.js"));
         obj.insert(
             "scripts".to_string(),
@@ -1188,31 +1189,38 @@ fn build_bananagram_challenge(
     })?;
     if !test_src.contains("test_applies_promo_code_before_referral_credit") {
         test_src.push_str(
-            "\n\ndef test_applies_promo_code_before_referral_credit(db, customer_and_subscription):\n\
-                 \"\"\"Promo percentage applies to base price before subtracting fixed referral credit.\"\"\"\n\
-                 customer, subscription = customer_and_subscription\n\
-                 customer.referral_credit_cents = 2000\n\
-                 promo = PromoCode(code=\"SAVE10\", discount_percentage=10, active=True)\n\
-                 db.add(promo)\n\
-                 db.flush()\n\
-                 db.add(SubscriptionPromoCode(subscription_id=subscription.id, promo_code_id=promo.id))\n\
-                 db.flush()\n\n\
-                 result = calculate_price(subscription, db)\n\
-                 assert result.total == 16000\n\
-                 assert result.promo_discount_percentage == 10\n\
-                 assert result.referral_credit_applied == 2000\n\n\n\
-             def test_combined_promo_and_credit_floor_at_zero(db, customer_and_subscription):\n\
-                 \"\"\"Combined promo discount + referral credit must never drop total below zero.\"\"\"\n\
-                 customer, subscription = customer_and_subscription\n\
-                 subscription.base_price_cents = 10000\n\
-                 customer.referral_credit_cents = 6000\n\
-                 promo = PromoCode(code=\"SAVE50\", discount_percentage=50, active=True)\n\
-                 db.add(promo)\n\
-                 db.flush()\n\
-                 db.add(SubscriptionPromoCode(subscription_id=subscription.id, promo_code_id=promo.id))\n\
-                 db.flush()\n\n\
-                 result = calculate_price(subscription, db)\n\
-                 assert result.total == 0\n",
+            r#"
+
+def test_applies_promo_code_before_referral_credit(db, customer_and_subscription):
+    """Promo percentage applies to base price before subtracting fixed referral credit."""
+    customer, subscription = customer_and_subscription
+    customer.referral_credit_cents = 2000
+    promo = PromoCode(code="SAVE10", discount_percentage=10, active=True)
+    db.add(promo)
+    db.flush()
+    db.add(SubscriptionPromoCode(subscription_id=subscription.id, promo_code_id=promo.id))
+    db.flush()
+
+    result = calculate_price(subscription, db)
+    assert result.total == 16000
+    assert result.promo_discount_percentage == 10
+    assert result.referral_credit_applied == 2000
+
+
+def test_combined_promo_and_credit_floor_at_zero(db, customer_and_subscription):
+    """Combined promo discount + referral credit must never drop total below zero."""
+    customer, subscription = customer_and_subscription
+    subscription.base_price_cents = 10000
+    customer.referral_credit_cents = 6000
+    promo = PromoCode(code="SAVE50", discount_percentage=50, active=True)
+    db.add(promo)
+    db.flush()
+    db.add(SubscriptionPromoCode(subscription_id=subscription.id, promo_code_id=promo.id))
+    db.flush()
+
+    result = calculate_price(subscription, db)
+    assert result.total == 0
+"#,
         );
         fs::write(&test_path, &test_src).map_err(|e| {
             PracticeServiceError::Storage(format!("write test_pricing_service.py failed: {e}"))
@@ -1342,7 +1350,10 @@ fn extract_git_branch_solution(repo_dir: &Path, branch: &str, path_prefix: &str)
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_stack, estimate_test_count, strip_disabled_annotations, to_django_slug};
+    use super::{
+        build_bananagram_challenge, build_taskflow_challenge, detect_stack, estimate_test_count,
+        strip_disabled_annotations, to_django_slug,
+    };
     use std::fs;
     use uuid::Uuid;
 
@@ -1379,6 +1390,64 @@ mod tests {
         )
         .unwrap();
         assert_eq!(estimate_test_count(&root, "Django"), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn taskflow_hoists_single_jest_config_and_bananagram_appends_indented_pytest_cases() {
+        let root = std::env::temp_dir().join(format!("challenge-build-{}", Uuid::new_v4()));
+        let prepared = root.join("prepared");
+
+        // TaskFlow fixture with embedded "jest" block in backend/package.json
+        let tf_repo = root.join("taskflow-repo");
+        fs::create_dir_all(tf_repo.join("backend/tests")).unwrap();
+        fs::write(
+            tf_repo.join("backend/package.json"),
+            r#"{"name":"taskflow","scripts":{"test":"jest"},"jest":{"testEnvironment":"node"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tf_repo.join("backend/tests/task.test.js"),
+            "test('ok', () => {});\n",
+        )
+        .unwrap();
+        let tf_pkg = build_taskflow_challenge(&tf_repo, &prepared, "https://example.com/tf")
+            .unwrap()
+            .expect("taskflow package");
+        assert_eq!(tf_pkg.descriptor.slug, "node-taskflow-mongo");
+        let root_pkg: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(prepared.join("node-taskflow-mongo/package.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(root_pkg.get("jest").is_none());
+        assert!(
+            prepared
+                .join("node-taskflow-mongo/jest.config.js")
+                .is_file()
+        );
+
+        // Bananagram fixture
+        let bg_repo = root.join("bananagram-repo");
+        let fastapi = bg_repo.join("pricing-bug-assessment/backend-fastapi");
+        fs::create_dir_all(fastapi.join("tests")).unwrap();
+        fs::write(fastapi.join("requirements.txt"), "pytest\n").unwrap();
+        fs::write(
+            fastapi.join("tests/test_pricing_service.py"),
+            "def test_existing():\n    assert True\n",
+        )
+        .unwrap();
+        let bg_pkg = build_bananagram_challenge(&bg_repo, &prepared, "https://example.com/bg")
+            .unwrap()
+            .expect("bananagram package");
+        assert_eq!(bg_pkg.descriptor.slug, "python-bananagram-pricing");
+        assert_eq!(bg_pkg.descriptor.test_count, 3);
+        let written_py = fs::read_to_string(
+            prepared.join("python-bananagram-pricing/tests/test_pricing_service.py"),
+        )
+        .unwrap();
+        assert!(written_py.contains("\n    result = calculate_price(subscription, db)\n"));
+        assert!(written_py.contains("\n    assert result.total == 16000\n"));
+
         let _ = fs::remove_dir_all(&root);
     }
 }
