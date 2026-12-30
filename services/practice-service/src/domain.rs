@@ -287,12 +287,13 @@ fn parse_hidden_count_marker(readme: &str) -> Option<u32> {
         let lower = line.to_ascii_lowercase();
         if let Some(idx) = lower.find("hidden tests:") {
             let tail = &lower[idx + "hidden tests:".len()..];
-            if let Some(num_str) = tail.split_whitespace().next()
-                && let Ok(n) = num_str
-                    .trim_matches(|c: char| !c.is_ascii_digit())
-                    .parse::<u32>()
-            {
-                return Some(n);
+            for tok in tail.split_whitespace() {
+                let digits = tok.trim_matches(|c: char| !c.is_ascii_digit());
+                if !digits.is_empty()
+                    && let Ok(n) = digits.parse::<u32>()
+                {
+                    return Some(n);
+                }
             }
         }
     }

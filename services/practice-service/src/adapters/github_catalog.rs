@@ -1429,13 +1429,13 @@ const ILLEGAL_PROLLY_EXERCISES: &[ProllyExerciseSpec] = &[
         folder: "Proj_01",
         slug: "python-prolly-01-rate-limiter",
         title: "Rate Limiter (Sliding Window & Token Bucket)",
-        domain_summary: "Fix sliding-window expiration boundary bug in multi-tenant thread-safe rate limiter (12 pytest cases).",
+        domain_summary: "Fix off-by-one capacity check in sliding-window rate limiter (12 pytest cases).",
         duration_minutes: 45,
         has_flask_app: false,
         bug_file: "src/strategies/sliding_window.py",
-        original_code: "while self._requests and self._requests[0][0] <= boundary:",
-        buggy_code: "while self._requests and self._requests[0][0] < boundary:",
-        solution_notes: "Evict requests strictly at or before the sliding window boundary (`self._requests[0][0] <= boundary`) so tokens consumed at exact boundary `now - window_seconds` expire cleanly.",
+        original_code: "if self._current_tokens + tokens <= self.config.capacity:",
+        buggy_code: "if self._current_tokens + tokens < self.config.capacity:",
+        solution_notes: "Allow requests reaching exact bucket capacity (`self._current_tokens + tokens <= self.config.capacity`) rather than rejecting the final token.",
     },
     ProllyExerciseSpec {
         folder: "Proj_02",
@@ -1445,9 +1445,9 @@ const ILLEGAL_PROLLY_EXERCISES: &[ProllyExerciseSpec] = &[
         duration_minutes: 45,
         has_flask_app: true,
         bug_file: "src/service.py",
-        original_code: "return copy.deepcopy(reply)",
-        buggy_code: "return reply",
-        solution_notes: "Return `copy.deepcopy(reply)` from `add_reply` so external caller mutations do not mutate internal discussion state.",
+        original_code: "return [copy.deepcopy(r) for r in self._comments_by_id[valid_comment_id].replies]",
+        buggy_code: "return list(self._comments_by_id[valid_comment_id].replies)",
+        solution_notes: "Return deep copies (`[copy.deepcopy(r) for r in ...]`) from `get_replies_for_comment` so external caller mutations cannot corrupt internal reply state.",
     },
     ProllyExerciseSpec {
         folder: "Proj_03",
@@ -1465,13 +1465,13 @@ const ILLEGAL_PROLLY_EXERCISES: &[ProllyExerciseSpec] = &[
         folder: "Proj_04",
         slug: "python-prolly-04-reservation-incident",
         title: "Reservation Service Incident (Flask + SQLite)",
-        domain_summary: "Prevent over-capacity restoration bug during reservation cancellations in Flask + SQLite SlotWise (31 pytest cases, live preview).",
+        domain_summary: "Fix overbooking race condition letting remaining capacity drop below zero in Flask + SQLite SlotWise (31 pytest cases, live preview).",
         duration_minutes: 60,
         has_flask_app: true,
         bug_file: "src/repository.py",
-        original_code: "SET remaining_capacity = MIN(total_capacity, remaining_capacity + 1)",
-        buggy_code: "SET remaining_capacity = remaining_capacity + 1",
-        solution_notes: "Cap restored session seats at `total_capacity` (`MIN(total_capacity, remaining_capacity + 1)`) during reservation cancellation.",
+        original_code: "WHERE session_id = ? AND remaining_capacity > 0;",
+        buggy_code: "WHERE session_id = ? AND remaining_capacity >= 0;",
+        solution_notes: "Enforce strict `remaining_capacity > 0` in the atomic reservation UPDATE so full sessions raise `CapacityExceededError` instead of overbooking.",
     },
     ProllyExerciseSpec {
         folder: "Proj_06",
@@ -1489,13 +1489,13 @@ const ILLEGAL_PROLLY_EXERCISES: &[ProllyExerciseSpec] = &[
         folder: "Proj_07",
         slug: "python-prolly-07-image-pipeline",
         title: "Image Transform Pipeline (Memory Budget)",
-        domain_summary: "Fix concurrent memory-budget race (`if` vs `while` re-check on condition wait) in image pipeline (17 pytest cases).",
+        domain_summary: "Track peak in-flight memory budget accurately across image pipeline workers (17 pytest cases).",
         duration_minutes: 50,
         has_flask_app: false,
         bug_file: "src/memory_manager.py",
-        original_code: "            while self._current_memory_bytes + size_bytes > self._max_memory_bytes:",
-        buggy_code: "            if self._current_memory_bytes + size_bytes > self._max_memory_bytes:",
-        solution_notes: "Always re-check memory capacity in a `while` loop after `self._condition.wait(...)` to avoid spurious wakeups and thundering-herd over-allocation.",
+        original_code: "if self._current_memory_bytes > self._peak_memory_bytes:",
+        buggy_code: "if False and self._current_memory_bytes > self._peak_memory_bytes:",
+        solution_notes: "Update `self._peak_memory_bytes = self._current_memory_bytes` whenever in-flight allocated bytes exceed the prior high-water mark.",
     },
     ProllyExerciseSpec {
         folder: "Proj_09",
@@ -1537,13 +1537,13 @@ const ILLEGAL_PROLLY_EXERCISES: &[ProllyExerciseSpec] = &[
         folder: "Proj_14",
         slug: "python-prolly-14-private-watchlists",
         title: "ScreenShelf: Private Watchlists API (Flask + SQLite)",
-        domain_summary: "Persist `delete_watchlist` transactions in Flask + SQLite ScreenShelf repository (23 pytest cases, live preview).",
+        domain_summary: "Fix cross-watchlist movie deletion scoping bug in Flask + SQLite ScreenShelf repository (23 pytest cases, live preview).",
         duration_minutes: 45,
         has_flask_app: true,
         bug_file: "src/repository.py",
-        original_code: "            deleted = cursor.rowcount > 0\n            self._conn.commit()",
-        buggy_code: "            deleted = cursor.rowcount > 0",
-        solution_notes: "Call `self._conn.commit()` in `WatchlistRepository.delete_watchlist` so deletions persist cleanly across separate repository instances.",
+        original_code: "                WHERE watchlist_id = ? AND movie_id = ?\n                \"\"\",\n                (watchlist_id, movie_id),",
+        buggy_code: "                WHERE movie_id = ?\n                \"\"\",\n                (movie_id,),",
+        solution_notes: "Scope `DELETE FROM watchlist_movies` by both `watchlist_id = ? AND movie_id = ?` so removing a movie from one watchlist never deletes it from other watchlists.",
     },
     ProllyExerciseSpec {
         folder: "Proj_15",
@@ -1639,22 +1639,26 @@ fn build_illegal_prolly_challenges(
 
         if spec.has_flask_app && proj_dest.join("src/app.py").is_file() {
             let app_py = format!(
-                "import os\n\
-                 from flask import jsonify\n\
-                 from {folder}.src.app import create_app\n\n\
-                 app = create_app()\n\n\
-                 if not any(rule.rule == \"/\" for rule in app.url_map.iter_rules()):\n\
-                     @app.route(\"/\", methods=[\"GET\"])\n\
-                     def _service_index():\n\
-                         return jsonify({{\n\
-                             \"service\": \"{folder}\",\n\
-                             \"status\": \"ok\",\n\
-                             \"routes\": sorted(\n\
-                                 rule.rule for rule in app.url_map.iter_rules() if not rule.rule.startswith(\"/static\")\n\
-                             ),\n\
-                         }}), 200\n\n\
-                 if __name__ == \"__main__\":\n\
-                     app.run(host=\"0.0.0.0\", port=int(os.environ.get(\"PORT\", \"5000\")), debug=False)\n",
+                r#"import os
+from flask import jsonify
+from {folder}.src.app import create_app
+
+app = create_app()
+
+if not any(rule.rule == "/" for rule in app.url_map.iter_rules()):
+    @app.route("/", methods=["GET"])
+    def _service_index():
+        return jsonify({{
+            "service": "{folder}",
+            "status": "ok",
+            "routes": sorted(
+                rule.rule for rule in app.url_map.iter_rules() if not rule.rule.startswith("/static")
+            ),
+        }}), 200
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)
+"#,
                 folder = spec.folder
             );
             fs::write(dest.join("app.py"), app_py).map_err(|e| {
@@ -2099,7 +2103,7 @@ mod tests {
         fs::create_dir_all(ip_repo.join("Proj_01/tests")).unwrap();
         fs::write(
             ip_repo.join("Proj_01/src/strategies/sliding_window.py"),
-            "while self._requests and self._requests[0][0] <= boundary:\n    pass\n",
+            "if self._current_tokens + tokens <= self.config.capacity:\n    pass\n",
         )
         .unwrap();
         fs::write(
@@ -2143,7 +2147,7 @@ mod tests {
             prepared.join("python-prolly-01-rate-limiter/Proj_01/src/strategies/sliding_window.py"),
         )
         .unwrap();
-        assert!(p1_sw.contains("< boundary:"));
+        assert!(p1_sw.contains("+ tokens < self.config.capacity:"));
 
         // Bug-Bash fixture: strips exercise.json + agent.py, preserves hidden/test_hidden.py in zip, counts only public tests
         let bb_repo = root.join("bugbash-repo");
