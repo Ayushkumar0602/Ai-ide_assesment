@@ -24,6 +24,7 @@ pub const DEFAULT_AI_INTERVIEW_REPO_URL: &str = "https://github.com/Jessepelumi/
 pub const DEFAULT_TASKFLOW_REPO_URL: &str =
     "https://github.com/kamlesh0928/interview-assignment.git";
 pub const DEFAULT_BANANAGRAM_REPO_URL: &str = "https://github.com/jmdann/bug-fix-interview.git";
+pub const DEFAULT_ILLEGAL_PROLLY_REPO_URL: &str = "https://github.com/AmanBanik/Illegal_prolly.git";
 
 pub struct GitHubPracticeCatalogAdapter {
     challenges_repo_url: String,
@@ -32,6 +33,7 @@ pub struct GitHubPracticeCatalogAdapter {
     ai_interview_repo_url: String,
     taskflow_repo_url: String,
     bananagram_repo_url: String,
+    illegal_prolly_repo_url: String,
     cache_root: PathBuf,
 }
 
@@ -67,6 +69,10 @@ impl GitHubPracticeCatalogAdapter {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_BANANAGRAM_REPO_URL.to_string());
+        let illegal_prolly_repo_url = std::env::var("PRACTICE_ILLEGAL_PROLLY_REPO")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_ILLEGAL_PROLLY_REPO_URL.to_string());
         Self {
             challenges_repo_url,
             solutions_repo_url,
@@ -74,6 +80,7 @@ impl GitHubPracticeCatalogAdapter {
             ai_interview_repo_url,
             taskflow_repo_url,
             bananagram_repo_url,
+            illegal_prolly_repo_url,
             cache_root,
         }
     }
@@ -102,6 +109,10 @@ impl GitHubPracticeCatalogAdapter {
         self.cache_root.join("bananagram-bugfix")
     }
 
+    fn illegal_prolly_dir(&self) -> PathBuf {
+        self.cache_root.join("illegal-prolly")
+    }
+
     fn prepared_dir(&self) -> PathBuf {
         self.cache_root.join("prepared")
     }
@@ -126,6 +137,9 @@ impl GitHubPracticeCatalogAdapter {
         if let Err(err) = sync_git_repo(&self.bananagram_repo_url, &self.bananagram_dir()) {
             tracing::warn!(error = %err, "failed syncing Bananagram repo; keeping existing cache");
         }
+        if let Err(err) = sync_git_repo(&self.illegal_prolly_repo_url, &self.illegal_prolly_dir()) {
+            tracing::warn!(error = %err, "failed syncing Illegal_prolly repo; keeping existing cache");
+        }
         Ok(())
     }
 }
@@ -146,6 +160,8 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
         let taskflow_dir = self.taskflow_dir();
         let bananagram_url = self.bananagram_repo_url.clone();
         let bananagram_dir = self.bananagram_dir();
+        let illegal_prolly_url = self.illegal_prolly_repo_url.clone();
+        let illegal_prolly_dir = self.illegal_prolly_dir();
         let prepared_dir = self.prepared_dir();
         let cache_root = self.cache_root.clone();
         let solutions_url = self.solutions_repo_url.clone();
@@ -257,6 +273,17 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
                 out.push(pkg);
             }
 
+            if let Err(err) = sync_git_repo(&illegal_prolly_url, &illegal_prolly_dir) {
+                tracing::warn!(error = %err, "skipping Illegal_prolly sync failure");
+            }
+            if illegal_prolly_dir.is_dir() {
+                out.extend(build_illegal_prolly_challenges(
+                    &illegal_prolly_dir,
+                    &prepared_dir,
+                    &illegal_prolly_url,
+                )?);
+            }
+
             Ok(out)
         })
         .await
@@ -284,6 +311,7 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
         let ai_interview_url = self.ai_interview_repo_url.clone();
         let taskflow_url = self.taskflow_repo_url.clone();
         let bananagram_url = self.bananagram_repo_url.clone();
+        let illegal_prolly_url = self.illegal_prolly_repo_url.clone();
         let cache_root = self.cache_root.clone();
         let cdir = self.challenges_dir();
         let sdir = self.solutions_dir();
@@ -291,6 +319,7 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
         let aidir = self.ai_interview_dir();
         let tdir = self.taskflow_dir();
         let bdir = self.bananagram_dir();
+        let ipdir = self.illegal_prolly_dir();
         let pdir = self.prepared_dir();
         let slug_owned = slug.to_string();
         tokio::task::spawn_blocking(move || {
@@ -328,6 +357,12 @@ impl ChallengeCatalogPort for GitHubPracticeCatalogAdapter {
             }
             if bdir.is_dir() {
                 let _ = build_bananagram_challenge(&bdir, &pdir, &bananagram_url)?;
+            }
+            if let Err(err) = sync_git_repo(&illegal_prolly_url, &ipdir) {
+                tracing::warn!(error = %err, "Illegal_prolly sync failed during zip lookup");
+            }
+            if ipdir.is_dir() {
+                let _ = build_illegal_prolly_challenges(&ipdir, &pdir, &illegal_prolly_url)?;
             }
             let prep_target = pdir.join(&slug_owned);
             if prep_target.is_dir() {
@@ -1054,10 +1089,7 @@ fn build_taskflow_challenge(
     if let Some(obj) = pkg_val.as_object_mut() {
         obj.remove("jest");
         obj.insert("name".to_string(), serde_json::json!("taskflow-workspace"));
-        obj.insert(
-            "name".to_string(),
-            serde_json::json!("taskflow-workspace"),
-        );
+        obj.insert("name".to_string(), serde_json::json!("taskflow-workspace"));
         obj.insert("main".to_string(), serde_json::json!("server.js"));
         obj.insert(
             "scripts".to_string(),
@@ -1283,6 +1315,329 @@ def test_combined_promo_and_credit_floor_at_zero(db, customer_and_subscription):
     }))
 }
 
+struct ProllyExerciseSpec {
+    folder: &'static str,
+    slug: &'static str,
+    title: &'static str,
+    domain_summary: &'static str,
+    duration_minutes: u32,
+    has_flask_app: bool,
+    bug_file: &'static str,
+    original_code: &'static str,
+    buggy_code: &'static str,
+    solution_notes: &'static str,
+}
+
+const ILLEGAL_PROLLY_EXERCISES: &[ProllyExerciseSpec] = &[
+    ProllyExerciseSpec {
+        folder: "Proj_01",
+        slug: "python-prolly-01-rate-limiter",
+        title: "Rate Limiter (Sliding Window & Token Bucket)",
+        domain_summary: "Fix sliding-window expiration boundary bug in multi-tenant thread-safe rate limiter (12 pytest cases).",
+        duration_minutes: 45,
+        has_flask_app: false,
+        bug_file: "src/strategies/sliding_window.py",
+        original_code: "while self._requests and self._requests[0][0] <= boundary:",
+        buggy_code: "while self._requests and self._requests[0][0] < boundary:",
+        solution_notes: "Evict requests strictly at or before the sliding window boundary (`self._requests[0][0] <= boundary`) so tokens consumed at exact boundary `now - window_seconds` expire cleanly.",
+    },
+    ProllyExerciseSpec {
+        folder: "Proj_02",
+        slug: "python-prolly-02-comments-replies",
+        title: "Comments & Replies Hierarchy API (Flask)",
+        domain_summary: "Fix snapshot mutation leak in Flask 2-level Comments & Replies discussion service (30 pytest cases, live preview).",
+        duration_minutes: 45,
+        has_flask_app: true,
+        bug_file: "src/service.py",
+        original_code: "return copy.deepcopy(reply)",
+        buggy_code: "return reply",
+        solution_notes: "Return `copy.deepcopy(reply)` from `add_reply` so external caller mutations do not mutate internal discussion state.",
+    },
+    ProllyExerciseSpec {
+        folder: "Proj_03",
+        slug: "python-prolly-03-url-shortener",
+        title: "URL Shortener Service (Flask + SQLite)",
+        domain_summary: "Fix TTL expiration enforcement in Flask + SQLite URL shortener service (21 pytest cases, live preview).",
+        duration_minutes: 45,
+        has_flask_app: true,
+        bug_file: "src/service.py",
+        original_code: "        if record.is_expired(now):\n            raise LinkExpiredError(f\"Short code '{short_code}' has expired\")",
+        buggy_code: "        if False and record.is_expired(now):\n            raise LinkExpiredError(f\"Short code '{short_code}' has expired\")",
+        solution_notes: "Restore `if record.is_expired(now):` in `UrlShortenerService.get_destination_and_record_hit` so expired links raise `LinkExpiredError` instead of redirecting.",
+    },
+    ProllyExerciseSpec {
+        folder: "Proj_04",
+        slug: "python-prolly-04-reservation-incident",
+        title: "Reservation Service Incident (Flask + SQLite)",
+        domain_summary: "Prevent over-capacity restoration bug during reservation cancellations in Flask + SQLite SlotWise (31 pytest cases, live preview).",
+        duration_minutes: 60,
+        has_flask_app: true,
+        bug_file: "src/repository.py",
+        original_code: "SET remaining_capacity = MIN(total_capacity, remaining_capacity + 1)",
+        buggy_code: "SET remaining_capacity = remaining_capacity + 1",
+        solution_notes: "Cap restored session seats at `total_capacity` (`MIN(total_capacity, remaining_capacity + 1)`) during reservation cancellation.",
+    },
+    ProllyExerciseSpec {
+        folder: "Proj_06",
+        slug: "python-prolly-06-feature-flags",
+        title: "Feature Flag & Experiments Service (Flask)",
+        domain_summary: "Fix rollout bucket boundary condition in Flask feature flag & targeting engine (34 pytest cases, live preview).",
+        duration_minutes: 50,
+        has_flask_app: true,
+        bug_file: "src/evaluator.py",
+        original_code: "        if bucket < cumulative:",
+        buggy_code: "        if bucket <= cumulative:",
+        solution_notes: "Use half-open rollout intervals (`if bucket < cumulative:`) because buckets span `[0.0, 100.0)` and `bucket == 0.0` at 0% must not match.",
+    },
+    ProllyExerciseSpec {
+        folder: "Proj_07",
+        slug: "python-prolly-07-image-pipeline",
+        title: "Image Transform Pipeline (Memory Budget)",
+        domain_summary: "Fix concurrent memory-budget race (`if` vs `while` re-check on condition wait) in image pipeline (17 pytest cases).",
+        duration_minutes: 50,
+        has_flask_app: false,
+        bug_file: "src/memory_manager.py",
+        original_code: "            while self._current_memory_bytes + size_bytes > self._max_memory_bytes:",
+        buggy_code: "            if self._current_memory_bytes + size_bytes > self._max_memory_bytes:",
+        solution_notes: "Always re-check memory capacity in a `while` loop after `self._condition.wait(...)` to avoid spurious wakeups and thundering-herd over-allocation.",
+    },
+    ProllyExerciseSpec {
+        folder: "Proj_09",
+        slug: "python-prolly-09-return-risk",
+        title: "Return Risk Assessment Engine",
+        domain_summary: "Reject boolean values mistakenly treated as ints in risk evaluation inputs (21 pytest cases).",
+        duration_minutes: 45,
+        has_flask_app: false,
+        bug_file: "src/scorer.py",
+        original_code: "        if isinstance(purchase_value, bool):\n            raise InvalidPurchaseValueError(\"purchase_value cannot be a boolean value\")",
+        buggy_code: "        if False and isinstance(purchase_value, bool):\n            raise InvalidPurchaseValueError(\"purchase_value cannot be a boolean value\")",
+        solution_notes: "Check `isinstance(purchase_value, bool)` before `isinstance(purchase_value, (int, float))` since `bool` subclasses `int` in Python.",
+    },
+    ProllyExerciseSpec {
+        folder: "Proj_10",
+        slug: "python-prolly-10-comment-moderation",
+        title: "Comment Moderation & Strike Service",
+        domain_summary: "Fix off-by-one auto-block strike threshold in comment moderation workflow (28 pytest cases).",
+        duration_minutes: 50,
+        has_flask_app: false,
+        bug_file: "src/service.py",
+        original_code: "                # Accumulate strike\n                user.strikes += 1\n                if user.strikes >= self._max_strikes:",
+        buggy_code: "                # Accumulate strike\n                user.strikes += 1\n                if user.strikes > self._max_strikes:",
+        solution_notes: "Block users once `user.strikes >= self._max_strikes` rather than strictly greater (`>`), matching the configured `max_strikes` policy.",
+    },
+    ProllyExerciseSpec {
+        folder: "Proj_11",
+        slug: "python-prolly-11-retry-safe-issues",
+        title: "IssueHub: Retry-Safe Issue Service (Flask + OCC)",
+        domain_summary: "Increment optimistic-locking version number on issue updates in Flask IssueHub service (28 pytest cases, live preview).",
+        duration_minutes: 60,
+        has_flask_app: true,
+        bug_file: "src/service.py",
+        original_code: "                version=current.version + 1,\n                created_at=current.created_at,",
+        buggy_code: "                version=current.version,\n                created_at=current.created_at,",
+        solution_notes: "Increment `version=current.version + 1` in `IssueService.update_issue` so stale concurrent writers receive `VersionConflictError`.",
+    },
+    ProllyExerciseSpec {
+        folder: "Proj_14",
+        slug: "python-prolly-14-private-watchlists",
+        title: "ScreenShelf: Private Watchlists API (Flask + SQLite)",
+        domain_summary: "Persist `delete_watchlist` transactions in Flask + SQLite ScreenShelf repository (23 pytest cases, live preview).",
+        duration_minutes: 45,
+        has_flask_app: true,
+        bug_file: "src/repository.py",
+        original_code: "            deleted = cursor.rowcount > 0\n            self._conn.commit()",
+        buggy_code: "            deleted = cursor.rowcount > 0",
+        solution_notes: "Call `self._conn.commit()` in `WatchlistRepository.delete_watchlist` so deletions persist cleanly across separate repository instances.",
+    },
+    ProllyExerciseSpec {
+        folder: "Proj_15",
+        slug: "python-prolly-15-password-reset",
+        title: "Password Reset Workflow (Security & Time Windows)",
+        domain_summary: "Enforce atomic single-use reset-code consumption to prevent replay attacks (21 pytest cases).",
+        duration_minutes: 45,
+        has_flask_app: false,
+        bug_file: "src/service.py",
+        original_code: "        # Atomically consume the code (single-use)\n        consumed = self._storage.mark_code_used(user.user_id, code.strip())\n        if not consumed:",
+        buggy_code: "        # Replay-vulnerable code handling\n        consumed = True\n        if not consumed:",
+        solution_notes: "Call `self._storage.mark_code_used(user.user_id, code.strip())` and reject reuse when `consumed` is `False`.",
+    },
+];
+
+fn remove_binary_media_assets(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            remove_binary_media_assets(&p);
+        } else if let Some(ext) = p.extension().and_then(|e| e.to_str())
+            && matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "mp4" | "webp"
+            )
+        {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn build_illegal_prolly_challenges(
+    repo_dir: &Path,
+    prepared_dir: &Path,
+    source_repo_url: &str,
+) -> Result<Vec<LoadedChallengePackage>, PracticeServiceError> {
+    fs::create_dir_all(prepared_dir)
+        .map_err(|e| PracticeServiceError::Storage(format!("failed creating prepared dir: {e}")))?;
+    let mut out = Vec::with_capacity(ILLEGAL_PROLLY_EXERCISES.len());
+
+    for spec in ILLEGAL_PROLLY_EXERCISES {
+        let proj_src = repo_dir.join(spec.folder);
+        let has_complete_code = proj_src.join("src").is_dir() && proj_src.join("tests").is_dir();
+        if !has_complete_code {
+            continue;
+        }
+        let slug = spec.slug.to_string();
+        let dest = prepared_dir.join(&slug);
+        if dest.exists() {
+            let _ = fs::remove_dir_all(&dest);
+        }
+        let proj_dest = dest.join(spec.folder);
+        copy_dir_all(&proj_src, &proj_dest)?;
+        remove_binary_media_assets(&proj_dest);
+
+        // Inject deterministic starter bug so exercise starts as a real bug-fix problem.
+        let target_path = proj_dest.join(spec.bug_file);
+        if let Ok(src_text) = fs::read_to_string(&target_path)
+            && src_text.contains(spec.original_code)
+        {
+            let buggy_text = src_text.replacen(spec.original_code, spec.buggy_code, 1);
+            fs::write(&target_path, buggy_text).map_err(|e| {
+                PracticeServiceError::Storage(format!("failed writing starter bug for {slug}: {e}"))
+            })?;
+        }
+
+        fs::write(
+            dest.join("pytest.ini"),
+            format!(
+                "[pytest]\npythonpath = .\ntestpaths = {}/tests\n",
+                spec.folder
+            ),
+        )
+        .map_err(|e| PracticeServiceError::Storage(format!("write pytest.ini for {slug}: {e}")))?;
+
+        let req_src = repo_dir.join("requirements.txt");
+        if req_src.is_file() {
+            fs::copy(&req_src, dest.join("requirements.txt")).map_err(|e| {
+                PracticeServiceError::Storage(format!("copy requirements.txt for {slug}: {e}"))
+            })?;
+        } else {
+            fs::write(
+                dest.join("requirements.txt"),
+                "pytest>=8.0.0\nflask>=3.0.0\n",
+            )
+            .map_err(|e| {
+                PracticeServiceError::Storage(format!("write requirements.txt for {slug}: {e}"))
+            })?;
+        }
+
+        if spec.has_flask_app && proj_dest.join("src/app.py").is_file() {
+            let app_py = format!(
+                "import os\n\
+                 from flask import jsonify\n\
+                 from {folder}.src.app import create_app\n\n\
+                 app = create_app()\n\n\
+                 if not any(rule.rule == \"/\" for rule in app.url_map.iter_rules()):\n\
+                     @app.route(\"/\", methods=[\"GET\"])\n\
+                     def _service_index():\n\
+                         return jsonify({{\n\
+                             \"service\": \"{folder}\",\n\
+                             \"status\": \"ok\",\n\
+                             \"routes\": sorted(\n\
+                                 rule.rule for rule in app.url_map.iter_rules() if not rule.rule.startswith(\"/static\")\n\
+                             ),\n\
+                         }}), 200\n\n\
+                 if __name__ == \"__main__\":\n\
+                     app.run(host=\"0.0.0.0\", port=int(os.environ.get(\"PORT\", \"5000\")), debug=False)\n",
+                folder = spec.folder
+            );
+            fs::write(dest.join("app.py"), app_py).map_err(|e| {
+                PracticeServiceError::Storage(format!("write app.py for {slug}: {e}"))
+            })?;
+        }
+
+        let preview_note = if spec.has_flask_app {
+            "Live HTTP Flask API preview supported (`app.py` -> `/api/...`)"
+        } else {
+            "Not required (pure Python systems / concurrency unit suite)"
+        };
+        let raw_readme = fs::read_to_string(proj_dest.join("README.md")).unwrap_or_default();
+        let readme = format!(
+            "# {title}\n\n\
+             > **Platform Runtime:** Python 3.12 (`pytest`) • **Preview Mode:** {preview_note}\n\n\
+             ## Task\n\n\
+             1. Click **Run Tests** (or run `pytest` in Terminal) to inspect failing behavior.\n\
+             2. Diagnose and fix `{folder}/{bug_file}` without modifying files under `{folder}/tests/`.\n\n\
+             ---\n\n\
+             {raw_readme}",
+            title = spec.title,
+            preview_note = preview_note,
+            folder = spec.folder,
+            bug_file = spec.bug_file,
+        );
+        fs::write(dest.join("README.md"), &readme).map_err(|e| {
+            PracticeServiceError::Storage(format!("write README.md for {slug}: {e}"))
+        })?;
+
+        let rules = format!(
+            "You are assisting a candidate on a timed Python debugging exercise ({title}).\n\
+             - Inspect `{folder}/src/` and `{folder}/README.md`.\n\
+             - Do not modify files under `{folder}/tests/`, `pytest.ini`, or `requirements.txt`.\n\
+             - Verify all pytest cases pass with `run_public_tests`.\n",
+            title = spec.title,
+            folder = spec.folder,
+        );
+        fs::write(dest.join("AI_ASSISTANT_RULES.md"), &rules).map_err(|e| {
+            PracticeServiceError::Storage(format!("write AI_ASSISTANT_RULES.md for {slug}: {e}"))
+        })?;
+
+        let solution_markdown = format!(
+            "# Official Solution Notes — {title}\n\n\
+             - **Target file:** `{folder}/{bug_file}`\n\
+             - **Fix:** {notes}\n\n\
+             ```python\n{orig}\n```\n",
+            title = spec.title,
+            folder = spec.folder,
+            bug_file = spec.bug_file,
+            notes = spec.solution_notes,
+            orig = spec.original_code,
+        );
+
+        let test_count = estimate_test_count(&dest, "Python");
+        out.push(LoadedChallengePackage {
+            descriptor: ChallengeDescriptor {
+                slug,
+                title: spec.title.to_string(),
+                domain_summary: spec.domain_summary.to_string(),
+                stack: "Python".to_string(),
+                test_count,
+                duration_minutes: spec.duration_minutes,
+                source_repo: source_repo_url.to_string(),
+                readme_markdown: readme,
+                ai_rules_markdown: rules,
+                solution_markdown,
+                control_plane_assessment_id: None,
+                control_plane_version_id: None,
+                repo_digest: String::new(),
+                synced_at: Utc::now(),
+            },
+            zip_bytes: zip_directory(&dest)?,
+        });
+    }
+
+    Ok(out)
+}
+
 fn extract_karat_tasks_for_drills(tasks_md: &str, drills: &[&str]) -> String {
     if tasks_md.trim().is_empty() {
         return String::new();
@@ -1356,8 +1711,8 @@ fn extract_git_branch_solution(repo_dir: &Path, branch: &str, path_prefix: &str)
 #[cfg(test)]
 mod tests {
     use super::{
-        build_bananagram_challenge, build_taskflow_challenge, detect_stack, estimate_test_count,
-        strip_disabled_annotations, to_django_slug,
+        build_bananagram_challenge, build_illegal_prolly_challenges, build_taskflow_challenge,
+        detect_stack, estimate_test_count, strip_disabled_annotations, to_django_slug,
     };
     use std::fs;
     use uuid::Uuid;
@@ -1452,6 +1807,67 @@ mod tests {
         .unwrap();
         assert!(written_py.contains("\n    result = calculate_price(subscription, db)\n"));
         assert!(written_py.contains("\n    assert result.total == 16000\n"));
+
+        // Illegal_prolly fixture: skips queued Proj_05, generates app.py only for Flask projects
+        let ip_repo = root.join("illegal-prolly-repo");
+        fs::create_dir_all(&ip_repo).unwrap();
+        fs::write(
+            ip_repo.join("requirements.txt"),
+            "pytest>=8.0.0\nflask>=3.0.0\n",
+        )
+        .unwrap();
+        // Proj_05 queued (no src/ or tests/)
+        fs::create_dir_all(ip_repo.join("Proj_05")).unwrap();
+        // Proj_01 library (no Flask app.py)
+        fs::create_dir_all(ip_repo.join("Proj_01/src/strategies")).unwrap();
+        fs::create_dir_all(ip_repo.join("Proj_01/tests")).unwrap();
+        fs::write(
+            ip_repo.join("Proj_01/src/strategies/sliding_window.py"),
+            "while self._requests and self._requests[0][0] <= boundary:\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            ip_repo.join("Proj_01/tests/test_sw.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        // Proj_03 Flask web API (generates root app.py)
+        fs::create_dir_all(ip_repo.join("Proj_03/src")).unwrap();
+        fs::create_dir_all(ip_repo.join("Proj_03/tests")).unwrap();
+        fs::write(
+            ip_repo.join("Proj_03/src/app.py"),
+            "def create_app():\n    return None\n",
+        )
+        .unwrap();
+        fs::write(
+            ip_repo.join("Proj_03/src/service.py"),
+            "        if record.is_expired(now):\n            raise LinkExpiredError(f\"Short code '{short_code}' has expired\")\n",
+        )
+        .unwrap();
+        fs::write(
+            ip_repo.join("Proj_03/tests/test_url.py"),
+            "def test_u1():\n    assert True\ndef test_u2():\n    assert True\n",
+        )
+        .unwrap();
+
+        let ip_pkgs =
+            build_illegal_prolly_challenges(&ip_repo, &prepared, "https://example.com/ip").unwrap();
+        assert_eq!(ip_pkgs.len(), 2);
+        assert!(
+            !prepared
+                .join("python-prolly-01-rate-limiter/app.py")
+                .exists()
+        );
+        assert!(
+            prepared
+                .join("python-prolly-03-url-shortener/app.py")
+                .is_file()
+        );
+        let p1_sw = fs::read_to_string(
+            prepared.join("python-prolly-01-rate-limiter/Proj_01/src/strategies/sliding_window.py"),
+        )
+        .unwrap();
+        assert!(p1_sw.contains("< boundary:"));
 
         let _ = fs::remove_dir_all(&root);
     }

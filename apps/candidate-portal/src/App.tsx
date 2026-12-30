@@ -3235,6 +3235,7 @@ export function CandidateShell(_props: CandidateShellProps) {
                 workspaceId={workspaceId}
                 token={token}
                 height={terminalHeight}
+                runtimeLabel={runtime?.architecture_mode || "sandbox"}
                 onClose={() => setTerminalOpen(false)}
               />
             </>

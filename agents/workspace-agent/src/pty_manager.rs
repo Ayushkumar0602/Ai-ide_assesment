@@ -167,7 +167,17 @@ impl PtyManager {
                     "--cpus",
                     &cpu_limit,
                     "-e",
-                    "HOME=/tmp",
+                    "HOME=/workspace",
+                    "-e",
+                    "PWD=/workspace",
+                    "-e",
+                    "NPM_CONFIG_CACHE=/tmp/.npm",
+                    "-e",
+                    "PIP_CACHE_DIR=/tmp/.pip",
+                    "-e",
+                    "PYTHONPYCACHEPREFIX=/tmp/__pycache__",
+                    "-e",
+                    "PYTEST_ADDOPTS=-o cache_dir=/tmp/.pytest_cache",
                     "-e",
                     "TERM=xterm-256color",
                     "-e",
@@ -184,6 +194,8 @@ impl PtyManager {
                     "/workspace",
                     &image_tag,
                     "/bin/sh",
+                    "-lc",
+                    r#"export PS1='\[\033[1;34m\]workspace\[\033[0m\]:\[\033[1;36m\]\w\[\033[0m\] \$ '; if [ -x /bin/bash ]; then exec /bin/bash --norc --noprofile -i; else export PS1='workspace:\w \$ '; exec /bin/sh -i; fi"#,
                 ]);
                 let _ = std::fs::create_dir_all("/tmp/cloud-ide-docker");
                 c.env_clear();
@@ -196,12 +208,21 @@ impl PtyManager {
                 (c, Some(cname))
             }
             PtyShellTarget::HostShell => {
-                let mut c = CommandBuilder::new("/bin/sh");
+                let mut c = if std::path::Path::new("/bin/bash").is_file() {
+                    let mut b = CommandBuilder::new("/bin/bash");
+                    b.args(["--norc", "--noprofile", "-i"]);
+                    b
+                } else {
+                    let mut s = CommandBuilder::new("/bin/sh");
+                    s.arg("-i");
+                    s
+                };
                 c.cwd(&self.workspace_root);
                 c.env_clear();
                 c.env("TERM", "xterm-256color");
                 c.env("PATH", safe_runtime_path());
                 c.env("HOME", &self.workspace_root);
+                c.env("PS1", "workspace:\\w \\$ ");
                 (c, None)
             }
         };

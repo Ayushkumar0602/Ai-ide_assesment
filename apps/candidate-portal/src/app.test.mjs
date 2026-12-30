@@ -56,4 +56,5 @@ test("candidate portal matches HackerRank assessment layout, resizable panes, Mo
   assert.doesNotMatch(combinedUi, /You are not allowed to rate this product without purchasing it/);
   assert.match(termSrc, /@xterm\/xterm/);
   assert.match(termSrc, /terminal\/ws/);
+  assert.match(termSrc, /HOME=\/workspace/);
 });

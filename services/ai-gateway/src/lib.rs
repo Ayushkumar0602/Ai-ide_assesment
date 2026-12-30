@@ -197,6 +197,7 @@ pub fn is_locked_ai_edit_path(path: &str) -> bool {
         return true;
     }
     let lower = path.trim_start_matches("./").to_ascii_lowercase();
+    let base_name = lower.rsplit('/').next().unwrap_or(&lower);
     lower == "readme.md"
         || lower == "ai_assistant_rules.md"
         || lower == ".ws_meta.json"
@@ -212,8 +213,11 @@ pub fn is_locked_ai_edit_path(path: &str) -> bool {
         || lower.starts_with(".git/")
         || lower.starts_with("test/")
         || lower.starts_with("tests/")
+        || lower.contains("/tests/")
         || lower.starts_with("backend/tests/")
         || lower.starts_with("src/test/")
+        || (base_name.starts_with("test_") && base_name.ends_with(".py"))
+        || base_name.ends_with("_test.py")
         || lower.starts_with("db/")
         || lower.ends_with(".test.js")
         || lower.ends_with(".test.mjs")

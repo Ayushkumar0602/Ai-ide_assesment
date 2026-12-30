@@ -2233,6 +2233,11 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
                 format!(
                     "/opt/venv/bin/python backend/manage.py migrate --run-syncdb --noinput >/dev/null 2>&1 || true; exec /opt/venv/bin/python backend/manage.py runserver 0.0.0.0:{app_port} --noreload"
                 )
+            } else if entry.ws_dir.join("app.py").exists() {
+                wait_budget = Duration::from_secs(15);
+                format!(
+                    "export HOST=0.0.0.0 PORT={app_port} FLASK_RUN_PORT={app_port}; exec /opt/venv/bin/python app.py"
+                )
             } else if entry.ws_dir.join("mvnw").exists() || entry.ws_dir.join("pom.xml").exists() {
                 wait_budget = Duration::from_secs(50);
                 format!(
@@ -2426,6 +2431,24 @@ impl InteractiveRuntimePort for LightweightOnDemandRuntime {
             ])
             .env_clear()
             .env("PATH", safe_node_path());
+            c
+        } else if entry.ws_dir.join("app.py").exists() {
+            let req_path = entry.ws_dir.join("requirements.txt");
+            let pytest_bin = ensure_python_pytest(&self.data_root, &req_path)
+                .await
+                .map_err(ApplicationError::Infrastructure)?;
+            let python_bin = pytest_bin
+                .parent()
+                .map(|p| p.join("python"))
+                .unwrap_or_else(|| PathBuf::from("python3"));
+            wait_budget = Duration::from_secs(12);
+            let mut c = Command::new(python_bin);
+            c.args(["app.py"])
+                .env_clear()
+                .env("HOST", "127.0.0.1")
+                .env("PORT", app_port.to_string())
+                .env("FLASK_RUN_PORT", app_port.to_string())
+                .env("PATH", safe_node_path());
             c
         } else if entry.ws_dir.join("mvnw").exists() || entry.ws_dir.join("pom.xml").exists() {
             wait_budget = Duration::from_secs(45);
@@ -3668,6 +3691,7 @@ pub(crate) fn supports_live_preview(ws_dir: &Path) -> bool {
         return false;
     }
     if ws_dir.join("backend/manage.py").exists()
+        || ws_dir.join("app.py").exists()
         || ws_dir.join("server.js").exists()
         || ws_dir.join("src/server.js").exists()
     {
@@ -4659,10 +4683,19 @@ mod tests {
         );
         assert!(is_locked_workspace_file("AI_ASSISTANT_RULES.md"));
         assert!(is_locked_workspace_file("backend/tests/test_returns.py"));
+        assert!(is_locked_workspace_file("Proj_03/tests/test_url.py"));
         assert!(is_locked_workspace_file("src/test/java/AppTest.java"));
         assert!(is_locked_workspace_file("test.sh"));
         assert!(!is_locked_workspace_file("backend/returns/service.py"));
         assert!(abs_data_root(Path::new(".platform-data")).is_absolute());
+
+        let pv_temp = std::env::temp_dir().join(format!("pv-support-{}", Uuid::new_v4()));
+        fs::create_dir_all(&pv_temp).unwrap();
+        fs::write(pv_temp.join("pytest.ini"), "[pytest]\n").unwrap();
+        assert!(!supports_live_preview(&pv_temp));
+        fs::write(pv_temp.join("app.py"), "app = None\n").unwrap();
+        assert!(supports_live_preview(&pv_temp));
+        let _ = fs::remove_dir_all(&pv_temp);
     }
 
     #[tokio::test]

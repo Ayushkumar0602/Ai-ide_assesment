@@ -8,6 +8,7 @@ interface TerminalDrawerProps {
   workspaceId: string;
   token: string;
   height: number;
+  runtimeLabel?: string;
   onStatusChange?: (active: boolean) => void;
   onClose: () => void;
 }
@@ -17,6 +18,7 @@ export function TerminalDrawer({
   workspaceId,
   token,
   height,
+  runtimeLabel,
   onStatusChange,
   onClose,
 }: TerminalDrawerProps) {
@@ -85,7 +87,8 @@ export function TerminalDrawer({
         };
         if (msg.type === "ready") {
           setConnState("connected");
-          setStatusMessage("sh");
+          setStatusMessage("Connected · /workspace");
+          term.focus();
           onStatusChangeRef.current?.(true);
         } else if (msg.type === "output" && msg.data) {
           term.write(msg.data);
@@ -195,7 +198,7 @@ export function TerminalDrawer({
     >
       <div
         style={{
-          height: "28px",
+          height: "30px",
           padding: "0 12px",
           borderBottom: "1px solid var(--border)",
           background: "var(--bg-panel)",
@@ -205,7 +208,7 @@ export function TerminalDrawer({
           fontSize: "11px",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
           <span style={{ fontWeight: 700, color: "#e6edf3", letterSpacing: "0.03em" }}>
             TERMINAL
           </span>
@@ -221,6 +224,25 @@ export function TerminalDrawer({
             }}
           >
             ● {statusMessage}
+          </span>
+          <span
+            style={{
+              fontSize: "10px",
+              color: "#8b949e",
+              background: "rgba(139,148,158,0.12)",
+              border: "1px solid rgba(139,148,158,0.22)",
+              borderRadius: "4px",
+              padding: "1px 6px",
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+            }}
+            title="Sandbox terminal opens at /workspace (HOME=/workspace). Isolated container without external network."
+          >
+            {runtimeLabel ? `${runtimeLabel} · ` : ""}HOME=/workspace
+          </span>
+          <span className="hide-sm" style={{ fontSize: "10px", color: "#6e7681" }}>
+            Ctrl+C cancel · Ctrl+L clear
           </span>
           {(connState === "closed" || connState === "error") && (
             <button
@@ -246,25 +268,48 @@ export function TerminalDrawer({
             </button>
           )}
         </div>
-        <button
-          type="button"
-          title="Close Terminal"
-          onClick={onClose}
-          style={{
-            background: "transparent",
-            border: "none",
-            color: "#8b949e",
-            cursor: "pointer",
-            fontSize: "15px",
-            lineHeight: 1,
-            padding: "2px 4px",
-          }}
-        >
-          ×
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <button
+            type="button"
+            title="Clear terminal screen"
+            onClick={() => {
+              termRef.current?.clear();
+              termRef.current?.focus();
+            }}
+            style={{
+              background: "transparent",
+              border: "1px solid rgba(139,148,158,0.25)",
+              color: "#8b949e",
+              borderRadius: "4px",
+              cursor: "pointer",
+              fontSize: "10px",
+              lineHeight: 1.4,
+              padding: "1px 6px",
+            }}
+          >
+            Clear
+          </button>
+          <button
+            type="button"
+            title="Close Terminal"
+            onClick={onClose}
+            style={{
+              background: "transparent",
+              border: "none",
+              color: "#8b949e",
+              cursor: "pointer",
+              fontSize: "15px",
+              lineHeight: 1,
+              padding: "2px 4px",
+            }}
+          >
+            ×
+          </button>
+        </div>
       </div>
       <div
         ref={containerRef}
+        onClick={() => termRef.current?.focus()}
         style={{ flex: 1, minHeight: 0, padding: "6px 10px", overflow: "hidden" }}
       />
     </div>
