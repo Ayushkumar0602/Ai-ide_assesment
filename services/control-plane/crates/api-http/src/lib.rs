@@ -22,7 +22,7 @@ use control_plane_application::{
 };
 use control_plane_domain::{
     Assessment, AssessmentLifecycleState, AssessmentVersion, CandidateSession, DomainError,
-    ServiceHealthState, WorkspaceMetadata,
+    InviteStatus, ServiceHealthState, WorkspaceMetadata,
 };
 use control_plane_ports::{
     AiAuditLogRecord, CandidateInvite, IdempotentResult, InviteMonitoringRepository,
@@ -274,6 +274,8 @@ pub struct AiQuestionResponse {
     pub answer: String,
     pub model: String,
     pub total_tokens: u32,
+    #[serde(default)]
+    pub usage_reported: bool,
     pub excluded_hidden_paths: Vec<String>,
     #[serde(default)]
     pub mode: String,
@@ -305,6 +307,9 @@ pub trait WorkspacePtySession: Send + Sync {
     async fn write_input(&self, bytes: &[u8]) -> Result<(), ApplicationError>;
     async fn resize(&self, rows: u16, cols: u16) -> Result<(), ApplicationError>;
     async fn poll_output(&self, cursor: u64) -> Result<(u64, Vec<u8>), ApplicationError>;
+    fn output_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
     async fn close(&self) -> Result<(), ApplicationError>;
 }
 
@@ -1688,9 +1693,22 @@ pub async fn sweep_expired_invites(state: &ApiState) {
     else {
         return;
     };
-    for inv in expired {
-        let _ = auto_finalize_expired_invite(state, &inv).await;
+    if expired.is_empty() {
+        return;
     }
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut join_set = tokio::task::JoinSet::new();
+    for inv in expired {
+        let st = state.clone();
+        let permit_sem = Arc::clone(&sem);
+        join_set.spawn(async move {
+            let Ok(_permit) = permit_sem.acquire_owned().await else {
+                return;
+            };
+            let _ = auto_finalize_expired_invite(&st, &inv).await;
+        });
+    }
+    while join_set.join_next().await.is_some() {}
 }
 
 async fn enforce_workspace_policy(
@@ -1708,7 +1726,7 @@ async fn enforce_workspace_policy(
         Err(e) => return Err(map_app_error(e.into(), req_id)),
     };
 
-    if invite.status == "SUBMITTED" {
+    if invite.status == InviteStatus::Submitted {
         let conclusion = build_conclusion_summary(inv_repo.as_ref(), &invite, None).await;
         return Err(error_response_with_details(
             StatusCode::FORBIDDEN,
@@ -1720,7 +1738,7 @@ async fn enforce_workspace_policy(
         ));
     }
 
-    if invite.status == "LOCKED" && action != WorkspaceAction::Finalize {
+    if invite.status == InviteStatus::Locked && action != WorkspaceAction::Finalize {
         let conclusion = build_conclusion_summary(inv_repo.as_ref(), &invite, None).await;
         return Err(error_response_with_details(
             StatusCode::FORBIDDEN,
@@ -2102,12 +2120,40 @@ async fn handle_terminal_socket(state: ApiState, workspace_id: Uuid, mut socket:
         .await;
 
     let mut cursor = 0u64;
-    let mut poll_tick = tokio::time::interval(Duration::from_millis(25));
+    let pty_notify = pty.output_notify();
+    let mut fallback_tick = tokio::time::interval(Duration::from_millis(250));
     let mut policy_tick = tokio::time::interval(Duration::from_secs(5));
     let idle_deadline = tokio::time::sleep(Duration::from_secs(1800));
     tokio::pin!(idle_deadline);
 
+    // Flush any bytes buffered during PTY startup before awaiting notifications.
+    if let Ok((next_cursor, bytes)) = pty.poll_output(cursor).await
+        && !bytes.is_empty()
+    {
+        cursor = next_cursor;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if socket
+            .send(Message::Text(
+                serde_json::json!({ "type": "output", "data": text })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .is_err()
+        {
+            let _ = pty.close().await;
+            return;
+        }
+    }
+
     loop {
+        let wait_output = async {
+            if let Some(ref notify) = pty_notify {
+                notify.notified().await;
+            } else {
+                fallback_tick.tick().await;
+            }
+        };
         tokio::select! {
             _ = &mut idle_deadline => {
                 let _ = socket.send(Message::Text(
@@ -2133,7 +2179,7 @@ async fn handle_terminal_socket(state: ApiState, workspace_id: Uuid, mut socket:
                     break;
                 }
             }
-            _ = poll_tick.tick() => {
+            _ = wait_output => {
                 match pty.poll_output(cursor).await {
                     Ok((next_cursor, bytes)) if !bytes.is_empty() => {
                         cursor = next_cursor;
@@ -2860,7 +2906,7 @@ async fn create_invite(
         } else {
             body.candidate_name.trim().to_string()
         },
-        status: "INVITED".to_string(),
+        status: InviteStatus::Invited,
         session_id: None,
         workspace_id: None,
         monitoring_policy: body.monitoring_policy.unwrap_or_default(),
@@ -3412,7 +3458,7 @@ async fn get_candidate_conclusion(
             &req_id,
         );
     }
-    if inv.status != "SUBMITTED" && inv.status != "LOCKED" {
+    if inv.status != InviteStatus::Submitted && inv.status != InviteStatus::Locked {
         return error_response(
             StatusCode::CONFLICT,
             "ASSESSMENT_NOT_FINISHED",
@@ -3481,7 +3527,7 @@ async fn candidate_login(
         );
     }
 
-    if invite.status == "LOCKED" {
+    if invite.status == InviteStatus::Locked {
         let conclusion = build_conclusion_summary(inv_repo.as_ref(), &invite, None).await;
         return error_response_with_details(
             StatusCode::FORBIDDEN,
@@ -3493,7 +3539,7 @@ async fn candidate_login(
         );
     }
 
-    if invite.status == "SUBMITTED" {
+    if invite.status == InviteStatus::Submitted {
         let conclusion = build_conclusion_summary(inv_repo.as_ref(), &invite, None).await;
         return error_response_with_details(
             StatusCode::FORBIDDEN,
@@ -4154,7 +4200,7 @@ async fn bootstrap_demo(
             candidate_id: cand_id,
             candidate_email: inv_email.clone(),
             candidate_name: inv_name,
-            status: "STARTED".to_string(),
+            status: InviteStatus::Started,
             session_id: Some(sess.session_id),
             workspace_id: Some(ws.workspace_id),
             monitoring_policy: demo_req.monitoring_policy.unwrap_or_default(),
@@ -4802,7 +4848,7 @@ mod tests {
         ) -> Result<CandidateInvite, PortError> {
             let mut map = self.invites.lock().unwrap();
             let inv = map.get_mut(&invite_id).unwrap();
-            inv.status = "STARTED".to_string();
+            inv.status = InviteStatus::Started;
             inv.started_at = Some(now);
             Ok(inv.clone())
         }
@@ -4838,10 +4884,26 @@ mod tests {
             let mut map = self.invites.lock().unwrap();
             for inv in map.values_mut() {
                 if inv.workspace_id == Some(workspace_id) {
-                    inv.status = "SUBMITTED".to_string();
+                    inv.status = InviteStatus::Submitted;
                     inv.submission_score = Some(score.to_string());
                     inv.submitted_at = Some(now);
                 }
+            }
+            Ok(())
+        }
+        async fn mark_invite_submitted_by_id(
+            &self,
+            invite_id: Uuid,
+            score: &str,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), PortError> {
+            let mut map = self.invites.lock().unwrap();
+            if let Some(inv) = map.get_mut(&invite_id)
+                && inv.status != InviteStatus::Submitted
+            {
+                inv.status = InviteStatus::Submitted;
+                inv.submission_score = Some(score.to_string());
+                inv.submitted_at = Some(now);
             }
             Ok(())
         }
@@ -4885,7 +4947,7 @@ mod tests {
         ) -> Result<CandidateInvite, PortError> {
             let mut map = self.invites.lock().unwrap();
             let inv = map.get_mut(&invite_id).unwrap();
-            inv.status = "LOCKED".to_string();
+            inv.status = InviteStatus::Locked;
             Ok(inv.clone())
         }
         async fn delete_assessment(
@@ -4926,7 +4988,7 @@ mod tests {
             Ok(map
                 .values()
                 .filter(|inv| {
-                    inv.status == "STARTED"
+                    inv.status == InviteStatus::Started
                         && inv.monitoring_policy.enforce_timer_expiry
                         && inv.started_at.is_some_and(|st| {
                             st + chrono::Duration::minutes(i64::from(inv.duration_minutes)) <= now
@@ -4961,7 +5023,7 @@ mod tests {
                 candidate_id: cand_id,
                 candidate_email: "cand@example.com".to_string(),
                 candidate_name: "Cand".to_string(),
-                status: "STARTED".to_string(),
+                status: InviteStatus::Started,
                 session_id: Some(SessionId::new_v4()),
                 workspace_id: Some(ws_id),
                 monitoring_policy: MonitoringPolicy {
@@ -5147,7 +5209,7 @@ mod tests {
                 candidate_id: cand_id,
                 candidate_email: "done@example.com".to_string(),
                 candidate_name: "Done Candidate".to_string(),
-                status: "SUBMITTED".to_string(),
+                status: InviteStatus::Submitted,
                 session_id: Some(SessionId::new_v4()),
                 workspace_id: Some(ws_id),
                 monitoring_policy: policy,
@@ -5252,7 +5314,7 @@ mod tests {
                 candidate_id: cand_id,
                 candidate_email: "expired@example.com".to_string(),
                 candidate_name: "Expired Candidate".to_string(),
-                status: "STARTED".to_string(),
+                status: InviteStatus::Started,
                 session_id: Some(SessionId::new_v4()),
                 workspace_id: Some(ws_id),
                 monitoring_policy: MonitoringPolicy {
@@ -5304,7 +5366,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stored.status, "SUBMITTED");
+        assert_eq!(stored.status, InviteStatus::Submitted);
 
         // 2. Subsequent workspace policy checks are also denied with ASSESSMENT_SUBMITTED.
         let access_err =

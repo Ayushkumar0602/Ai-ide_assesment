@@ -2,6 +2,9 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::Utc;
+use platform_security::is_prod_runtime;
+use platform_telemetry::CircuitBreaker;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -25,6 +28,7 @@ pub struct HttpControlPlaneAdapter {
     org_id: Uuid,
     recruiter_access_key: String,
     cached_recruiter_token: Arc<Mutex<Option<String>>>,
+    breaker: CircuitBreaker,
 }
 
 impl HttpControlPlaneAdapter {
@@ -40,7 +44,15 @@ impl HttpControlPlaneAdapter {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "recruiter-dev-key".to_string());
+        if is_prod_runtime()
+            && (recruiter_access_key == "recruiter-dev-key" || recruiter_access_key.len() < 16)
+        {
+            tracing::error!(
+                "RECRUITER_ACCESS_KEY is missing or using dev default in production runtime"
+            );
+        }
         let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -51,6 +63,7 @@ impl HttpControlPlaneAdapter {
             org_id: DEFAULT_PRACTICE_ORG_ID,
             recruiter_access_key,
             cached_recruiter_token: Arc::new(Mutex::new(None)),
+            breaker: CircuitBreaker::new(5, chrono::Duration::seconds(20)),
         }
     }
 
@@ -108,32 +121,52 @@ impl HttpControlPlaneAdapter {
         Ok(body.bearer_token)
     }
 
+    fn check_breaker(&self) -> Result<(), PracticeServiceError> {
+        if !self.breaker.allow_request(Utc::now()) {
+            return Err(PracticeServiceError::Upstream(
+                "control-plane circuit breaker open after repeated upstream failures".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn post_json_with_recruiter<B: serde::Serialize, T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         payload: &B,
     ) -> Result<T, PracticeServiceError> {
+        self.check_breaker()?;
         let mut token = self.recruiter_token().await?;
         let url = format!("{}{}", self.base_url, path);
+        let req_id = Uuid::now_v7().to_string();
+        let idem_key = Uuid::now_v7().to_string();
 
         let resp = self
             .client
             .post(&url)
             .bearer_auth(&token)
+            .header("x-request-id", &req_id)
+            .header("idempotency-key", &idem_key)
             .json(payload)
             .send()
             .await
-            .map_err(|e| PracticeServiceError::Upstream(format!("POST {path} error: {e}")))?;
+            .map_err(|e| {
+                self.breaker.record_failure(Utc::now());
+                PracticeServiceError::Upstream(format!("POST {path} error: {e}"))
+            })?;
 
         let resp = if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             token = self.refresh_recruiter_token(Some(&token)).await?;
             self.client
                 .post(&url)
                 .bearer_auth(&token)
+                .header("x-request-id", &req_id)
+                .header("idempotency-key", &idem_key)
                 .json(payload)
                 .send()
                 .await
                 .map_err(|e| {
+                    self.breaker.record_failure(Utc::now());
                     PracticeServiceError::Upstream(format!("POST {path} retry error: {e}"))
                 })?
         } else {
@@ -142,12 +175,16 @@ impl HttpControlPlaneAdapter {
 
         if !resp.status().is_success() {
             let status = resp.status();
+            if status.is_server_error() {
+                self.breaker.record_failure(Utc::now());
+            }
             let txt = resp.text().await.unwrap_or_default();
             return Err(PracticeServiceError::Upstream(format!(
                 "POST {path} returned {status}: {txt}"
             )));
         }
 
+        self.breaker.record_success();
         resp.json::<T>()
             .await
             .map_err(|e| PracticeServiceError::Upstream(format!("POST {path} json error: {e}")))
@@ -333,12 +370,15 @@ impl AssessmentIdeEnginePort for HttpControlPlaneAdapter {
             )
         })?;
 
+        let start_idem = Uuid::now_v7().to_string();
         let start_resp = self
             .client
             .post(format!(
                 "{}/v1/candidate/invites/{}/start",
                 self.base_url, invite.invite_id
             ))
+            .header("idempotency-key", &start_idem)
+            .header("x-request-id", Uuid::now_v7().to_string())
             .bearer_auth(&login.bearer_token)
             .send()
             .await
@@ -366,37 +406,76 @@ impl AssessmentIdeEnginePort for HttpControlPlaneAdapter {
         &self,
         invite_id: Uuid,
     ) -> Result<UpstreamDossierSnapshot, PracticeServiceError> {
+        self.check_breaker()?;
         let mut token = self.recruiter_token().await?;
         let url = format!("{}/v1/invites/{}/dossier", self.base_url, invite_id);
-        let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|e| PracticeServiceError::Upstream(format!("GET dossier error: {e}")))?;
+        let backoff_ms = [120u64, 320u64];
+        let mut last_err = String::from("GET dossier failed");
 
-        let resp = if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            token = self.refresh_recruiter_token(Some(&token)).await?;
-            self.client
+        let mut resp_ok = None;
+        for attempt in 0..=backoff_ms.len() {
+            let req_id = Uuid::now_v7().to_string();
+            let attempt_res = self
+                .client
                 .get(&url)
                 .bearer_auth(&token)
+                .header("x-request-id", &req_id)
                 .send()
-                .await
-                .map_err(|e| {
-                    PracticeServiceError::Upstream(format!("GET dossier retry error: {e}"))
-                })?
-        } else {
-            resp
-        };
+                .await;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(PracticeServiceError::Upstream(format!(
-                "GET dossier returned {status}: {txt}"
-            )));
+            match attempt_res {
+                Ok(mut resp) => {
+                    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                        token = self.refresh_recruiter_token(Some(&token)).await?;
+                        resp = self
+                            .client
+                            .get(&url)
+                            .bearer_auth(&token)
+                            .header("x-request-id", &req_id)
+                            .send()
+                            .await
+                            .map_err(|e| {
+                                self.breaker.record_failure(Utc::now());
+                                PracticeServiceError::Upstream(format!(
+                                    "GET dossier retry error: {e}"
+                                ))
+                            })?;
+                    }
+                    if resp.status().is_success() {
+                        self.breaker.record_success();
+                        resp_ok = Some(resp);
+                        break;
+                    }
+                    let status = resp.status();
+                    let code = status.as_u16();
+                    let txt = resp.text().await.unwrap_or_default();
+                    last_err = format!("GET dossier returned {status}: {txt}");
+                    let retryable = code == 429 || status.is_server_error();
+                    if retryable && attempt < backoff_ms.len() {
+                        let jitter = (u64::from(invite_id.as_bytes()[0]) % 47) + 13;
+                        tokio::time::sleep(Duration::from_millis(backoff_ms[attempt] + jitter))
+                            .await;
+                        continue;
+                    }
+                    if status.is_server_error() {
+                        self.breaker.record_failure(Utc::now());
+                    }
+                    return Err(PracticeServiceError::Upstream(last_err));
+                }
+                Err(err) => {
+                    last_err = format!("GET dossier error: {err}");
+                    if attempt < backoff_ms.len() {
+                        let jitter = (u64::from(invite_id.as_bytes()[0]) % 47) + 13;
+                        tokio::time::sleep(Duration::from_millis(backoff_ms[attempt] + jitter))
+                            .await;
+                        continue;
+                    }
+                    self.breaker.record_failure(Utc::now());
+                    return Err(PracticeServiceError::Upstream(last_err));
+                }
+            }
         }
+        let resp = resp_ok.ok_or(PracticeServiceError::Upstream(last_err))?;
 
         let val: serde_json::Value = resp
             .json()

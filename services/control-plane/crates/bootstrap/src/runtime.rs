@@ -475,6 +475,48 @@ impl WorkspaceToolExecutor for RuntimeWorkspaceTools {
         let _ = self.entry.agent.files.sync_from_disk();
         Ok(format!("Deleted {clean}"))
     }
+
+    async fn syntax_check(&self, relative_path: &str) -> Option<Result<(), String>> {
+        let (clean, full) = resolve_safe_workspace_path(&self.entry.ws_dir, relative_path).ok()?;
+        let lower = clean.to_ascii_lowercase();
+        if lower.ends_with(".json") {
+            let content = fs::read_to_string(&full).ok()?;
+            return Some(
+                serde_json::from_str::<serde_json::Value>(&content)
+                    .map(|_| ())
+                    .map_err(|e| format!("invalid JSON syntax in {clean}: {e}")),
+            );
+        }
+        if !self.docker_cfg.enabled {
+            return None;
+        }
+        let quoted = format!("'{}'", clean.replace('\'', "'\\''"));
+        let cmd = if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+            format!("node --check {quoted}")
+        } else if lower.ends_with(".py") {
+            format!("python3 -m py_compile {quoted}")
+        } else {
+            return None;
+        };
+        let image_tag = ensure_workspace_image_tag(
+            &self.data_root,
+            &self.entry.ws_dir,
+            &self.docker_cfg,
+            Some(&self.entry.image_tag),
+        )
+        .await
+        .ok()?;
+        match run_docker_ephemeral(&self.docker_cfg, &self.entry.ws_dir, &image_tag, &cmd, 8).await
+        {
+            Ok((0, _, _)) => Some(Ok(())),
+            Ok((_, stdout, stderr)) => {
+                let diag = format!("{stdout}\n{stderr}");
+                let trimmed: String = diag.trim().chars().take(400).collect();
+                Some(Err(trimmed))
+            }
+            Err(_) => None,
+        }
+    }
 }
 
 struct IsolatedHiddenGrader {
@@ -500,63 +542,75 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
             .data_root
             .join("grading")
             .join(submission.submission_id.to_string());
-        fs::create_dir_all(&grading_dir).map_err(|e| e.to_string())?;
-        copy_dir_recursive(&ws_dir, &grading_dir).map_err(|e| e.to_string())?;
-        // Always restore pristine locked files from base-repos before grading so tampered locked tests cannot pass.
-        if let Some(meta_raw) = fs::read_to_string(ws_dir.join(".ws_meta.json")).ok()
-            && let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_raw)
-            && let Some(dig) = meta["repository_digest"].as_str()
-        {
-            let _ = overlay_pristine_locked_files(&self.data_root, dig, &grading_dir);
-        }
-        enforce_locked_os_permissions(&grading_dir);
-
         let suite_dir = self
             .data_root
             .join("hidden-suites")
             .join(sanitize_digest(hidden_suite_digest.as_str()));
 
-        let mut hidden_files = Vec::new();
-        if suite_dir.exists()
-            && let Ok(entries) = fs::read_dir(&suite_dir)
-        {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.symlink_metadata()
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(true)
-                {
-                    continue;
-                }
-                let ext = p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(str::to_ascii_lowercase);
-                if matches!(
-                    ext.as_deref(),
-                    Some("js" | "mjs" | "ts" | "py" | "java" | "cpp" | "cc" | "h" | "hpp" | "sh")
-                ) && let Some(fname) = p.file_name().and_then(|n| n.to_str())
-                {
-                    let dst = if ext.as_deref() == Some("java")
-                        && grading_dir.join("src/test/java").exists()
-                    {
-                        grading_dir.join("src/test/java").join(fname)
-                    } else {
-                        grading_dir.join(fname)
-                    };
-                    fs::copy(&p, &dst).map_err(|e| e.to_string())?;
-                    hidden_files.push(fname.to_string());
-                }
-            }
-        }
-        hidden_files.sort();
-
+        // Acquire container permit BEFORE staging workspace on disk so bursts don't copy N*100MB concurrently.
         let _permit = self
             .sandbox_permits
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| "sandbox concurrency limiter closed".to_string())?;
+
+        let data_root_clone = self.data_root.clone();
+        let ws_dir_clone = ws_dir.clone();
+        let grading_dir_clone = grading_dir.clone();
+        let suite_dir_clone = suite_dir.clone();
+        let hidden_files = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+            fs::create_dir_all(&grading_dir_clone).map_err(|e| e.to_string())?;
+            copy_dir_recursive(&ws_dir_clone, &grading_dir_clone).map_err(|e| e.to_string())?;
+            // Restore pristine locked files from base-repos before grading so tampered locked tests cannot pass.
+            if let Ok(meta_raw) = fs::read_to_string(ws_dir_clone.join(".ws_meta.json"))
+                && let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_raw)
+                && let Some(dig) = meta["repository_digest"].as_str()
+            {
+                let _ = overlay_pristine_locked_files(&data_root_clone, dig, &grading_dir_clone);
+            }
+            enforce_locked_os_permissions(&grading_dir_clone);
+
+            let mut files = Vec::new();
+            if suite_dir_clone.exists()
+                && let Ok(entries) = fs::read_dir(&suite_dir_clone)
+            {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.symlink_metadata()
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    let ext = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase);
+                    if matches!(
+                        ext.as_deref(),
+                        Some(
+                            "js" | "mjs" | "ts" | "py" | "java" | "cpp" | "cc" | "h" | "hpp" | "sh"
+                        )
+                    ) && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                    {
+                        let dst = if ext.as_deref() == Some("java")
+                            && grading_dir_clone.join("src/test/java").exists()
+                        {
+                            grading_dir_clone.join("src/test/java").join(fname)
+                        } else {
+                            grading_dir_clone.join(fname)
+                        };
+                        fs::copy(&p, &dst).map_err(|e| e.to_string())?;
+                        files.push(fname.to_string());
+                    }
+                }
+            }
+            files.sort();
+            Ok(files)
+        })
+        .await
+        .map_err(|e| format!("grading staging panicked: {e}"))??;
 
         let image_tag =
             ensure_workspace_image_tag(&self.data_root, &ws_dir, &self.docker_cfg, None).await?;
@@ -577,6 +631,9 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
         } else if self.docker_cfg.enabled {
             let has_py = hidden_files.iter().any(|f| f.ends_with(".py"));
             let has_java = hidden_files.iter().any(|f| f.ends_with(".java"));
+            let has_cpp = hidden_files
+                .iter()
+                .any(|f| f.ends_with(".cpp") || f.ends_with(".cc"));
             let has_sh = hidden_files.iter().any(|f| f.ends_with(".sh"));
             let shell_cmd = if has_py {
                 let mut cmd =
@@ -595,6 +652,22 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
                 format!("sh {}", shell_escape_single(&script))
             } else if has_java {
                 "mvn -o -Dmaven.repo.local=/opt/m2 test".to_string()
+            } else if has_cpp {
+                if grading_dir.join("test.sh").exists() {
+                    "sh test.sh".to_string()
+                } else if grading_dir.join("CMakeLists.txt").exists() {
+                    "cmake -B /tmp/build && cmake --build /tmp/build && ctest --test-dir /tmp/build --output-on-failure".to_string()
+                } else {
+                    let cpp_list: String = hidden_files
+                        .iter()
+                        .filter(|f| f.ends_with(".cpp") || f.ends_with(".cc"))
+                        .map(|f| shell_escape_single(f))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!(
+                        "g++ -std=c++17 -O2 {cpp_list} -o /tmp/hidden_runner && /tmp/hidden_runner"
+                    )
+                }
             } else {
                 let mut cmd = String::from("node --no-warnings --test");
                 for f in &hidden_files {
@@ -640,18 +713,27 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
         };
 
         let succeeded = exit_code_opt == Some(0);
-        let expected_total = if hidden_files.is_empty() {
-            collect_public_case_items(&grading_dir).len()
-        } else {
-            hidden_files
-                .iter()
-                .filter_map(|f| fs::read_to_string(grading_dir.join(f)).ok())
-                .map(|src| extract_test_names_from_js(&src).len())
-                .sum::<usize>()
-        };
+        let grading_cleanup = grading_dir.clone();
+        let has_hidden_files = !hidden_files.is_empty();
+        let expected_total = tokio::task::spawn_blocking(move || {
+            let count = if hidden_files.is_empty() {
+                collect_public_case_items(&grading_cleanup).len()
+            } else {
+                hidden_files
+                    .iter()
+                    .filter_map(|f| fs::read_to_string(grading_cleanup.join(f)).ok())
+                    .map(|src| extract_test_names_from_js(&src).len())
+                    .sum::<usize>()
+            };
+            restore_writable_permissions(&grading_cleanup);
+            let _ = fs::remove_dir_all(&grading_cleanup);
+            count
+        })
+        .await
+        .unwrap_or(0);
 
         let (passed, total) = parse_multi_stack_test_counts(&combined, expected_total, succeeded);
-        let summary = if hidden_files.is_empty() {
+        let summary = if !has_hidden_files {
             if succeeded {
                 format!(
                     "All {passed}/{total} public grading checks passed (no separate hidden tests configured)."
@@ -668,9 +750,6 @@ impl HiddenGraderSandbox for IsolatedHiddenGrader {
                 "{passed}/{total} grading checks passed (exit {exit_code_opt:?}). Review failing checks and invariants."
             )
         };
-
-        restore_writable_permissions(&grading_dir);
-        let _ = fs::remove_dir_all(&grading_dir);
 
         Ok(EvaluationRun {
             submission_id: submission.submission_id,
@@ -770,6 +849,10 @@ impl WorkspacePtySession for WorkspaceEntryPtySession {
             .read_since(self.pty_id, cursor)
             .map_err(|e| ApplicationError::Infrastructure(e.to_string()))?;
         Ok((slice.next_cursor, slice.data))
+    }
+
+    fn output_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.entry.agent.ptys.output_notify(self.pty_id)
     }
 
     async fn close(&self) -> Result<(), ApplicationError> {
@@ -1207,7 +1290,7 @@ impl LightweightOnDemandRuntime {
     ) -> Result<(), ApplicationError> {
         let url = format!("http://127.0.0.1:{port}/");
         let attempts = (max_wait.as_millis() / 200).max(1);
-        for _ in 0..attempts {
+        for attempt_idx in 0..attempts {
             if http
                 .get(&url)
                 .timeout(Duration::from_millis(450))
@@ -1217,32 +1300,34 @@ impl LightweightOnDemandRuntime {
             {
                 return Ok(());
             }
-            let running = Command::new(docker_bin)
-                .args(["inspect", "--format", "{{.State.Running}}", container_name])
-                .output()
-                .await
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
-                .unwrap_or(false);
-            if !running {
-                let logs_out = Command::new(docker_bin)
-                    .args(["logs", "--tail", "40", container_name])
+            if attempt_idx % 5 == 4 {
+                let running = Command::new(docker_bin)
+                    .args(["inspect", "--format", "{{.State.Running}}", container_name])
                     .output()
                     .await
                     .ok()
-                    .map(|o| {
-                        format!(
-                            "{}{}",
-                            String::from_utf8_lossy(&o.stdout),
-                            String::from_utf8_lossy(&o.stderr)
-                        )
-                    })
-                    .unwrap_or_default();
-                return Err(ApplicationError::Infrastructure(format!(
-                    "preview container exited unexpectedly:\n{}",
-                    logs_out.trim()
-                )));
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+                    .unwrap_or(false);
+                if !running {
+                    let logs_out = Command::new(docker_bin)
+                        .args(["logs", "--tail", "40", container_name])
+                        .output()
+                        .await
+                        .ok()
+                        .map(|o| {
+                            format!(
+                                "{}{}",
+                                String::from_utf8_lossy(&o.stdout),
+                                String::from_utf8_lossy(&o.stderr)
+                            )
+                        })
+                        .unwrap_or_default();
+                    return Err(ApplicationError::Infrastructure(format!(
+                        "preview container exited unexpectedly:\n{}",
+                        logs_out.trim()
+                    )));
+                }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -1453,7 +1538,7 @@ impl LightweightOnDemandRuntime {
         };
 
         let (gw_tx, forwarder) = if let Some(dto_tx) = stream_tx {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AiStreamEvent>();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<AiStreamEvent>(64);
             let jh = tokio::spawn(async move {
                 while let Some(ev) = rx.recv().await {
                     let mapped = match ev {
@@ -1638,6 +1723,7 @@ impl LightweightOnDemandRuntime {
             answer: res.answer,
             model: res.model,
             total_tokens: res.prompt_tokens + res.completion_tokens,
+            usage_reported: res.usage_reported,
             excluded_hidden_paths: res.excluded_hidden_paths,
             mode: mode_label.to_string(),
             proposed_edits: applied_edits,
@@ -3941,6 +4027,19 @@ fn list_relative_files(root: &Path) -> Vec<String> {
     out
 }
 
+fn should_skip_workspace_artifact(name_str: &str) -> bool {
+    name_str == "node_modules"
+        || name_str == ".git"
+        || name_str == "__pycache__"
+        || name_str == ".pytest_cache"
+        || name_str == "target"
+        || name_str.starts_with(".tmp-")
+        || name_str == ".ws_meta.json"
+        || name_str == ".preview.log"
+        || name_str == ".DS_Store"
+        || is_binary_runtime_artifact(name_str)
+}
+
 fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -3952,17 +4051,7 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str == "node_modules"
-            || name_str == ".git"
-            || name_str == "__pycache__"
-            || name_str == ".pytest_cache"
-            || name_str == "target"
-            || name_str.starts_with(".tmp-")
-            || name_str == ".ws_meta.json"
-            || name_str == ".preview.log"
-            || name_str == ".DS_Store"
-            || is_binary_runtime_artifact(&name_str)
-        {
+        if should_skip_workspace_artifact(&name_str) {
             continue;
         }
         if path.is_dir() {
@@ -4036,11 +4125,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str == "node_modules"
-            || name_str == ".git"
-            || name_str == ".ws_meta.json"
-            || name_str == ".preview.log"
-        {
+        if should_skip_workspace_artifact(&name_str) {
             continue;
         }
         let target = dst.join(&name);

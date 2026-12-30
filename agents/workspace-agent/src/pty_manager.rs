@@ -8,6 +8,7 @@ use std::{
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -45,6 +46,7 @@ struct PtySession {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     container_name: Option<String>,
     ring: Arc<Mutex<(VecDeque<u8>, u64)>>,
+    notify: Arc<Notify>,
     _reader_thread: std::thread::JoinHandle<()>,
 }
 
@@ -220,6 +222,8 @@ impl PtyManager {
 
         let ring = Arc::new(Mutex::new((VecDeque::new(), 0u64)));
         let ring_clone = ring.clone();
+        let notify = Arc::new(Notify::new());
+        let notify_clone = notify.clone();
         let cap = self.ring_capacity_bytes;
 
         let reader_thread = std::thread::spawn(move || {
@@ -238,7 +242,9 @@ impl PtyManager {
                         *total_seq = total_seq.saturating_add(1);
                     }
                 }
+                notify_clone.notify_waiters();
             }
+            notify_clone.notify_waiters();
         });
 
         guard.insert(
@@ -249,10 +255,19 @@ impl PtyManager {
                 child,
                 container_name,
                 ring,
+                notify,
                 _reader_thread: reader_thread,
             },
         );
         Ok(id)
+    }
+
+    #[must_use]
+    pub fn output_notify(&self, pty_id: Uuid) -> Option<Arc<Notify>> {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&pty_id).map(|s| s.notify.clone()))
     }
 
     pub fn write_input(&self, pty_id: Uuid, bytes: &[u8]) -> Result<(), PtyError> {

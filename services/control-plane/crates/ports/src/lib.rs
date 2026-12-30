@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use control_plane_domain::{
-    Assessment, AssessmentVersion, CandidateSession, DomainError, WorkspaceMetadata,
+pub use control_plane_domain::{
+    Assessment, AssessmentVersion, CandidateSession, DomainError, InviteStatus, WorkspaceMetadata,
 };
 use platform_types::{
     AssessmentId, AssessmentVersionId, CandidateId, IdempotencyKey, OrganizationId, SessionId,
@@ -236,7 +236,7 @@ pub struct CandidateInvite {
     pub candidate_id: CandidateId,
     pub candidate_email: String,
     pub candidate_name: String,
-    pub status: String,
+    pub status: InviteStatus,
     pub session_id: Option<SessionId>,
     pub workspace_id: Option<WorkspaceId>,
     pub monitoring_policy: MonitoringPolicy,
@@ -350,10 +350,7 @@ pub trait InviteMonitoringRepository: Send + Sync {
         invite_id: Uuid,
         score: &str,
         now: DateTime<Utc>,
-    ) -> Result<(), PortError> {
-        let _ = (invite_id, score, now);
-        Ok(())
-    }
+    ) -> Result<(), PortError>;
     async fn list_monitoring_events(
         &self,
         invite_id: Uuid,

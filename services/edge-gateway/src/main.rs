@@ -4,7 +4,7 @@ use edge_gateway::{GatewayState, PreviewRouteRegistry, build_preview_router};
 use platform_config::TelemetryConfig;
 use platform_security::{SignedTokenCodec, is_prod_runtime};
 use platform_telemetry::init_tracing;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, signal};
 use tracing::{error, info};
 
 #[tokio::main]
@@ -88,9 +88,34 @@ async fn main() -> ExitCode {
     };
 
     info!(bind_addr = %bind_addr, "edge-gateway listening (HTTP + WebSocket IDE & Preview proxy)");
-    if let Err(e) = axum::serve(listener, app).await {
+    if let Err(e) = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+    {
         error!(error = %e, "edge-gateway failed");
         return ExitCode::FAILURE;
     }
+    info!("edge-gateway shut down cleanly");
     ExitCode::SUCCESS
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
 }

@@ -31,6 +31,7 @@ import {
 import { TerminalDrawer } from "./TerminalDrawer";
 import { MarkdownProse } from "./MarkdownProse";
 import { AiAssistantPane } from "./AiAssistantPane";
+import { AssessmentTimerBadge } from "./AssessmentTimerBadge";
 
 // Bundle Monaco workers locally (no external CDN requests).
 (
@@ -351,16 +352,6 @@ function resolveAiMode(policy: MonitoringPolicy): "disabled" | "read_only" | "wr
   return "read_only";
 }
 
-function computeRemainingSeconds(inv: CandidateInvite | null): number {
-  if (!inv) return 3600;
-  const total = Math.max(1, inv.duration_minutes || 60) * 60;
-  if (!inv.started_at) return total;
-  const startedMs = new Date(inv.started_at).getTime();
-  if (Number.isNaN(startedMs)) return total;
-  const elapsed = Math.floor((Date.now() - startedMs) / 1000);
-  return Math.max(0, total - Math.max(0, elapsed));
-}
-
 export function CandidateShell(_props: CandidateShellProps) {
   const [stage, setStage] = useState<PortalStage>("login");
   const [inviteCodeInput, setInviteCodeInput] = useState("");
@@ -403,7 +394,6 @@ export function CandidateShell(_props: CandidateShellProps) {
   const [topSearch, setTopSearch] = useState("");
   const [contentSearchQuery, setContentSearchQuery] = useState("");
 
-  const [secondsLeft, setSecondsLeft] = useState(3600);
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -545,21 +535,6 @@ export function CandidateShell(_props: CandidateShellProps) {
       setSelectedAiModel(policy.ai_model.trim());
     }
   }, [policy.ai_model]);
-
-  useEffect(() => {
-    if (stage !== "ide") return;
-    if (invite?.started_at) {
-      setSecondsLeft(computeRemainingSeconds(invite));
-      const timer = setInterval(() => {
-        setSecondsLeft(computeRemainingSeconds(invite));
-      }, 1000);
-      return () => clearInterval(timer);
-    }
-    const timer = setInterval(() => {
-      setSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [stage, invite]);
 
   // Monitoring & Proctoring Hooks while test IDE session is active
   const sendMonitoringEvent = useCallback(
@@ -884,7 +859,6 @@ export function CandidateShell(_props: CandidateShellProps) {
           sessionStorage.removeItem("candidate_ws");
         } else if (matchesQuery && parsed.invite.workspace_id) {
           setInvite(parsed.invite);
-          setSecondsLeft(computeRemainingSeconds(parsed.invite));
           setStage(parsed.invite.status === "STARTED" ? "ide" : "lobby");
           void loadWorkspaceData(parsed.invite.workspace_id, parsed.bearer_token).catch(() => {
             sessionStorage.removeItem("candidate_session");
@@ -919,7 +893,6 @@ export function CandidateShell(_props: CandidateShellProps) {
           sessionStorage.removeItem("candidate_conclusion");
           setConclusion(null);
           setInvite(res.invite);
-          setSecondsLeft(computeRemainingSeconds(res.invite));
           sessionStorage.setItem(
             "candidate_session",
             JSON.stringify({ bearer_token: res.bearer_token, invite: res.invite }),
@@ -984,7 +957,6 @@ export function CandidateShell(_props: CandidateShellProps) {
       hasAutoSubmittedRef.current = false;
       setConclusion(null);
       setInvite(res.invite);
-      setSecondsLeft(computeRemainingSeconds(res.invite));
       sessionStorage.setItem(
         "candidate_session",
         JSON.stringify({ bearer_token: res.bearer_token, invite: res.invite }),
@@ -1018,7 +990,6 @@ export function CandidateShell(_props: CandidateShellProps) {
       );
       hasAutoSubmittedRef.current = false;
       setInvite(updated);
-      setSecondsLeft(computeRemainingSeconds(updated));
       sessionStorage.setItem(
         "candidate_session",
         JSON.stringify({ bearer_token: token, invite: updated }),
@@ -1767,15 +1738,14 @@ export function CandidateShell(_props: CandidateShellProps) {
     ],
   );
 
-  useEffect(() => {
+  const handleTimerExpired = useCallback(() => {
     if (stage !== "ide" || !workspaceId || !token) return;
     if (!(policy.enforce_timer_expiry ?? true) || !invite?.started_at) return;
-    if (secondsLeft > 0 || hasAutoSubmittedRef.current) return;
+    if (hasAutoSubmittedRef.current) return;
     void submitFinalAssessment(true);
   }, [
     invite?.started_at,
     policy.enforce_timer_expiry,
-    secondsLeft,
     stage,
     submitFinalAssessment,
     token,
@@ -2572,17 +2542,13 @@ export function CandidateShell(_props: CandidateShellProps) {
             Finish Test
           </button>
 
-          <span
-            style={{
-              fontFamily: '"JetBrains Mono", monospace',
-              fontSize: "12px",
-              color: secondsLeft < 300 ? "#f45d5d" : "#9aa4b2",
-              paddingLeft: "4px",
-            }}
-            title="Time Remaining"
-          >
-            {formatTimer(secondsLeft)}
-          </span>
+          <AssessmentTimerBadge
+            active={stage === "ide"}
+            startedAt={invite?.started_at}
+            durationMinutes={invite?.duration_minutes}
+            enforceExpiry={policy.enforce_timer_expiry ?? true}
+            onExpired={handleTimerExpired}
+          />
         </div>
       </header>
 

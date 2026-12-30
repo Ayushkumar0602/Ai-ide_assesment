@@ -200,6 +200,7 @@ impl GatewayState {
     ) -> Result<Self, String> {
         // Never automatically follow redirects to prevent SSRF redirect chaining to metadata IPs.
         let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()
@@ -361,6 +362,10 @@ pub fn build_preview_router(state: GatewayState) -> Router {
             "/healthz",
             get(|| async { Json(serde_json::json!({"status":"ok","service":"edge-gateway"})) }),
         )
+        .route(
+            "/readyz",
+            get(|| async { Json(serde_json::json!({"status":"ok","service":"edge-gateway"})) }),
+        )
         .route("/internal/ide-routes", post(register_ide_route_handler))
         .route(
             "/internal/preview-routes",
@@ -485,6 +490,25 @@ async fn proxy_ide_path(
     proxy_ide_inner(state, workspace_id, rest, req).await
 }
 
+fn strip_auth_query_params(raw_query: Option<&str>) -> String {
+    let Some(q) = raw_query else {
+        return String::new();
+    };
+    let filtered: Vec<&str> = q
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("");
+            !matches!(key, "token" | "auth")
+        })
+        .collect();
+    if filtered.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", filtered.join("&"))
+    }
+}
+
 async fn proxy_ide_inner(
     state: GatewayState,
     workspace_id: Uuid,
@@ -521,7 +545,7 @@ async fn proxy_ide_inner(
     }
 
     let addr = SocketAddr::new(route.upstream_host, route.internal_port);
-    let query = req.uri().query().map_or(String::new(), |q| format!("?{q}"));
+    let query = strip_auth_query_params(req.uri().query());
     let upstream_path = if rest.is_empty() {
         format!("/{query}")
     } else {
@@ -604,7 +628,7 @@ async fn proxy_inner(state: GatewayState, token: String, rest: String, req: Requ
     }
 
     let addr = SocketAddr::new(route.upstream_host, route.internal_port);
-    let query = req.uri().query().map_or(String::new(), |q| format!("?{q}"));
+    let query = strip_auth_query_params(req.uri().query());
     let upstream_path = if rest.is_empty() {
         format!("/{query}")
     } else {
@@ -1103,6 +1127,24 @@ mod tests {
             true
         ));
         assert!(is_forbidden_upstream_ip("fe80::1".parse().unwrap(), true));
+
+        // Readyz endpoint responds 200 and auth query params are stripped before upstream forwarding.
+        let ready = gw
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+        assert_eq!(
+            strip_auth_query_params(Some("token=secret.jwt&view=logs&auth=bad")),
+            "?view=logs"
+        );
+        assert_eq!(strip_auth_query_params(Some("token=secret")), "");
 
         server_task.abort();
     }

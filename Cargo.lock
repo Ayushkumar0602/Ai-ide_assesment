@@ -22,6 +22,7 @@ name = "ai-gateway"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "chrono",
  "platform-security",
  "platform-types",
@@ -1642,7 +1643,9 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "http",
+ "platform-config",
  "platform-security",
+ "platform-telemetry",
  "reqwest",
  "serde",
  "serde_json",

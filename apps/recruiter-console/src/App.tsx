@@ -228,12 +228,27 @@ export function RecruiterConsole(_props: RecruiterConsoleProps) {
     void loadAiKeys();
   }, []);
 
-  // Poll invites live when viewing Analytics or Candidates dashboard
+  // Poll invites live when viewing Analytics or Candidates dashboard (pauses when tab hidden)
   useEffect(() => {
     if (section !== "analytics" && section !== "candidates") return;
-    void loadInvites();
-    const timer = setInterval(() => void loadInvites(), 5000);
-    return () => clearInterval(timer);
+    if (typeof document === "undefined" || !document.hidden) {
+      void loadInvites();
+    }
+    const timer = setInterval(() => {
+      if (typeof document === "undefined" || !document.hidden) {
+        void loadInvites();
+      }
+    }, 5000);
+    const onVisibility = () => {
+      if (!document.hidden) {
+        void loadInvites();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [section, loadInvites]);
 
   const publishedAssessments = useMemo(

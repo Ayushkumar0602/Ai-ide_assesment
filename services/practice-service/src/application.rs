@@ -233,11 +233,27 @@ impl PracticeService {
         }
     }
 
+    pub async fn readiness_check(&self) -> Result<(), PracticeServiceError> {
+        self.store.readiness_ping().await
+    }
+
     pub async fn list_attempts(
         &self,
         learner_handle: Option<&str>,
     ) -> Result<Vec<PracticeAttempt>, PracticeServiceError> {
-        let mut attempts = self.store.list_attempts(learner_handle).await?;
+        self.list_attempts_paginated(learner_handle, 50, 0).await
+    }
+
+    pub async fn list_attempts_paginated(
+        &self,
+        learner_handle: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<PracticeAttempt>, PracticeServiceError> {
+        let mut attempts = self
+            .store
+            .list_attempts_paginated(learner_handle, limit.clamp(1, 100), offset)
+            .await?;
         let active_targets: Vec<(usize, Uuid)> = attempts
             .iter()
             .enumerate()

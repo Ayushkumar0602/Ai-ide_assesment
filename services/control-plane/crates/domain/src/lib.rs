@@ -346,6 +346,71 @@ impl SessionLifecycleState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum InviteStatus {
+    Invited,
+    LoggedIn,
+    Started,
+    Submitted,
+    Locked,
+    Reset,
+}
+
+impl InviteStatus {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Invited => "INVITED",
+            Self::LoggedIn => "LOGGED_IN",
+            Self::Started => "STARTED",
+            Self::Submitted => "SUBMITTED",
+            Self::Locked => "LOCKED",
+            Self::Reset => "RESET",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "INVITED" => Ok(Self::Invited),
+            "LOGGED_IN" => Ok(Self::LoggedIn),
+            "STARTED" => Ok(Self::Started),
+            "SUBMITTED" => Ok(Self::Submitted),
+            "LOCKED" => Ok(Self::Locked),
+            "RESET" => Ok(Self::Reset),
+            other => Err(DomainError::Validation(format!(
+                "unknown invite status: {other}"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_terminal(&self) -> bool {
+        matches!(self, Self::Submitted | Self::Locked)
+    }
+
+    #[must_use]
+    pub const fn can_transition_to(&self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (
+                Self::Invited | Self::Reset,
+                Self::LoggedIn | Self::Started | Self::Locked
+            ) | (
+                Self::LoggedIn,
+                Self::Started | Self::Submitted | Self::Locked | Self::Reset
+            ) | (Self::Started, Self::Submitted | Self::Locked | Self::Reset)
+                | (Self::Submitted | Self::Locked, Self::Reset)
+        )
+    }
+}
+
+impl std::fmt::Display for InviteStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateSession {
     pub session_id: SessionId,
@@ -762,5 +827,14 @@ mod tests {
         }
         // Workspace disconnect/reconnect did not alter active session state.
         assert_eq!(session.state, SessionLifecycleState::Active);
+
+        assert!(InviteStatus::Invited.can_transition_to(InviteStatus::LoggedIn));
+        assert!(InviteStatus::Started.can_transition_to(InviteStatus::Submitted));
+        assert!(!InviteStatus::Submitted.can_transition_to(InviteStatus::Started));
+        assert!(InviteStatus::Submitted.is_terminal());
+        assert_eq!(
+            InviteStatus::parse("started").unwrap(),
+            InviteStatus::Started
+        );
     }
 }

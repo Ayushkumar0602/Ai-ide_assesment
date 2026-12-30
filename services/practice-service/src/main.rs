@@ -2,8 +2,11 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+use platform_config::TelemetryConfig;
+use platform_security::is_prod_runtime;
+use platform_telemetry::init_tracing;
 use sqlx::postgres::PgPoolOptions;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, signal};
 use tracing::{error, info};
 
 use practice_service::{
@@ -12,16 +15,24 @@ use practice_service::{
         http_ide_engine::HttpControlPlaneAdapter, postgres_store::PostgresPracticeStore,
     },
     application::PracticeService,
-    http::build_router,
+    http::build_router_checked,
 };
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "info,practice_service=debug".to_string()),
-        )
-        .init();
+    let _ = init_tracing(&TelemetryConfig {
+        log_filter: std::env::var("RUST_LOG")
+            .unwrap_or_else(|_| "info,practice_service=debug".to_string()),
+        json_logs: true,
+    });
+
+    if is_prod_runtime() {
+        let key = std::env::var("RECRUITER_ACCESS_KEY").unwrap_or_default();
+        if key.trim().is_empty() || key.trim() == "recruiter-dev-key" {
+            error!("RECRUITER_ACCESS_KEY must be set to a non-default secret in production");
+            std::process::exit(1);
+        }
+    }
 
     let database_url = std::env::var("DATABASE_URL")
         .ok()
@@ -62,7 +73,13 @@ async fn main() {
     let coach = Arc::new(GeminiPostTestCoach::from_env());
 
     let service = Arc::new(PracticeService::new(catalog, ide_engine, store, coach));
-    let app = build_router(service);
+    let app = match build_router_checked(service) {
+        Ok(r) => r,
+        Err(err) => {
+            error!("practice-service configuration error: {err}");
+            std::process::exit(1);
+        }
+    };
 
     let listener = match TcpListener::bind(bind_addr).await {
         Ok(l) => l,
@@ -73,9 +90,34 @@ async fn main() {
     };
     info!("practice-service listening on http://{bind_addr}");
 
-    if let Err(err) = axum::serve(listener, app).await {
+    if let Err(err) = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+    {
         error!("practice-service server error: {err}");
         std::process::exit(1);
+    }
+    info!("practice-service shut down cleanly");
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
     }
 }
 

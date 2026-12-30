@@ -69,31 +69,37 @@ pub async fn clone_github_repo_to_package(
         )));
     }
 
-    let mut cursor = Cursor::new(Vec::new());
-    let mut hidden_tests = Vec::new();
-    let mut file_count = 0usize;
-    let mut total_bytes = 0usize;
-    {
-        let mut zw = ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default();
-        collect_cloned_files(
-            &tmp_dir,
-            &tmp_dir,
-            &mut zw,
-            opts,
-            &mut hidden_tests,
-            &mut file_count,
-            &mut total_bytes,
-        )
-        .map_err(|e| ApplicationError::Infrastructure(format!("packing repo failed: {e}")))?;
-        let _ = zw.finish();
-    }
-    let _ = fs::remove_dir_all(&tmp_dir);
+    tokio::task::spawn_blocking(move || {
+        let mut cursor = Cursor::new(Vec::with_capacity(64 * 1024));
+        let mut hidden_tests = Vec::new();
+        let mut file_count = 0usize;
+        let mut total_bytes = 0usize;
+        let pack_res = {
+            let mut zw = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            let res = collect_cloned_files(
+                &tmp_dir,
+                &tmp_dir,
+                &mut zw,
+                opts,
+                &mut hidden_tests,
+                &mut file_count,
+                &mut total_bytes,
+            );
+            let _ = zw.finish();
+            res
+        };
+        let _ = fs::remove_dir_all(&tmp_dir);
+        pack_res
+            .map_err(|e| ApplicationError::Infrastructure(format!("packing repo failed: {e}")))?;
 
-    Ok(PackagedTemplate {
-        workspace_zip: cursor.into_inner(),
-        hidden_tests,
+        Ok(PackagedTemplate {
+            workspace_zip: cursor.into_inner(),
+            hidden_tests,
+        })
     })
+    .await
+    .map_err(|e| ApplicationError::Infrastructure(format!("repo pack task panicked: {e}")))?
 }
 
 fn collect_cloned_files(

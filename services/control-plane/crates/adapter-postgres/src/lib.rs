@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use control_plane_domain::{
     Assessment, AssessmentLifecycleState, AssessmentVersion, CandidateSession, DomainError,
-    SessionLifecycleState, WorkspaceLifecycleState, WorkspaceMetadata,
+    InviteStatus, SessionLifecycleState, WorkspaceLifecycleState, WorkspaceMetadata,
 };
 use control_plane_ports::{
     AiAuditLogRecord, AssessmentRepository, CandidateInvite, IdempotentResult,
@@ -696,6 +696,8 @@ fn map_invite_row(row: &PgRow) -> Result<CandidateInvite, PortError> {
     let reset_i32: i32 = row.try_get("reset_count").map_err(map_sqlx_err)?;
     let passed_i32: i32 = row.try_get("last_test_passed").map_err(map_sqlx_err)?;
     let total_i32: i32 = row.try_get("last_test_total").map_err(map_sqlx_err)?;
+    let raw_status: String = row.try_get("status").map_err(map_sqlx_err)?;
+    let status = InviteStatus::parse(&raw_status).map_err(PortError::Domain)?;
     let session_uuid: Option<Uuid> = row.try_get("session_id").map_err(map_sqlx_err)?;
     let ws_uuid: Option<Uuid> = row.try_get("workspace_id").map_err(map_sqlx_err)?;
 
@@ -722,7 +724,7 @@ fn map_invite_row(row: &PgRow) -> Result<CandidateInvite, PortError> {
         ),
         candidate_email: row.try_get("candidate_email").map_err(map_sqlx_err)?,
         candidate_name: row.try_get("candidate_name").map_err(map_sqlx_err)?,
-        status: row.try_get("status").map_err(map_sqlx_err)?,
+        status,
         session_id: session_uuid.map(SessionId::from_uuid),
         workspace_id: ws_uuid.map(WorkspaceId::from_uuid),
         monitoring_policy,
@@ -765,7 +767,7 @@ impl InviteMonitoringRepository for PostgresControlPlaneStore {
         .bind(invite.candidate_id.as_uuid())
         .bind(&invite.candidate_email)
         .bind(&invite.candidate_name)
-        .bind(&invite.status)
+        .bind(invite.status.as_str())
         .bind(invite.session_id.map(|s| s.as_uuid()))
         .bind(invite.workspace_id.map(|w| w.as_uuid()))
         .bind(policy_json)
@@ -858,6 +860,7 @@ impl InviteMonitoringRepository for PostgresControlPlaneStore {
             "UPDATE candidate_invites
              SET status = 'STARTED',
                  started_at = COALESCE(started_at, $2),
+                 expires_at = COALESCE(expires_at, $2 + make_interval(mins => duration_minutes)),
                  last_heartbeat_at = $2
              WHERE invite_id = $1
              RETURNING *",
@@ -1077,6 +1080,7 @@ impl InviteMonitoringRepository for PostgresControlPlaneStore {
                  last_test_total = 0,
                  submission_score = NULL,
                  started_at = NULL,
+                 expires_at = NULL,
                  submitted_at = NULL,
                  last_heartbeat_at = $3
              WHERE invite_id = $1 AND organization_id = $2
@@ -1468,10 +1472,10 @@ impl InviteMonitoringRepository for PostgresControlPlaneStore {
         let rows = sqlx::query(
             "SELECT * FROM candidate_invites
              WHERE status NOT IN ('SUBMITTED', 'LOCKED')
-               AND started_at IS NOT NULL
+               AND expires_at IS NOT NULL
+               AND expires_at <= $1
                AND COALESCE((monitoring_policy->>'enforce_timer_expiry')::boolean, true) = true
-               AND (started_at + make_interval(mins => duration_minutes)) <= $1
-             ORDER BY started_at ASC
+             ORDER BY expires_at ASC
              LIMIT 25",
         )
         .bind(now)
@@ -1590,7 +1594,7 @@ mod integration_tests {
             candidate_id: cand,
             candidate_email: "alice@example.com".to_string(),
             candidate_name: "Alice".to_string(),
-            status: "INVITED".to_string(),
+            status: InviteStatus::Invited,
             session_id: None,
             workspace_id: None,
             monitoring_policy: MonitoringPolicy::default(),
@@ -1630,7 +1634,7 @@ mod integration_tests {
             .reset_invite_session(invite_id, org, now)
             .await
             .unwrap();
-        assert_eq!(reset_inv.status, "RESET");
+        assert_eq!(reset_inv.status, InviteStatus::Reset);
         assert_eq!(reset_inv.tab_switch_count, 0);
         assert_eq!(reset_inv.reset_count, 1);
         assert_eq!(prev_ws, Some(ws_id));

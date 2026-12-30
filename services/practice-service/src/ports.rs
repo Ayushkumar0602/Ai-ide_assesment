@@ -114,10 +114,27 @@ pub trait PracticeAttemptStorePort: Send + Sync {
         &self,
         attempt_id: Uuid,
     ) -> Result<Option<PracticeAttempt>, PracticeServiceError>;
+    async fn readiness_ping(&self) -> Result<(), PracticeServiceError> {
+        Ok(())
+    }
     async fn list_attempts(
         &self,
         learner_handle: Option<&str>,
     ) -> Result<Vec<PracticeAttempt>, PracticeServiceError>;
+    async fn list_attempts_paginated(
+        &self,
+        learner_handle: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<PracticeAttempt>, PracticeServiceError> {
+        let mut all = self.list_attempts(learner_handle).await?;
+        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+        let take = usize::try_from(limit).unwrap_or(50);
+        if skip >= all.len() {
+            return Ok(Vec::new());
+        }
+        Ok(all.drain(skip..).take(take).collect())
+    }
     async fn delete_attempt(
         &self,
         attempt_id: Uuid,

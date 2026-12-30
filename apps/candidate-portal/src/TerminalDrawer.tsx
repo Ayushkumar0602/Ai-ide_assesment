@@ -30,10 +30,17 @@ export function TerminalDrawer({
     "connecting",
   );
   const [statusMessage, setStatusMessage] = useState("Starting shell...");
+  const [reconnectTick, setReconnectTick] = useState(0);
+  const attemptRef = useRef(0);
+  const terminalErrorLockedRef = useRef(false);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+
+    let disposed = false;
+    let reconnectTimer: number | null = null;
+    terminalErrorLockedRef.current = false;
 
     const term = new Terminal({
       cursorBlink: true,
@@ -58,6 +65,7 @@ export function TerminalDrawer({
     wsRef.current = ws;
 
     ws.onopen = () => {
+      attemptRef.current = 0;
       ws.send(
         JSON.stringify({
           type: "auth",
@@ -83,8 +91,18 @@ export function TerminalDrawer({
           term.write(msg.data);
         } else if (msg.type === "error") {
           setConnState("error");
-          setStatusMessage(msg.message ?? "Error");
-          term.write(`\r\n\x1b[31m${msg.message ?? "Terminal connection failed"}\x1b[0m\r\n`);
+          const msgTxt = msg.message ?? "Terminal connection failed";
+          setStatusMessage(msgTxt);
+          const lower = msgTxt.toLowerCase();
+          if (
+            lower.includes("locked") ||
+            lower.includes("submitted") ||
+            lower.includes("forbidden") ||
+            lower.includes("disabled")
+          ) {
+            terminalErrorLockedRef.current = true;
+          }
+          term.write(`\r\n\x1b[31m${msgTxt}\x1b[0m\r\n`);
         }
       } catch {
         term.write(String(ev.data));
@@ -99,8 +117,19 @@ export function TerminalDrawer({
 
     ws.onclose = () => {
       setConnState("closed");
-      setStatusMessage("Closed");
       onStatusChangeRef.current?.(false);
+      if (!disposed && !terminalErrorLockedRef.current && attemptRef.current < 5) {
+        const delayMs = Math.min(8000, 1000 * 2 ** attemptRef.current);
+        attemptRef.current += 1;
+        setStatusMessage(`Reconnecting in ${Math.round(delayMs / 1000)}s...`);
+        reconnectTimer = window.setTimeout(() => {
+          if (!disposed) {
+            setReconnectTick((n) => n + 1);
+          }
+        }, delayMs);
+      } else {
+        setStatusMessage("Closed");
+      }
     };
 
     const dataSub = term.onData((data) => {
@@ -128,6 +157,8 @@ export function TerminalDrawer({
     resizeObserver.observe(el);
 
     return () => {
+      disposed = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       resizeObserver.disconnect();
       dataSub.dispose();
       onStatusChangeRef.current?.(false);
@@ -136,7 +167,7 @@ export function TerminalDrawer({
       }
       term.dispose();
     };
-  }, [apiBase, workspaceId, token]);
+  }, [apiBase, workspaceId, token, reconnectTick]);
 
   useEffect(() => {
     try {
@@ -191,6 +222,29 @@ export function TerminalDrawer({
           >
             ● {statusMessage}
           </span>
+          {(connState === "closed" || connState === "error") && (
+            <button
+              type="button"
+              onClick={() => {
+                attemptRef.current = 0;
+                terminalErrorLockedRef.current = false;
+                setConnState("connecting");
+                setStatusMessage("Reconnecting...");
+                setReconnectTick((n) => n + 1);
+              }}
+              style={{
+                background: "rgba(79,156,249,0.14)",
+                border: "1px solid rgba(79,156,249,0.4)",
+                color: "#7bb8ff",
+                borderRadius: "4px",
+                padding: "1px 6px",
+                fontSize: "10px",
+                cursor: "pointer",
+              }}
+            >
+              Reconnect
+            </button>
+          )}
         </div>
         <button
           type="button"

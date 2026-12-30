@@ -73,7 +73,37 @@ for (const state of expectedAssessmentStates) {
   );
 }
 
-// 3. Verify Protobuf contract exists and declares expected services.
+// 3. Verify core REST endpoints exist in OpenAPI spec.
+const requiredOpenApiPaths = [
+  "/healthz:",
+  "/readyz:",
+  "/v1/assessments:",
+  "/v1/assessments/{assessment_id}:",
+  "/v1/assessments/{assessment_id}/versions:",
+  "/v1/assessments/{assessment_id}/validate:",
+  "/v1/assessments/{assessment_id}/publish:",
+  "/v1/sessions:",
+  "/v1/sessions/{session_id}:",
+  "/v1/workspaces:",
+  "/v1/workspaces/{workspace_id}:",
+  "/v1/workspaces/{workspace_id}/reconnect:",
+  "/v1/workspaces/{workspace_id}/finalize:",
+  "/v1/submissions/{submission_id}:",
+];
+for (const ep of requiredOpenApiPaths) {
+  assert.ok(openapi.includes(ep), `OpenAPI missing required path ${ep}`);
+}
+
+// 4. Verify runtime API client declares key frontend/backend DTO types.
+for (const iface of [
+  "export interface AiQuestionResponse",
+  "export interface CandidateInvite",
+  "export interface CandidateConclusionSummary",
+]) {
+  assert.ok(tsClient.includes(iface), `TS client missing ${iface}`);
+}
+
+// 5. Verify Protobuf contract exists and declares expected services.
 const proto = fs.readFileSync(
   path.join(root, "contracts/protobuf/workspace.proto"),
   "utf8",

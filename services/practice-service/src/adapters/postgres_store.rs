@@ -250,10 +250,29 @@ impl PracticeAttemptStorePort for PostgresPracticeStore {
         Ok(row.map(row_to_attempt))
     }
 
+    async fn readiness_ping(&self) -> Result<(), PracticeServiceError> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| PracticeServiceError::Storage(format!("readiness check failed: {e}")))
+    }
+
     async fn list_attempts(
         &self,
         learner_handle: Option<&str>,
     ) -> Result<Vec<PracticeAttempt>, PracticeServiceError> {
+        self.list_attempts_paginated(learner_handle, 100, 0).await
+    }
+
+    async fn list_attempts_paginated(
+        &self,
+        learner_handle: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<PracticeAttempt>, PracticeServiceError> {
+        let lim = i64::from(limit.clamp(1, 100));
+        let off = i64::from(offset);
         let rows = if let Some(handle) = learner_handle {
             sqlx::query(
                 r#"
@@ -265,9 +284,12 @@ impl PracticeAttemptStorePort for PostgresPracticeStore {
                 FROM practice_attempts
                 WHERE learner_handle = $1
                 ORDER BY started_at DESC
+                LIMIT $2 OFFSET $3
                 "#,
             )
             .bind(handle.trim().to_ascii_lowercase())
+            .bind(lim)
+            .bind(off)
             .fetch_all(&self.pool)
             .await
         } else {
@@ -280,8 +302,11 @@ impl PracticeAttemptStorePort for PostgresPracticeStore {
                        tab_switch_count, paste_event_count, started_at, submitted_at
                 FROM practice_attempts
                 ORDER BY started_at DESC
+                LIMIT $1 OFFSET $2
                 "#,
             )
+            .bind(lim)
+            .bind(off)
             .fetch_all(&self.pool)
             .await
         }

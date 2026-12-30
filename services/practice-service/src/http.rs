@@ -1,8 +1,12 @@
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -16,18 +20,48 @@ use crate::{
     application::PracticeService, domain::PracticeDomainError, ports::PracticeServiceError,
 };
 
+#[derive(Default)]
+struct SessionRateLimiter {
+    buckets: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl SessionRateLimiter {
+    fn check(&self, key: &str, max_per_min: usize) -> bool {
+        let Ok(mut guard) = self.buckets.lock() else {
+            return true;
+        };
+        let now = Instant::now();
+        let cutoff = now - Duration::from_secs(60);
+        let q = guard.entry(key.to_string()).or_default();
+        while q.front().is_some_and(|ts| *ts < cutoff) {
+            q.pop_front();
+        }
+        if q.len() >= max_per_min {
+            return false;
+        }
+        q.push_back(now);
+        if guard.len() > 2048 {
+            guard.retain(|_, v| !v.is_empty());
+        }
+        true
+    }
+}
+
 #[derive(Clone)]
 struct PracticeApiState {
     pub service: Arc<PracticeService>,
     pub token_codec: Arc<SignedTokenCodec>,
+    pub session_limiter: Arc<SessionRateLimiter>,
+}
+
+pub fn build_router_checked(service: Arc<PracticeService>) -> Result<Router, String> {
+    let codec = SignedTokenCodec::from_env_strict(is_prod_runtime())?;
+    Ok(build_router_with_codec(service, Arc::new(codec)))
 }
 
 pub fn build_router(service: Arc<PracticeService>) -> Router {
     let codec = Arc::new(
-        SignedTokenCodec::from_env_strict(is_prod_runtime()).unwrap_or_else(|e| {
-            tracing::error!("AUTH_SIGNING_SECRET error: {e}");
-            SignedTokenCodec::from_env()
-        }),
+        SignedTokenCodec::from_env_strict(false).unwrap_or_else(|_| SignedTokenCodec::from_env()),
     );
     build_router_with_codec(service, codec)
 }
@@ -60,7 +94,9 @@ pub fn build_router_with_codec(
     };
 
     Router::new()
+        .route("/healthz", get(health_live))
         .route("/health/live", get(health_live))
+        .route("/readyz", get(readyz))
         .route("/v1/practice/session", post(create_learner_session))
         .route("/v1/practice/challenges", get(list_challenges))
         .route("/v1/practice/challenges/sync", post(sync_challenges))
@@ -80,6 +116,7 @@ pub fn build_router_with_codec(
         .with_state(PracticeApiState {
             service,
             token_codec,
+            session_limiter: Arc::new(SessionRateLimiter::default()),
         })
 }
 
@@ -140,6 +177,16 @@ async fn create_learner_session(
         Ok(h) => h,
         Err(e) => return map_error(e),
     };
+    if !state.session_limiter.check(&handle, 30) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "RATE_LIMITED",
+                "message": "too many practice session requests; try again shortly",
+            })),
+        )
+            .into_response();
+    }
     let token = state
         .token_codec
         .issue_scoped_claim("practice-learner", &handle);
@@ -161,6 +208,28 @@ async fn health_live() -> impl IntoResponse {
             "status": "ok"
         })),
     )
+}
+
+async fn readyz(State(state): State<PracticeApiState>) -> Response {
+    match state.service.readiness_check().await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "service": "practice-service",
+                "status": "ready"
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "service": "practice-service",
+                "status": "not_ready",
+                "error": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn list_challenges(State(state): State<PracticeApiState>, headers: HeaderMap) -> Response {
@@ -217,12 +286,32 @@ async fn start_attempt(
     }
 }
 
-async fn list_attempts(State(state): State<PracticeApiState>, headers: HeaderMap) -> Response {
+#[derive(Debug, Deserialize)]
+struct AttemptsQuery {
+    #[serde(default = "default_attempts_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u32,
+}
+
+fn default_attempts_limit() -> u32 {
+    50
+}
+
+async fn list_attempts(
+    State(state): State<PracticeApiState>,
+    headers: HeaderMap,
+    Query(query): Query<AttemptsQuery>,
+) -> Response {
     let caller = match require_learner(&state, &headers) {
         Ok(h) => h,
         Err(e) => return map_error(e),
     };
-    match state.service.list_attempts(Some(&caller)).await {
+    match state
+        .service
+        .list_attempts_paginated(Some(&caller), query.limit, query.offset)
+        .await
+    {
         Ok(attempts) => (StatusCode::OK, Json(attempts)).into_response(),
         Err(e) => map_error(e),
     }
