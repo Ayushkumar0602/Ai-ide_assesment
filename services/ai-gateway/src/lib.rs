@@ -89,6 +89,16 @@ pub struct ContextSnippet {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiConversationTurn {
+    pub role: String,
+    pub text: String,
+    #[serde(default)]
+    pub steps_summary: Option<String>,
+    #[serde(default)]
+    pub edited_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiAssistRequest {
     pub organization_id: OrganizationId,
     pub candidate_id: CandidateId,
@@ -97,6 +107,8 @@ pub struct AiAssistRequest {
     pub problem_summary: String,
     pub context_files: Vec<ContextSnippet>,
     pub allowed_test_logs: Vec<String>,
+    #[serde(default)]
+    pub conversation_history: Vec<AiConversationTurn>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -890,10 +902,10 @@ impl GeminiAgentClient {
     pub fn build_system_instruction(policy: &AssessmentAiPolicy) -> String {
         let access_rules = match policy.mode {
             AiPolicyMode::WriteCode => {
-                "You are an autonomous coding agent operating inside an engineering workspace (WRITE_CODE mode).\nAvailable tools: list_files(prefix?, pattern?), search_code(query, path_prefix?), read_file(path, start_line?, end_line?), edit_file(path, target?, replacement?, edits?, start_line?, end_line?, updated_content?), write_file(path, updated_content), delete_file(path), run_command(command), run_public_tests().\nWorkflow:\n- For greetings or simple non-code questions ('hi', 'hello', 'thanks'), reply in 1 brief sentence with ZERO tool calls.\n- For debugging/coding tasks: (1) call run_public_tests or search_code once to pinpoint failures; (2) read the target implementation files cleanly (each read_file shows L<n> line numbers, up to 220 lines per call); (3) apply fixes immediately via edit_file (batch edits: [...] or pass start_line+end_line or unique target+replacement) or write_file; (4) run run_public_tests or run_command to verify fixes actually pass.\n- Never repeat identical tool calls on unchanged files. Only report edits and test results you directly executed."
+                "You are an autonomous coding agent operating inside an engineering workspace (WRITE_CODE mode).\nAvailable tools: list_files(prefix?, pattern?), search_code(query, path_prefix?), read_file(path, start_line?, end_line?), edit_file(path, target?, replacement?, edits?, start_line?, end_line?, updated_content?), write_file(path, updated_content), delete_file(path), run_command(command), run_public_tests().\nWorkflow:\n- Keep internal reasoning concise and focused; act decisively with parallel read_file/search_code calls rather than long monologues.\n- For greetings or simple non-code questions ('hi', 'hello', 'thanks'), reply in 1 brief sentence with ZERO tool calls.\n- For debugging/coding tasks: (1) check conversation history & last test output so you do NOT redo work already completed or reverted; (2) call run_public_tests or search_code once to pinpoint remaining failures; (3) read target implementation files cleanly (L<n> line numbers, up to 220 lines/call); (4) apply fixes via edit_file (batch edits: [...] or start_line+end_line or unique target+replacement) or write_file; (5) run run_public_tests or run_command to verify fixes pass.\n- Never repeat identical tool calls on unchanged files. Only report edits and test results you directly executed."
             }
             AiPolicyMode::ReadOnly | AiPolicyMode::Disabled => {
-                "You are a workspace coding assistant operating in READ_ONLY mode.\nAvailable tools: list_files(prefix?, pattern?), search_code(query, path_prefix?), read_file(path, start_line?, end_line?), run_public_tests().\nWorkflow:\n- For greetings or simple non-code chat, reply concisely with ZERO tool calls.\n- For technical questions, explain the codebase, assessment requirements, and bugs clearly and accurately by batching search_code/read_file calls and citing path:line references.\n- Do not write or modify files unless WRITE_CODE mode is enabled."
+                "You are a workspace coding assistant operating in READ_ONLY mode.\nAvailable tools: list_files(prefix?, pattern?), search_code(query, path_prefix?), read_file(path, start_line?, end_line?), run_public_tests().\nWorkflow:\n- Keep internal reasoning brief and focused.\n- For greetings or simple non-code chat, reply concisely with ZERO tool calls.\n- Check prior conversation history cleanly before inspecting files so follow-ups build on earlier findings.\n- For technical questions, explain the codebase, assessment requirements, and bugs clearly by batching search_code/read_file calls and citing path:line references.\n- Do not write or modify files unless WRITE_CODE mode is enabled."
             }
         };
 
@@ -948,6 +960,122 @@ impl AgentLoopState {
             total_completion_tokens: 0,
         }
     }
+}
+
+type AgentLoopOutput = (
+    String,
+    String,
+    u32,
+    u32,
+    Vec<ProposedFileEdit>,
+    Vec<AiAgentStep>,
+);
+
+/// Preserves all completed file edits, tool steps, and test outcomes whenever an agent run hits
+/// a timeout, upstream error, or deadline mid-flight rather than discarding progress.
+fn format_partial_agent_outcome(
+    state: AgentLoopState,
+    model: String,
+    reason: &str,
+) -> Result<AgentLoopOutput, String> {
+    if state.steps.is_empty() && state.edits.is_empty() {
+        return Err(reason.to_string());
+    }
+    let applied: Vec<String> = state
+        .edits
+        .iter()
+        .filter(|e| e.applied)
+        .map(|e| format!("- `{}` — {}", e.relative_path, e.summary))
+        .collect();
+    let step_count = state.steps.len();
+    let test_note = state
+        .last_test_exit
+        .map(|code| format!("- Last test run: `exit {code}`"))
+        .unwrap_or_default();
+    let edits_section = if applied.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n**Preserved File Edits ({}):**\n{}",
+            applied.len(),
+            applied.join("\n")
+        )
+    };
+    let last_steps: Vec<String> = state
+        .steps
+        .iter()
+        .rev()
+        .take(4)
+        .rev()
+        .map(|s| format!("- `{}` `{}`: {}", s.tool, s.target, s.summary))
+        .collect();
+    let steps_section = if last_steps.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n**Recent Executed Steps ({step_count} total):**\n{}",
+            last_steps.join("\n")
+        )
+    };
+    let test_line = if test_note.is_empty() {
+        String::new()
+    } else {
+        format!("\n{test_note}")
+    };
+    let summary = format!(
+        "> **Partial Progress Saved** — Stopped early after {step_count} step(s) (`{reason}`). All completed edits and inspection results remain intact below.{edits_section}{steps_section}{test_line}\n\nSend **\"continue\"** or click **Continue** to resume from this exact state."
+    );
+    Ok((
+        model,
+        summary,
+        state.total_prompt_tokens,
+        state.total_completion_tokens,
+        state.edits,
+        state.steps,
+    ))
+}
+
+fn sanitize_conversation_history(history: &[AiConversationTurn]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut budget = 2600usize;
+    for turn in history
+        .iter()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        if budget == 0 {
+            break;
+        }
+        let role_label = if turn.role.eq_ignore_ascii_case("assistant") {
+            "Assistant"
+        } else {
+            "User"
+        };
+        let clean_text: String = turn.text.trim().chars().take(520).collect();
+        if clean_text.is_empty() {
+            continue;
+        }
+        let mut parts = vec![clean_text];
+        if let Some(steps) = turn
+            .steps_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let capped: String = steps.chars().take(240).collect();
+            parts.push(format!("[Tools: {capped}]"));
+        }
+        if !turn.edited_files.is_empty() {
+            parts.push(format!("[Edited: {}]", turn.edited_files.join(", ")));
+        }
+        let entry: String = parts.join(" ").chars().take(budget).collect();
+        budget = budget.saturating_sub(entry.len());
+        out.push((role_label.to_string(), entry));
+    }
+    out
 }
 
 fn canonical_tool_definitions(mode: AiPolicyMode) -> Vec<serde_json::Value> {
@@ -1762,17 +1890,8 @@ impl GeminiAgentClient {
         user_prompt: &str,
         tools: &dyn WorkspaceToolExecutor,
         tx: Option<&tokio::sync::mpsc::UnboundedSender<AiStreamEvent>>,
-    ) -> Result<
-        (
-            String,
-            String,
-            u32,
-            u32,
-            Vec<ProposedFileEdit>,
-            Vec<AiAgentStep>,
-        ),
-        String,
-    > {
+        deadline: tokio::time::Instant,
+    ) -> Result<AgentLoopOutput, String> {
         let raw_model = if policy.preferred_model.trim().is_empty() {
             self.default_model.clone()
         } else {
@@ -1801,6 +1920,13 @@ impl GeminiAgentClient {
             7u32
         };
         for turn in 0..max_turns {
+            if tokio::time::Instant::now() >= deadline {
+                return format_partial_agent_outcome(
+                    loop_state,
+                    model,
+                    "Gemini agent time budget reached",
+                );
+            }
             for cleared_path in compact_stale_tool_responses(&mut contents) {
                 loop_state.seen_reads.remove(&cleared_path);
             }
@@ -1840,7 +1966,17 @@ impl GeminiAgentClient {
                 "generationConfig": gen_cfg
             });
 
-            let json = self.post_with_retry(&url, &body).await?;
+            let json = match tokio::time::timeout_at(deadline, self.post_with_retry(&url, &body))
+                .await
+            {
+                Ok(Ok(j)) => j,
+                Ok(Err(e)) => {
+                    return format_partial_agent_outcome(loop_state, model, &e);
+                }
+                Err(_) => {
+                    return format_partial_agent_outcome(loop_state, model, "Gemini agent timeout");
+                }
+            };
 
             loop_state.total_prompt_tokens = loop_state.total_prompt_tokens.saturating_add(
                 u32::try_from(
@@ -1974,7 +2110,11 @@ impl GeminiAgentClient {
             "contents": contents,
             "generationConfig": { "temperature": 0.25 }
         });
-        if let Ok(final_json) = self.post_with_retry(&url, &final_body).await {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining > Duration::from_secs(6)
+            && let Ok(Ok(final_json)) =
+                tokio::time::timeout_at(deadline, self.post_with_retry(&url, &final_body)).await
+        {
             loop_state.total_prompt_tokens = loop_state.total_prompt_tokens.saturating_add(
                 u32::try_from(
                     final_json["usageMetadata"]["promptTokenCount"]
@@ -2131,7 +2271,8 @@ impl NvidiaAgentClient {
             format!("{trimmed}/chat/completions")
         };
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(75))
             .build()
             .ok()?;
         Some(Self {
@@ -2154,7 +2295,8 @@ impl NvidiaAgentClient {
             "max_tokens": 16384,
             "seed": 42,
             "chat_template_kwargs": { "enable_thinking": true },
-            "stream": false
+            "stream": true,
+            "stream_options": { "include_usage": true }
         });
         if let Some(t) = tools
             && !t.is_empty()
@@ -2165,25 +2307,195 @@ impl NvidiaAgentClient {
         body
     }
 
-    async fn post_with_retry(&self, body: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let backoff_ms = [500u64, 1500u64, 3000u64];
+    async fn read_sse_or_json(
+        mut res: reqwest::Response,
+        tx: Option<&tokio::sync::mpsc::UnboundedSender<AiStreamEvent>>,
+        model: &str,
+        turn: u32,
+    ) -> Result<serde_json::Value, String> {
+        let is_sse = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+        if !is_sse {
+            return res
+                .json()
+                .await
+                .map_err(|e| format!("invalid NVIDIA JSON response: {e}"));
+        }
+
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut content_acc = String::new();
+        let mut reasoning_acc = String::new();
+        let mut tool_acc: Vec<(Option<String>, String, String)> = Vec::new();
+        let mut usage_json = serde_json::json!({});
+        let mut last_ping = Instant::now();
+        let mut saw_done = false;
+
+        while let Some(chunk) = res
+            .chunk()
+            .await
+            .map_err(|e| format!("NVIDIA SSE stream error: {e}"))?
+        {
+            if line_buf.len().saturating_add(chunk.len()) > 2 * 1024 * 1024 {
+                break;
+            }
+            line_buf.extend_from_slice(&chunk);
+            while let Some(nl_pos) = line_buf.iter().position(|b| *b == b'\n') {
+                let raw_line: Vec<u8> = line_buf.drain(..=nl_pos).collect();
+                let line_str = String::from_utf8_lossy(&raw_line);
+                let trimmed = line_str.trim();
+                let Some(data) = trimmed.strip_prefix("data:") else {
+                    continue;
+                };
+                let payload = data.trim();
+                if payload.is_empty() {
+                    continue;
+                }
+                if payload == "[DONE]" {
+                    saw_done = true;
+                    break;
+                }
+                let Ok(evt) = serde_json::from_str::<serde_json::Value>(payload) else {
+                    continue;
+                };
+                if evt.get("usage").is_some_and(|u| u.is_object()) {
+                    usage_json = evt["usage"].clone();
+                }
+                if let Some(delta) = evt
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c0| c0.get("delta"))
+                {
+                    if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str())
+                        && reasoning_acc.len() < 32_768
+                    {
+                        reasoning_acc.push_str(r);
+                    }
+                    if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
+                        content_acc.push_str(c);
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                        for tc in tcs {
+                            let idx = tc
+                                .get("index")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|v| usize::try_from(v).ok())
+                                .unwrap_or(tool_acc.len())
+                                .min(32);
+                            if tool_acc.len() <= idx {
+                                tool_acc
+                                    .resize_with(idx + 1, || (None, String::new(), String::new()));
+                            }
+                            if let Some(id) = tc.get("id").and_then(|v| v.as_str())
+                                && !id.is_empty()
+                            {
+                                tool_acc[idx].0 = Some(id.to_string());
+                            }
+                            if let Some(fn_obj) = tc.get("function") {
+                                if let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) {
+                                    tool_acc[idx].1.push_str(name);
+                                }
+                                if let Some(args) = fn_obj.get("arguments").and_then(|v| v.as_str())
+                                {
+                                    tool_acc[idx].2.push_str(args);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(sender) = tx
+                    && last_ping.elapsed() >= Duration::from_secs(2)
+                {
+                    last_ping = Instant::now();
+                    let msg = if !tool_acc.is_empty() {
+                        format!("Preparing {} tool action(s)...", tool_acc.len())
+                    } else if !content_acc.is_empty() {
+                        format!("Streaming response ({} chars)...", content_acc.len())
+                    } else {
+                        format!(
+                            "{model} reasoning (turn {}, {} chars)...",
+                            turn + 1,
+                            reasoning_acc.len()
+                        )
+                    };
+                    let _ = sender.send(AiStreamEvent::Status {
+                        phase: "thinking".to_string(),
+                        message: msg,
+                    });
+                }
+            }
+            if saw_done {
+                break;
+            }
+        }
+
+        let tool_calls_json: Vec<serde_json::Value> = tool_acc
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (_, name, _))| !name.is_empty())
+            .map(|(idx, (id, name, arguments))| {
+                serde_json::json!({
+                    "id": id.unwrap_or_else(|| format!("call-sse-{turn}-{idx}")),
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments
+                    }
+                })
+            })
+            .collect();
+
+        let mut message = serde_json::json!({
+            "role": "assistant",
+            "content": if content_acc.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(content_acc) },
+        });
+        if !reasoning_acc.is_empty() {
+            message["reasoning_content"] = serde_json::Value::String(reasoning_acc);
+        }
+        if !tool_calls_json.is_empty() {
+            message["tool_calls"] = serde_json::Value::Array(tool_calls_json);
+        }
+        Ok(serde_json::json!({
+            "usage": usage_json,
+            "choices": [{ "message": message }]
+        }))
+    }
+
+    async fn post_with_retry(
+        &self,
+        body: &serde_json::Value,
+        tx: Option<&tokio::sync::mpsc::UnboundedSender<AiStreamEvent>>,
+        model: &str,
+        turn: u32,
+        deadline: tokio::time::Instant,
+    ) -> Result<serde_json::Value, String> {
+        let backoff_ms = [400u64, 1200u64, 2400u64];
         let mut last_err = String::from("NVIDIA NIM retry budget exhausted");
         for attempt in 0..=backoff_ms.len() {
-            match self
+            if tokio::time::Instant::now() >= deadline {
+                return Err("NVIDIA agent timeout".to_string());
+            }
+            let send_fut = self
                 .client
                 .post(&self.endpoint_url)
                 .bearer_auth(&self.api_key)
                 .json(body)
-                .send()
-                .await
-            {
-                Ok(res) => {
+                .send();
+            match tokio::time::timeout_at(deadline, send_fut).await {
+                Ok(Ok(res)) => {
                     let status = res.status();
                     if status.is_success() {
-                        return res
-                            .json()
-                            .await
-                            .map_err(|e| format!("invalid NVIDIA JSON response: {e}"));
+                        return match tokio::time::timeout_at(
+                            deadline,
+                            Self::read_sse_or_json(res, tx, model, turn),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => Err("NVIDIA agent timeout".to_string()),
+                        };
                     }
                     let err_txt = res.text().await.unwrap_or_default();
                     last_err = format!("NVIDIA HTTP {status}: {err_txt}");
@@ -2191,19 +2503,26 @@ impl NvidiaAgentClient {
                     if (code == 429 || code == 503 || status.is_server_error())
                         && attempt < backoff_ms.len()
                     {
-                        tokio::time::sleep(Duration::from_millis(backoff_ms[attempt])).await;
-                        continue;
+                        let wait = Duration::from_millis(backoff_ms[attempt]);
+                        if tokio::time::Instant::now() + wait < deadline {
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
                     }
                     return Err(last_err);
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     last_err = format!("NVIDIA transport error: {err}");
                     if attempt < backoff_ms.len() {
-                        tokio::time::sleep(Duration::from_millis(backoff_ms[attempt])).await;
-                        continue;
+                        let wait = Duration::from_millis(backoff_ms[attempt]);
+                        if tokio::time::Instant::now() + wait < deadline {
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
                     }
                     return Err(last_err);
                 }
+                Err(_) => return Err("NVIDIA agent timeout".to_string()),
             }
         }
         Err(last_err)
@@ -2215,17 +2534,8 @@ impl NvidiaAgentClient {
         user_prompt: &str,
         tools: &dyn WorkspaceToolExecutor,
         tx: Option<&tokio::sync::mpsc::UnboundedSender<AiStreamEvent>>,
-    ) -> Result<
-        (
-            String,
-            String,
-            u32,
-            u32,
-            Vec<ProposedFileEdit>,
-            Vec<AiAgentStep>,
-        ),
-        String,
-    > {
+        deadline: tokio::time::Instant,
+    ) -> Result<AgentLoopOutput, String> {
         let model = if policy.preferred_model.trim().is_empty() {
             "nvidia/nemotron-3.5-super-vl-120b-a12b".to_string()
         } else {
@@ -2246,6 +2556,9 @@ impl NvidiaAgentClient {
         };
 
         for turn in 0..max_turns {
+            if tokio::time::Instant::now() >= deadline {
+                return format_partial_agent_outcome(loop_state, model, "NVIDIA agent timeout");
+            }
             for cleared_path in compact_stale_openai_tool_responses(&mut messages) {
                 loop_state.seen_reads.remove(&cleared_path);
             }
@@ -2265,7 +2578,15 @@ impl NvidiaAgentClient {
             }
 
             let body = Self::build_request_body(&model, &messages, Some(&openai_tools));
-            let json = self.post_with_retry(&body).await?;
+            let json = match self
+                .post_with_retry(&body, tx, &model, turn, deadline)
+                .await
+            {
+                Ok(j) => j,
+                Err(e) => {
+                    return format_partial_agent_outcome(loop_state, model, &e);
+                }
+            };
 
             loop_state.total_prompt_tokens = loop_state.total_prompt_tokens.saturating_add(
                 u32::try_from(json["usage"]["prompt_tokens"].as_u64().unwrap_or(150))
@@ -2277,7 +2598,11 @@ impl NvidiaAgentClient {
             );
 
             let Some(msg) = json["choices"][0].get("message") else {
-                return Err("NVIDIA NIM returned no message".to_string());
+                return format_partial_agent_outcome(
+                    loop_state,
+                    model,
+                    "NVIDIA NIM returned no message",
+                );
             };
             let content_text = msg["content"]
                 .as_str()
@@ -2339,21 +2664,45 @@ impl NvidiaAgentClient {
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("call-{turn}-{idx}"));
                 let name = tc["function"]["name"].as_str().unwrap_or("");
-                let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
-                let args: serde_json::Value =
-                    serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
-                let (progressed, payload) =
-                    dispatch_agent_tool(&mut loop_state, policy, tools, tx, turn, name, &args)
+                let raw_args = tc["function"]["arguments"].as_str().unwrap_or("");
+                let parsed_args = if raw_args.trim().is_empty() {
+                    Ok(serde_json::json!({}))
+                } else {
+                    serde_json::from_str::<serde_json::Value>(raw_args)
+                };
+                match parsed_args {
+                    Ok(args) => {
+                        let (progressed, payload) = dispatch_agent_tool(
+                            &mut loop_state,
+                            policy,
+                            tools,
+                            tx,
+                            turn,
+                            name,
+                            &args,
+                        )
                         .await;
-                if progressed {
-                    turn_made_progress = true;
+                        if progressed {
+                            turn_made_progress = true;
+                        }
+                        messages.push(serde_json::json!({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "name": name,
+                            "content": payload.to_string()
+                        }));
+                    }
+                    Err(err) => {
+                        messages.push(serde_json::json!({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "name": name,
+                            "content": serde_json::json!({
+                                "error": format!("invalid JSON arguments for '{name}': {err}. Retry with valid JSON object.")
+                            }).to_string()
+                        }));
+                    }
                 }
-                messages.push(serde_json::json!({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "name": name,
-                    "content": payload.to_string()
-                }));
             }
 
             if turn_made_progress {
@@ -2386,8 +2735,13 @@ impl NvidiaAgentClient {
             "role": "user",
             "content": synth_note
         }));
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let final_body = Self::build_request_body(&model, &messages, None);
-        if let Ok(final_json) = self.post_with_retry(&final_body).await {
+        if remaining > Duration::from_secs(6)
+            && let Ok(final_json) = self
+                .post_with_retry(&final_body, tx, &model, max_turns, deadline)
+                .await
+        {
             loop_state.total_prompt_tokens = loop_state.total_prompt_tokens.saturating_add(
                 u32::try_from(final_json["usage"]["prompt_tokens"].as_u64().unwrap_or(0))
                     .unwrap_or(0),
@@ -2624,10 +2978,19 @@ impl<P: LlmProvider> AiGatewayService<P> {
             ));
         }
 
-        let mut sections = vec![
-            format!("Context:\n{}", req.problem_summary),
-            format!("Question:\n{}", req.question),
-        ];
+        let mut sections = vec![format!("Context:\n{}", req.problem_summary)];
+        let history_turns = sanitize_conversation_history(&req.conversation_history);
+        if !history_turns.is_empty() {
+            let formatted_hist = history_turns
+                .into_iter()
+                .map(|(role, txt)| format!("{role}: {txt}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            sections.push(format!(
+                "Conversation History (prior turns & tool actions in this session):\n{formatted_hist}"
+            ));
+        }
+        sections.push(format!("Question:\n{}", req.question));
         if !context_blocks.is_empty() {
             sections.push(format!("Attached Files:\n{}", context_blocks.join("\n")));
         }
@@ -2786,19 +3149,18 @@ impl<P: LlmProvider> AiGatewayService<P> {
             Self::build_sanitized_prompt_for_mode(&req, policy.max_context_bytes, policy.mode);
         let excluded = sanitized.excluded_paths.clone();
 
+        let deadline = tokio::time::Instant::now() + policy.provider_timeout;
+
         if is_nvidia_model(&policy.preferred_model) {
             let nvidia = NvidiaAgentClient::from_env().ok_or_else(|| {
                 AiGatewayError::ProviderDegraded("NVIDIA_API_KEY is not configured".to_string())
             })?;
             let prompt_with_logs = sanitized.user_prompt.clone();
             let (model, answer, prompt_tokens, completion_tokens, proposed_edits, agent_steps) =
-                tokio::time::timeout(
-                    policy.provider_timeout,
-                    nvidia.execute_agent_loop(policy, &prompt_with_logs, tools, tx.as_ref()),
-                )
-                .await
-                .map_err(|_| AiGatewayError::ProviderDegraded("NVIDIA agent timeout".to_string()))?
-                .map_err(AiGatewayError::ProviderDegraded)?;
+                nvidia
+                    .execute_agent_loop(policy, &prompt_with_logs, tools, tx.as_ref(), deadline)
+                    .await
+                    .map_err(AiGatewayError::ProviderDegraded)?;
 
             let total = prompt_tokens.saturating_add(completion_tokens);
             if let Ok(mut guard) = self.usage.lock() {
@@ -2837,13 +3199,10 @@ impl<P: LlmProvider> AiGatewayService<P> {
         if let Some(gemini) = GeminiAgentClient::from_env() {
             let prompt_with_logs = sanitized.user_prompt.clone();
             let (model, answer, prompt_tokens, completion_tokens, proposed_edits, agent_steps) =
-                tokio::time::timeout(
-                    policy.provider_timeout,
-                    gemini.execute_agent_loop(policy, &prompt_with_logs, tools, tx.as_ref()),
-                )
-                .await
-                .map_err(|_| AiGatewayError::ProviderDegraded("Gemini agent timeout".to_string()))?
-                .map_err(AiGatewayError::ProviderDegraded)?;
+                gemini
+                    .execute_agent_loop(policy, &prompt_with_logs, tools, tx.as_ref(), deadline)
+                    .await
+                    .map_err(AiGatewayError::ProviderDegraded)?;
 
             let total = prompt_tokens.saturating_add(completion_tokens);
             if let Ok(mut guard) = self.usage.lock() {
@@ -3214,6 +3573,7 @@ mod tests {
                 },
             ],
             allowed_test_logs: vec!["FAIL GET /health".to_string()],
+            conversation_history: Vec::new(),
         };
 
         // Cross-workspace access denied
@@ -3291,6 +3651,7 @@ mod tests {
             problem_summary: "Fix bug".to_string(),
             context_files: vec![],
             allowed_test_logs: vec![],
+            conversation_history: Vec::new(),
         };
         let res = svc.assist(&auth, &policy, req, Utc::now()).await.unwrap();
         assert_eq!(res.policy_mode, AiPolicyMode::WriteCode);
@@ -3362,6 +3723,7 @@ mod tests {
             problem_summary: "Fix".to_string(),
             context_files: vec![],
             allowed_test_logs: vec![],
+            conversation_history: Vec::new(),
         };
         let res = svc
             .run_agent(&auth, &soc, req, &MockToolExec, Utc::now())
@@ -3406,6 +3768,7 @@ mod tests {
             problem_summary: "Fix".to_string(),
             context_files: vec![],
             allowed_test_logs: vec![],
+            conversation_history: Vec::new(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let _ = svc
@@ -3544,7 +3907,10 @@ mod tests {
         assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], true);
         assert_eq!(payload["temperature"], 1.0);
         assert_eq!(payload["max_tokens"], 16384);
+        assert_eq!(payload["stream"], true);
 
+        // 1. Multi-turn SSE stream: turn 0 streams split tool_calls + thinking, turn 1 runs tests,
+        //    turn 2 hits HTTP 503 -> partial progress (edit + steps) MUST be preserved instead of lost.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -3552,27 +3918,21 @@ mod tests {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 32 * 1024];
                 let _ = sock.read(&mut buf).await.unwrap();
-                let body = if turn == 0 {
-                    serde_json::json!({
-                        "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-                        "usage": { "prompt_tokens": 120, "completion_tokens": 45 },
-                        "choices": [{
-                            "message": {
-                                "role": "assistant",
-                                "content": null,
-                                "tool_calls": [{
-                                    "id": "call-1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "edit_file",
-                                        "arguments": "{\"path\":\"app.py\",\"target\":\"def buggy():\",\"replacement\":\"def fixed():\"}"
-                                    }
-                                }]
-                            }
-                        }]
-                    })
+                let resp = if turn == 0 {
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"checking\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"app.py\\\",\"}}]}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"target\\\":\\\"def buggy():\\\",\\\"replacement\\\":\\\"def fixed():\\\"}\"}}]}}]}\n\n",
+                        "data: {\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":45}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
                 } else if turn == 1 {
-                    serde_json::json!({
+                    let body = serde_json::json!({
                         "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
                         "usage": { "prompt_tokens": 140, "completion_tokens": 25 },
                         "choices": [{
@@ -3590,24 +3950,15 @@ mod tests {
                             }
                         }]
                     })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
                 } else {
-                    serde_json::json!({
-                        "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-                        "usage": { "prompt_tokens": 180, "completion_tokens": 30 },
-                        "choices": [{
-                            "message": {
-                                "role": "assistant",
-                                "content": "Updated app.py cleanly and verified tests pass."
-                            }
-                        }]
-                    })
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
                 };
-                let body_str = body.to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body_str.len(),
-                    body_str
-                );
                 sock.write_all(resp.as_bytes()).await.unwrap();
                 let _ = sock.shutdown().await;
             }
@@ -3657,16 +4008,51 @@ mod tests {
             preferred_model: "nvidia/nemotron-3.5-super-vl-120b-a12b".to_string(),
             ..AssessmentAiPolicy::default()
         };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let (model, answer, prompt_tok, comp_tok, edits, steps) = client
-            .execute_agent_loop(&policy, "Fix app.py", &MockTools, None)
+            .execute_agent_loop(&policy, "Fix app.py", &MockTools, None, deadline)
             .await
             .unwrap();
         server.await.unwrap();
         assert_eq!(model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
-        assert!(answer.contains("Updated app.py") || !steps.is_empty());
+        assert!(answer.contains("Partial Progress Saved"));
+        assert!(answer.contains("app.py"));
         assert!(prompt_tok >= 120);
-        assert!(comp_tok >= 30);
+        assert!(comp_tok >= 25);
         assert_eq!(edits.len(), 1);
         assert!(edits[0].applied);
+        assert_eq!(steps.len(), 2);
+
+        // 2. Verify conversation_history flows into sanitized prompt context.
+        let hist_prompt = AiGatewayService::<MockLlm>::build_sanitized_prompt_for_mode(
+            &AiAssistRequest {
+                organization_id: OrganizationId::new_v4(),
+                candidate_id: CandidateId::new_v4(),
+                workspace_id: WorkspaceId::new_v4(),
+                question: "Continue from previous edits".to_string(),
+                problem_summary: "Fix app.py".to_string(),
+                context_files: vec![],
+                allowed_test_logs: vec![],
+                conversation_history: vec![
+                    AiConversationTurn {
+                        role: "user".to_string(),
+                        text: "Fix app.py".to_string(),
+                        steps_summary: None,
+                        edited_files: vec![],
+                    },
+                    AiConversationTurn {
+                        role: "assistant".to_string(),
+                        text: "Patched app.py".to_string(),
+                        steps_summary: Some("edit(app.py:✓), run_public_tests(ok:✓)".to_string()),
+                        edited_files: vec!["app.py".to_string()],
+                    },
+                ],
+            },
+            4096,
+            AiPolicyMode::WriteCode,
+        );
+        assert!(hist_prompt.user_prompt.contains("Conversation History"));
+        assert!(hist_prompt.user_prompt.contains("Patched app.py"));
+        assert!(hist_prompt.user_prompt.contains("[Edited: app.py]"));
     }
 }

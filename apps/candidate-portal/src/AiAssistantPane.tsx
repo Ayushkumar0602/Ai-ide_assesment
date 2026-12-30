@@ -30,6 +30,9 @@ export interface UiChatMessage {
   contextFiles?: string[];
   appliedEdits?: AiProposedEditDto[];
   agentSteps?: UiAgentStep[];
+  isPartial?: boolean;
+  isError?: boolean;
+  retryPrompt?: string;
 }
 
 export interface AiModelOption {
@@ -39,7 +42,7 @@ export interface AiModelOption {
 
 export const AI_MODEL_OPTIONS: AiModelOption[] = [
   { id: "gemini-3-flash-preview", label: "Gemini 3 Flash Preview" },
-  { id: "nvidia/nemotron-3.5-super-vl-120b-a12b", label: "NVIDIA Nemotron 3.5 Super 120B" },
+  { id: "nvidia/nemotron-3.5-super-vl-120b-a12b", label: "Nemotron 3.5 Super 120B" },
   { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite" },
   { id: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro Preview" },
   { id: "gemini-flash-latest", label: "Gemini Flash Latest" },
@@ -213,7 +216,7 @@ function StepTimeline({
                     </span>
                     <span
                       style={{
-                        color: "#c9d1d9",
+                        color: "#cbd5e1",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
@@ -378,7 +381,15 @@ export function AiAssistantPane({
               )}
 
               {msg.role === "assistant" ? (
-                <div>
+                <div
+                  className={
+                    msg.isError
+                      ? "ai-callout ai-callout-error"
+                      : msg.isPartial
+                        ? "ai-callout ai-callout-warn"
+                        : undefined
+                  }
+                >
                   {msg.agentSteps && msg.agentSteps.length > 0 && (
                     <StepTimeline steps={msg.agentSteps} tokens={msg.totalTokens} />
                   )}
@@ -389,6 +400,19 @@ export function AiAssistantPane({
                     onOpenFile={onOpenFile}
                     compact
                   />
+
+                  {msg.retryPrompt && !aiRunning && (
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px", marginTop: "8px" }}>
+                      <button
+                        type="button"
+                        className="ide-btn ide-btn-blue"
+                        style={{ padding: "3px 10px", fontSize: "11px" }}
+                        onClick={() => onAskAi(msg.retryPrompt)}
+                      >
+                        {msg.isPartial ? "▶ Continue" : "↻ Retry"}
+                      </button>
+                    </div>
+                  )}
 
                   {msg.appliedEdits && msg.appliedEdits.length > 0 && (
                     <div className="ai-edit-card">
@@ -713,8 +737,17 @@ export function AiAssistantPane({
           className="ai-textarea"
         />
 
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: "8px",
+            paddingTop: "4px",
+            borderTop: "1px solid rgba(148, 163, 184, 0.1)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: "6px", minWidth: 0, overflow: "hidden" }}>
             <select
               aria-label="AI Model"
               className="ai-model-select"
@@ -729,7 +762,16 @@ export function AiAssistantPane({
                 </option>
               ))}
             </select>
-            <span style={{ fontSize: "10.5px", color: "#8b949e", whiteSpace: "nowrap" }}>
+            <span
+              style={{
+                fontSize: "10px",
+                color: "#64748b",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+              title={mode === "write_code" ? "Agent (Write Code + Test)" : "Agent (Read-Only Inspector)"}
+            >
               {mode === "write_code"
                 ? "Agent (Write Code + Test)"
                 : "Agent (Read-Only Inspector)"}
@@ -739,7 +781,7 @@ export function AiAssistantPane({
             <button
               type="button"
               className="ide-btn ide-btn-danger"
-              style={{ padding: "3px 10px", fontSize: "11.5px" }}
+              style={{ padding: "4px 11px", fontSize: "11px", flexShrink: 0 }}
               onClick={onStopAi}
             >
               ■ Stop
@@ -748,11 +790,11 @@ export function AiAssistantPane({
             <button
               type="button"
               className="ide-btn ide-btn-blue"
-              style={{ padding: "4px 11px", fontSize: "11.5px" }}
+              style={{ padding: "4px 12px", fontSize: "11px", flexShrink: 0 }}
               disabled={Boolean(busyAction) || !aiQuestion.trim() || workspaceState === "FROZEN"}
               onClick={() => onAskAi()}
             >
-              Ask ↑
+              Send ↑
             </button>
           )}
         </div>

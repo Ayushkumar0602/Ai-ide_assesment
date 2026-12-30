@@ -10,9 +10,10 @@ use std::{
 };
 
 use ai_gateway::{
-    AiAssistRequest, AiBehaviorProfile, AiGatewayService, AiPolicyMode, AiStreamEvent,
-    AssessmentAiPolicy, ContextSnippet, LlmProvider, OpenAiCompatibleLlm, SanitizedPrompt,
-    WorkspaceToolExecutor, add_gemini_key, list_gemini_keys_masked, remove_gemini_key_by_id,
+    AiAssistRequest, AiBehaviorProfile, AiConversationTurn, AiGatewayService, AiPolicyMode,
+    AiStreamEvent, AssessmentAiPolicy, ContextSnippet, LlmProvider, OpenAiCompatibleLlm,
+    SanitizedPrompt, WorkspaceToolExecutor, add_gemini_key, list_gemini_keys_masked,
+    remove_gemini_key_by_id,
 };
 use async_trait::async_trait;
 use base64::Engine;
@@ -1313,7 +1314,7 @@ impl LightweightOnDemandRuntime {
             custom_instructions,
             max_requests_per_candidate: max_requests,
             max_total_tokens_per_candidate: max_tokens,
-            provider_timeout: Duration::from_secs(120),
+            provider_timeout: Duration::from_secs(180),
             ..AssessmentAiPolicy::default()
         };
         let entry = self.ensure_workspace_entry(
@@ -1495,6 +1496,35 @@ impl LightweightOnDemandRuntime {
             (None, None)
         };
 
+        let conversation_history: Vec<AiConversationTurn> =
+            if let Some(client_turns) = req.history.clone() {
+                client_turns
+                    .into_iter()
+                    .map(|t| AiConversationTurn {
+                        role: t.role,
+                        text: t.text,
+                        steps_summary: t.steps_summary,
+                        edited_files: t.edited_files,
+                    })
+                    .collect()
+            } else {
+                entry
+                    .recent_ai_turns
+                    .lock()
+                    .ok()
+                    .map(|g| {
+                        g.iter()
+                            .map(|raw| AiConversationTurn {
+                                role: "assistant".to_string(),
+                                text: raw.clone(),
+                                steps_summary: None,
+                                edited_files: Vec::new(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+
         let question_for_hist = req.question.clone();
         let res = self
             .ai_gateway
@@ -1509,6 +1539,7 @@ impl LightweightOnDemandRuntime {
                     problem_summary: instructions,
                     context_files: snippets,
                     allowed_test_logs,
+                    conversation_history,
                 },
                 &tools,
                 Utc::now(),
@@ -1561,7 +1592,7 @@ impl LightweightOnDemandRuntime {
             });
         }
 
-        let agent_steps = res
+        let agent_steps: Vec<AiAgentStepDto> = res
             .agent_steps
             .into_iter()
             .map(|s| AiAgentStepDto {
@@ -1581,14 +1612,21 @@ impl LightweightOnDemandRuntime {
         };
 
         if let Ok(mut turns) = entry.recent_ai_turns.lock() {
-            let short_q: String = question_for_hist.chars().take(120).collect();
-            let short_a: String = res.answer.chars().take(280).collect();
+            let short_q: String = question_for_hist.chars().take(160).collect();
+            let short_a: String = res.answer.chars().take(420).collect();
             let edited: Vec<&str> = applied_edits
                 .iter()
                 .filter(|e| e.applied)
                 .map(|e| e.relative_path.as_str())
                 .collect();
-            turns.push(format!("U: {short_q}\nA (edited={edited:?}): {short_a}"));
+            let step_names: Vec<String> = agent_steps
+                .iter()
+                .map(|s| format!("{}({})", s.tool, s.target))
+                .collect();
+            turns.push(format!(
+                "U: {short_q}\nTools: [{}]\nA (edited={edited:?}): {short_a}",
+                step_names.join(", ")
+            ));
             if turns.len() > 6 {
                 let drop_n = turns.len() - 6;
                 turns.drain(0..drop_n);

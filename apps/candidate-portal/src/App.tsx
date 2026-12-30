@@ -79,6 +79,9 @@ interface ChatMessage {
   contextFiles?: string[];
   appliedEdits?: AiProposedEditDto[];
   agentSteps?: AiAgentStepDto[];
+  isPartial?: boolean;
+  isError?: boolean;
+  retryPrompt?: string;
 }
 
 interface LiveAgentStepItem {
@@ -87,6 +90,7 @@ interface LiveAgentStepItem {
   target: string;
   summary?: string;
   status: "running" | "done" | "error";
+  detail?: string | null;
   edit?: AiProposedEditDto | null;
 }
 
@@ -418,7 +422,7 @@ export function CandidateShell(_props: CandidateShellProps) {
     {
       id: "starter-task",
       role: "assistant",
-      text: "### Your Task\nFocus on fixing the bugs across **Frontend (`public/app.js`)**, **Backend (`src/server.js`)**, and **Database (`src/db.js`)**. Ask questions or attach `@file` context below—I inspect your workspace and guide you in read-only mode.",
+      text: "### Ready to Assist\nAsk about failing tests, trace specific modules, or click a quick prompt below. Attach specific files with `@` to focus context and keep token usage low.",
     },
   ]);
   const [aiRunning, setAiRunning] = useState(false);
@@ -1315,6 +1319,86 @@ export function CandidateShell(_props: CandidateShellProps) {
     setAiLiveSteps([]);
     setError(null);
 
+    const historyPayload = chatMessages
+      .filter((m) => m.id !== "starter-task" && !m.isError)
+      .slice(-6)
+      .map((m) => ({
+        role: m.role,
+        text: m.text.slice(0, 750),
+        steps_summary:
+          m.agentSteps && m.agentSteps.length > 0
+            ? m.agentSteps
+                .slice(-6)
+                .map((s) => `${s.tool}(${s.target}:${s.ok ? "ok" : "err"})`)
+                .join(", ")
+            : undefined,
+        edited_files:
+          m.appliedEdits && m.appliedEdits.length > 0
+            ? m.appliedEdits
+                .filter((e) => e.applied)
+                .map((e) =>
+                  revertedEditKeys[`${m.id}:${e.relative_path}`]
+                    ? `${e.relative_path} (reverted by user)`
+                    : e.relative_path,
+                )
+            : [],
+      }));
+
+    let liveStepsSnapshot: LiveAgentStepItem[] = [];
+    const liveEditsMap = new Map<string, AiProposedEditDto>();
+    let savedOutcome = false;
+
+    const recordLiveEdit = (edit?: AiProposedEditDto | null) => {
+      if (!edit || !edit.applied) return;
+      const existing = liveEditsMap.get(edit.relative_path);
+      liveEditsMap.set(edit.relative_path, {
+        ...edit,
+        previous_content: existing?.previous_content ?? edit.previous_content,
+      });
+    };
+
+    const persistInterruptedOutcome = (reason: string) => {
+      if (savedOutcome) return;
+      savedOutcome = true;
+      const preservedSteps: AiAgentStepDto[] = liveStepsSnapshot.map((st) => ({
+        step: st.step,
+        tool: st.tool,
+        target: st.target,
+        summary: st.summary ?? (st.status === "running" ? `${st.tool} interrupted` : st.target),
+        ok: st.status === "done",
+        detail: st.detail ?? null,
+      }));
+      const preservedEdits = Array.from(liveEditsMap.values());
+      if (preservedSteps.length > 0 || preservedEdits.length > 0) {
+        const appliedCount = preservedEdits.filter((e) => e.applied).length;
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: `a-partial-${Date.now()}`,
+            role: "assistant",
+            model: selectedAiModel,
+            isPartial: true,
+            retryPrompt: "Continue from where you left off and finish verifying remaining failures.",
+            agentSteps: preservedSteps,
+            appliedEdits: preservedEdits,
+            text: `> **Partial Progress Preserved** — Interrupted (${reason}) after **${preservedSteps.length} step(s)** and **${appliedCount} file edit(s)**.\n\nAll completed edits remain on disk with Diff/Revert controls below.`,
+          },
+        ]);
+      } else {
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: `a-err-${Date.now()}`,
+            role: "assistant",
+            model: selectedAiModel,
+            isError: true,
+            retryPrompt: questionText,
+            text: `**Request failed:** ${reason}`,
+          },
+        ]);
+      }
+    };
+
     const runHttpFallback = async () => {
       const res = await client.request<AiQuestionResponse>(`/v1/workspaces/${workspaceId}/ai`, {
         method: "POST",
@@ -1324,8 +1408,10 @@ export function CandidateShell(_props: CandidateShellProps) {
           active_file: activeFile,
           context_files: contextFiles,
           model: selectedAiModel,
+          history: historyPayload,
         }),
       });
+      savedOutcome = true;
       await syncEditedFilesFromServer(res.proposed_edits);
       setChatMessages((prev) => [
         ...prev,
@@ -1350,7 +1436,7 @@ export function CandidateShell(_props: CandidateShellProps) {
         aiSocketRef.current = ws;
 
         ws.onopen = () => {
-          setAiLiveStatus(`Starting ${selectedAiModel} agent loop...`);
+          setAiLiveStatus(`Starting ${selectedAiModel} agent...`);
           ws.send(
             JSON.stringify({
               type: "ask",
@@ -1359,6 +1445,7 @@ export function CandidateShell(_props: CandidateShellProps) {
               active_file: activeFile,
               context_files: contextFiles,
               model: selectedAiModel,
+              history: historyPayload,
             }),
           );
         };
@@ -1370,34 +1457,36 @@ export function CandidateShell(_props: CandidateShellProps) {
             if (chunk.type === "status") {
               setAiLiveStatus(chunk.message);
             } else if (chunk.type === "tool_start") {
-              setAiLiveSteps((prev) => [
-                ...prev,
+              liveStepsSnapshot = [
+                ...liveStepsSnapshot,
                 {
                   step: chunk.step,
                   tool: chunk.tool,
                   target: chunk.target,
                   status: "running",
                 },
-              ]);
+              ];
+              setAiLiveSteps(liveStepsSnapshot);
             } else if (chunk.type === "tool_result") {
-              setAiLiveSteps((prev) =>
-                prev.map((st) =>
-                  st.step === chunk.step
-                    ? {
-                        ...st,
-                        summary: chunk.summary,
-                        status: chunk.ok ? "done" : "error",
-                        detail: chunk.detail ?? null,
-                        edit: chunk.edit ?? null,
-                      }
-                    : st,
-                ),
+              recordLiveEdit(chunk.edit);
+              liveStepsSnapshot = liveStepsSnapshot.map((st) =>
+                st.step === chunk.step
+                  ? {
+                      ...st,
+                      summary: chunk.summary,
+                      status: chunk.ok ? "done" : "error",
+                      detail: chunk.detail ?? null,
+                      edit: chunk.edit ?? null,
+                    }
+                  : st,
               );
+              setAiLiveSteps(liveStepsSnapshot);
               if (chunk.edit?.applied) {
                 void syncEditedFilesFromServer([chunk.edit]);
               }
             } else if (chunk.type === "done") {
               finished = true;
+              savedOutcome = true;
               const res = chunk.response;
               void syncEditedFilesFromServer(res.proposed_edits).finally(() => {
                 setChatMessages((prev) => [
@@ -1410,6 +1499,10 @@ export function CandidateShell(_props: CandidateShellProps) {
                     totalTokens: res.total_tokens,
                     appliedEdits: res.proposed_edits,
                     agentSteps: res.agent_steps,
+                    isPartial: res.answer.includes("Partial Progress Saved"),
+                    retryPrompt: res.answer.includes("Partial Progress Saved")
+                      ? "Continue from where you left off and finish verifying remaining failures."
+                      : undefined,
                   },
                 ]);
                 ws.close();
@@ -1429,7 +1522,7 @@ export function CandidateShell(_props: CandidateShellProps) {
           if (!receivedAnyFrame && !finished) {
             runHttpFallback().then(resolve).catch(reject);
           } else if (!finished) {
-            reject(new Error("WebSocket connection dropped while streaming AI response"));
+            reject(new Error("Connection dropped while streaming AI response"));
           }
         };
 
@@ -1437,11 +1530,15 @@ export function CandidateShell(_props: CandidateShellProps) {
           if (aiSocketRef.current === ws) {
             aiSocketRef.current = null;
           }
-          if (!finished) resolve();
+          if (!finished) {
+            reject(new Error("Session stopped or disconnected before completion"));
+          }
         };
       });
     } catch (e) {
-      setError((e as Error).message);
+      const msg = (e as Error).message;
+      persistInterruptedOutcome(msg);
+      setError(msg);
     } finally {
       aiSocketRef.current = null;
       setAiRunning(false);

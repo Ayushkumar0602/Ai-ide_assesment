@@ -174,6 +174,16 @@ pub struct WorkspaceTestCasesResponse {
     pub last_run_stderr: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AiHistoryTurnDto {
+    pub role: String,
+    pub text: String,
+    #[serde(default)]
+    pub steps_summary: Option<String>,
+    #[serde(default)]
+    pub edited_files: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiQuestionRequest {
     pub question: String,
@@ -183,6 +193,8 @@ pub struct AiQuestionRequest {
     pub context_files: Vec<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub history: Option<Vec<AiHistoryTurnDto>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2032,6 +2044,8 @@ enum AiWsClientMsg {
         context_files: Vec<String>,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        history: Option<Vec<AiHistoryTurnDto>>,
     },
 }
 
@@ -2053,6 +2067,7 @@ async fn handle_ai_ws(mut socket: WebSocket, state: ApiState, workspace_id: Uuid
         active_file,
         context_files,
         model,
+        history,
     }) = serde_json::from_str(&first_text)
     else {
         let _ = socket
@@ -2152,6 +2167,7 @@ async fn handle_ai_ws(mut socket: WebSocket, state: ApiState, workspace_id: Uuid
         active_file,
         context_files,
         model,
+        history,
     };
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AiStreamChunkDto>();

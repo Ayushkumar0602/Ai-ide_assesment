@@ -800,6 +800,7 @@ mod tests {
                         },
                     ],
                     allowed_test_logs: vec!["ok".to_string()],
+                    conversation_history: Vec::new(),
                 },
                 now,
             )
